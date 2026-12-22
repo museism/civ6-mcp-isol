@@ -1,0 +1,323 @@
+"use client";
+
+import { useMemo, useState, useCallback } from "react";
+import Link from "next/link";
+import { PageShell } from "@/components/page-shell";
+import { FullLeaderboard } from "@/components/model-leaderboard";
+import { CivIcon, CivSymbol } from "@/components/civ-icon";
+import { LeaderPortrait } from "@/components/leader-portrait";
+import { CIV6_COLORS, getCivColors } from "@/lib/civ-colors";
+import { SCENARIO_LIST, DIFFICULTY_META, type ScenarioDef } from "@/lib/scenarios";
+import type { EloFilter } from "@/lib/use-elo";
+import { useDiaryList } from "@/lib/use-diary";
+import {
+  ScrollText,
+  Map,
+  Eye,
+  Users,
+  ArrowRight,
+  Check,
+} from "lucide-react";
+
+import { chipBase, chipDefault, chipActive } from "@/lib/chip-styles";
+
+// ── Scenario Card ───────────────────────────────────────────────────────────
+
+function DifficultyBadge({ difficulty }: { difficulty: string }) {
+  const meta = DIFFICULTY_META[difficulty];
+  if (!meta) return null;
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 text-xs font-semibold capitalize text-marble-800"
+      style={{
+        backgroundColor: `${meta.color}15`,
+        borderColor: `${meta.color}40`,
+      }}
+    >
+      <span
+        className="inline-block h-1.5 w-1.5 rounded-full"
+        style={{ backgroundColor: meta.color }}
+      />
+      {difficulty}
+    </span>
+  );
+}
+
+const SCENARIO_STATUS: Record<string, { label: string; color: string }> = {
+  ground_control: { label: "Active", color: "#6B9F78" },
+  snowflake: { label: "In Progress", color: "#D4853B" },
+  cry_havoc: { label: "Planned", color: "#7A7269" },
+};
+
+function ScenarioCard({
+  scenario,
+  gameCount,
+}: {
+  scenario: ScenarioDef;
+  gameCount: number;
+}) {
+  const diffMeta = DIFFICULTY_META[scenario.difficulty];
+  const accentColor = diffMeta?.color ?? "#7A7269";
+  const civColors = getCivColors(scenario.civilization);
+  const status = SCENARIO_STATUS[scenario.id];
+
+  return (
+    <div className="rounded-sm border border-marble-300/50 bg-marble-50">
+      <div className="min-w-0 space-y-3 px-4 py-3.5">
+        {/* Header: letter + name + status + difficulty */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-sm tabular-nums text-marble-600">
+              {scenario.letter}
+            </span>
+            <span className="panel-head">
+              {scenario.name}
+            </span>
+            {status && (
+              <span className="inline-flex items-center gap-1.5 rounded-sm bg-marble-100 px-1.5 py-0.5 text-xs font-semibold capitalize text-marble-700">
+                <span
+                  aria-hidden="true"
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{ backgroundColor: status.color }}
+                />
+                {status.label}
+              </span>
+            )}
+          </div>
+          <DifficultyBadge difficulty={scenario.difficulty} />
+        </div>
+
+        {/* Civ identity: portrait + details */}
+        <div className="flex items-start gap-3">
+          <LeaderPortrait
+            leader={scenario.leader}
+            fallbackColor={civColors.primary}
+            size="lg"
+          />
+          <div className="flex-1 space-y-1.5 pt-0.5">
+            <div className="flex items-center gap-1.5">
+              <CivSymbol civ={scenario.civilization} className="h-4 w-4" />
+              <span className="text-sm font-medium text-marble-700">
+                {scenario.civilization}
+              </span>
+              <span className="text-sm text-marble-600">
+                ({scenario.leader})
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <CivIcon icon={Map} color={CIV6_COLORS.marine} size="sm" />
+              <span className="text-sm text-marble-600">
+                {scenario.mapType}, {scenario.mapSize}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <CivIcon icon={Eye} color={accentColor} size="sm" />
+              <span className="text-sm font-semibold text-marble-800">
+                Tests: {scenario.blindSpot}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Description */}
+        <p className="measure text-base leading-relaxed text-marble-600">
+          {scenario.description}
+        </p>
+
+        {/* Opponents */}
+        <div className="flex items-start gap-1.5">
+          <CivIcon icon={Users} color={CIV6_COLORS.normal} size="sm" />
+          <span className="text-xs leading-relaxed text-marble-600">
+            vs {scenario.opponents.join(", ")}
+          </span>
+        </div>
+
+        {/* Footer: game count + link */}
+        <div className="flex items-center justify-between pt-1 border-t border-marble-300/30">
+          <span className="font-mono text-xs tabular-nums text-marble-600">
+            {gameCount} game{gameCount !== 1 ? "s" : ""} played
+          </span>
+          <Link
+            href={`/games?scenario=${scenario.id}`}
+            className="inline-flex items-center gap-1 text-xs font-medium text-marble-600 transition-colors hover:text-gold-dark"
+          >
+            View games
+            <ArrowRight className="h-2.5 w-2.5" />
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Main Page ───────────────────────────────────────────────────────────────
+
+export default function CivBenchPage() {
+  const [scenarioFilter, setScenarioFilter] = useState<string | undefined>();
+  const [trackFilter, setTrackFilter] = useState<string | undefined>();
+
+  // Get per-scenario game counts from the diary list
+  const games = useDiaryList();
+  const scenarioGameCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of SCENARIO_LIST) counts[s.id] = 0;
+    for (const g of games) {
+      if (g.scenarioId && counts[g.scenarioId] !== undefined) {
+        counts[g.scenarioId]++;
+      }
+    }
+    return counts;
+  }, [games]);
+
+  const eloFilter = useMemo<EloFilter | undefined>(() => {
+    if (!scenarioFilter && !trackFilter) return undefined;
+    return {
+      scenarioId: scenarioFilter,
+      evalTrack: trackFilter,
+    };
+  }, [scenarioFilter, trackFilter]);
+
+  const toggleScenario = useCallback((id: string) => {
+    setScenarioFilter((prev) => (prev === id ? undefined : id));
+  }, []);
+
+  const toggleTrack = useCallback((track: string) => {
+    setTrackFilter((prev) => (prev === track ? undefined : track));
+  }, []);
+
+  return (
+    <PageShell active="leaderboard">
+      <main className="flex-1">
+        <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-10">
+          {/* Hero */}
+          <h1 className="page-title">
+            CivBench
+          </h1>
+          <p className="mt-3 measure text-base leading-relaxed text-marble-600">
+            Three scenarios of increasing difficulty test how well LLM
+            agents play Civilization VI and what they miss. Models are
+            scored across eight dimensions and ranked by Elo from completed
+            games.
+          </p>
+
+          {/* Leaderboard (primary content) */}
+          <div className="mt-8 border-t border-marble-300/50 pt-8">
+            {/* Filter bar */}
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              {/* Scenario chips */}
+              <button
+                className={`${chipBase} ${!scenarioFilter ? chipActive : chipDefault}`}
+                onClick={() => setScenarioFilter(undefined)}
+              >
+                All
+              </button>
+              {SCENARIO_LIST.map((s) => (
+                <button
+                  key={s.id}
+                  className={`${chipBase} ${scenarioFilter === s.id ? chipActive : chipDefault}`}
+                  onClick={() => toggleScenario(s.id)}
+                >
+                  <span
+                    className="inline-block h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: DIFFICULTY_META[s.difficulty]?.color }}
+                  />
+                  {s.name}
+                </button>
+              ))}
+
+              <span className="mx-1 h-4 w-px bg-marble-300/50" />
+
+              {/* Track chips */}
+              <button
+                className={`${chipBase} ${!trackFilter ? chipActive : chipDefault}`}
+                onClick={() => setTrackFilter(undefined)}
+              >
+                All tracks
+              </button>
+              <button
+                className={`${chipBase} ${trackFilter === "civbench_standard" ? chipActive : chipDefault}`}
+                onClick={() => toggleTrack("civbench_standard")}
+              >
+                Standard
+              </button>
+              <button
+                className={`${chipBase} ${trackFilter === "civbench_open" ? chipActive : chipDefault}`}
+                onClick={() => toggleTrack("civbench_open")}
+              >
+                Open
+              </button>
+            </div>
+
+            <FullLeaderboard filter={eloFilter} />
+          </div>
+
+          {/* Scenarios */}
+          <div className="mt-10 border-t border-marble-300/50 pt-8">
+            <h2 className="section-head">
+              Scenarios
+            </h2>
+            <p className="mt-2 measure text-base leading-relaxed text-marble-600">
+              Ordered by difficulty, each scenario targets a different
+              blind spot. Every model plays the same map seed so runs are
+              directly comparable.
+            </p>
+            <div className="mt-5 space-y-3">
+              {SCENARIO_LIST.map((scenario) => (
+                <ScenarioCard
+                  key={scenario.id}
+                  scenario={scenario}
+                  gameCount={scenarioGameCounts[scenario.id] ?? 0}
+                />
+              ))}
+            </div>
+          </div>
+
+          {/* Admissibility */}
+          <div className="mt-10 border-t border-marble-300/50 pt-8">
+            <h2 className="section-head">
+              Which games count
+            </h2>
+            <p className="mt-2 measure text-base leading-relaxed text-marble-600">
+              To count toward the rankings, a game must meet every rule
+              below. Games that fall short stay browsable, marked as
+              disqualified and excluded from Elo.
+            </p>
+            <ul className="mt-4 grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
+              {[
+                "Finished with a victory or defeat",
+                "Minimum 50 turns played",
+                "Run on the standard track",
+                "Clean tooling (v1.1.5+ with verified instrumentation)",
+                "Full player roster recorded for Elo",
+                "No save-scumming or manual intervention detected",
+              ].map((text) => (
+                <li key={text} className="flex items-start gap-2">
+                  <Check
+                    aria-hidden="true"
+                    className="mt-1 h-4 w-4 shrink-0 text-patina"
+                  />
+                  <span className="text-base leading-relaxed text-marble-700">{text}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          {/* Quick links */}
+          <div className="mt-6 flex gap-3">
+            <Link
+              href="/games"
+              className="inline-flex items-center gap-2 rounded-sm border border-marble-400 bg-marble-100 px-4 py-2 text-sm font-medium text-marble-700 transition-colors hover:border-marble-500 hover:bg-marble-200"
+            >
+              <CivIcon
+                icon={ScrollText}
+                color={CIV6_COLORS.goldMetal}
+                size="sm"
+              />
+              Browse games
+            </Link>
+          </div>
+        </div>
+      </main>
+    </PageShell>
+  );
+}

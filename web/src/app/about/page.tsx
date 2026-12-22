@@ -1,0 +1,296 @@
+"use client";
+
+import Link from "next/link";
+import { PageShell } from "@/components/page-shell";
+import { CivIcon } from "@/components/civ-icon";
+import { CIV6_COLORS } from "@/lib/civ-colors";
+import { TOOL_COUNT } from "@/lib/site-links";
+import {
+  Swords,
+  Building2,
+  Handshake,
+  FlaskConical,
+  Flame,
+  Trophy,
+  BookOpen,
+  Terminal,
+  Cpu,
+  Map,
+  ScrollText,
+  BrainCircuit,
+} from "lucide-react";
+import { GithubIcon } from "@/components/github-icon";
+
+const DOMAINS = [
+  { label: "Economic", icon: Building2, color: CIV6_COLORS.gold },
+  { label: "Scientific", icon: FlaskConical, color: CIV6_COLORS.science },
+  { label: "Cultural", icon: Flame, color: CIV6_COLORS.culture },
+  { label: "Military", icon: Swords, color: CIV6_COLORS.military },
+  { label: "Diplomatic", icon: Handshake, color: CIV6_COLORS.favor },
+  { label: "Spatial", icon: Map, color: CIV6_COLORS.marine },
+  { label: "Temporal", icon: Trophy, color: CIV6_COLORS.goldMetal },
+];
+
+const ARCHITECTURE = [
+  {
+    step: "LLM agent",
+    detail: "Claude, GPT, Gemini — any model that speaks MCP",
+    icon: BrainCircuit,
+    color: CIV6_COLORS.science,
+  },
+  {
+    step: "MCP server",
+    detail: `${TOOL_COUNT} tools + narration layer translating visuals to text`,
+    icon: Terminal,
+    color: CIV6_COLORS.production,
+  },
+  {
+    step: "FireTuner",
+    detail: "Binary TCP protocol injecting Lua into the live game",
+    icon: Cpu,
+    color: CIV6_COLORS.military,
+  },
+  {
+    step: "Civilization VI",
+    detail: "Full game engine enforcing all rules — no cheats, no omniscience",
+    icon: Swords,
+    color: CIV6_COLORS.goldMetal,
+  },
+];
+
+export default function AboutPage() {
+  return (
+    <PageShell active="about">
+      <main className="flex-1">
+        <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6 sm:py-10">
+        <div className="measure">
+          {/* Hero */}
+          <h1 className="page-title">
+            About civ6-mcp
+          </h1>
+          <p className="mt-4 text-base leading-relaxed text-marble-600">
+            Can a language model play a full game of Civilization VI? Not
+            tic-tac-toe, not chess &mdash; a 300-turn 4X strategy game with fog
+            of war, seven concurrent domains, six victory paths, and an action
+            space that grows to 10<sup className="text-xs">166</sup>{" "}
+            possible moves.
+          </p>
+          <p className="mt-3 text-base leading-relaxed text-marble-600">
+            civ6-mcp connects any MCP-compatible model to a live game of Civ
+            VI through {TOOL_COUNT} tools, then lets it play. A full game runs
+            past 300 turns and 3,000 tool calls.
+          </p>
+
+          {/* Divider */}
+          <div className="my-10 border-t border-marble-300/50" />
+
+          {/* Architecture */}
+          <section>
+            <h2 className="section-head">
+              How it works
+            </h2>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              Every command passes through four layers between the model and
+              the live game engine.
+            </p>
+            <div className="mt-5 space-y-0">
+              {ARCHITECTURE.map((a, i) => (
+                <div key={a.step} className="flex items-stretch gap-4">
+                  {/* Vertical connector line + icon */}
+                  <div className="flex flex-col items-center">
+                    <div
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
+                      style={{ backgroundColor: a.color, opacity: 0.8 }}
+                    >
+                      <a.icon className="h-4 w-4 text-white" />
+                    </div>
+                    {i < ARCHITECTURE.length - 1 && (
+                      <div className="w-px flex-1 bg-marble-300/60" />
+                    )}
+                  </div>
+                  {/* Text */}
+                  <div className="pb-6">
+                    <h3 className="panel-head">
+                      {a.step}
+                    </h3>
+                    <p className="mt-0.5 text-base leading-relaxed text-marble-600">
+                      {a.detail}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* Divider */}
+          <div className="my-10 border-t border-marble-300/50" />
+
+          {/* Seven domains */}
+          <section>
+            <h2 className="section-head">
+              Seven concurrent domains
+            </h2>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              Every turn requires reasoning across all of these simultaneously.
+              There is no phase structure &mdash; the agent decides what to
+              attend to, what to defer, and what to ignore. Ignore the wrong
+              thing and a religious victory you never saw coming ends the game.
+            </p>
+            <div className="mt-4 flex flex-wrap gap-2">
+              {DOMAINS.map((d) => (
+                <div
+                  key={d.label}
+                  className="flex items-center gap-1.5 rounded-sm border border-marble-300/50 bg-marble-50 px-2.5 py-1.5"
+                >
+                  <CivIcon icon={d.icon} color={d.color} size="sm" />
+                  <span className="text-sm font-medium text-marble-700">
+                    {d.label}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* Divider */}
+          <div className="my-10 border-t border-marble-300/50" />
+
+          {/* Narration layer */}
+          <section>
+            <h2 className="section-head">
+              The narration layer
+            </h2>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              A human player reads the minimap, score ticker, religion lens,
+              and unit health bars at a glance. An LLM gets none of that
+              passively. The narration layer turns Civ VI&apos;s visual state
+              into structured text: markdown hex maps with terrain and threat
+              markers, unit status readouts, city yield summaries, and
+              diplomatic relationship graphs.
+            </p>
+            <div className="dark mt-4 overflow-x-auto rounded-sm border border-marble-300 bg-marble-100 p-4 font-mono text-xs leading-relaxed text-marble-800">
+              <div className="text-marble-600">
+                {"//"} get_map_area(x=10, y=22, radius=3)
+              </div>
+              <div className="mt-2">
+                <span className="text-marble-600">(9,22):</span> GRASS Hills
+                [WHEAT] (FARM){" "}
+                <span className="text-[var(--code-yield)]">{"{F:4 P:1}"}</span>
+              </div>
+              <div>
+                <span className="text-marble-600">(10,22):</span> GRASS JUNGLE
+                [BANANAS]{" "}
+                <span className="text-[var(--code-yield)]">{"{F:4 P:1}"}</span>{" "}
+                <span className="text-[var(--code-own)]">[my: WARRIOR]</span>
+              </div>
+              <div>
+                <span className="text-marble-600">(13,24):</span> GRASS FOREST{" "}
+                <span className="text-[var(--code-yield)]">{"{F:1 P:2}"}</span>{" "}
+                <span className="font-semibold text-[var(--code-threat)]">
+                  **[Barbarian WARRIOR]**
+                </span>
+              </div>
+              <div>
+                <span className="text-marble-600">(14,25):</span> PLAINS Hills
+                [DIAMONDS+]{" "}
+                <span className="text-[var(--code-yield)]">{"{F:1 P:2}"}</span>{" "}
+                <span className="text-marble-600">[fog]</span>
+              </div>
+            </div>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              Each readout flags urgent threats with bold markers and{" "}
+              <code className="rounded bg-marble-200 px-1 py-0.5 text-xs text-marble-700">
+                !!
+              </code>{" "}
+              warnings, lists the moves on offer like attack targets and
+              buildable improvements, and stays compact: fog tiles are marked
+              rather than omitted, and resources are classified by type.
+            </p>
+          </section>
+
+          {/* Divider */}
+          <div className="my-10 border-t border-marble-300/50" />
+
+          {/* The Sensorium Effect */}
+          <section>
+            <h2 className="section-head">
+              The sensorium effect
+            </h2>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              The narration layer can tell the agent everything a human sees
+              &mdash; but it can&apos;t replicate{" "}
+              <em>how</em> a human sees it. A player glances at the minimap and
+              notices a religion spreading. The agent only knows what it
+              explicitly queries. Information it doesn&apos;t ask for doesn&apos;t
+              enter its world model.
+            </p>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              Systems that need proactive checking get ignored until a crisis
+              hits.
+              A rival converts every city to their religion over 100 turns. A
+              barbarian camp spawns armies six tiles away. Gold piles up past
+              2,000 while the diary says &ldquo;should spend.&rdquo; The agent
+              articulates the right strategy and then doesn&apos;t execute it
+              &mdash; not because it can&apos;t, but because it doesn&apos;t
+              look.
+            </p>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              Any agent exploring a complex world through text queries runs
+              into the same wall. It generalises well beyond Civ VI, and
+              it&apos;s why Civ VI works as a benchmark.
+            </p>
+          </section>
+
+          {/* Divider */}
+          <div className="my-10 border-t border-marble-300/50" />
+
+          {/* Open source + links */}
+          <section>
+            <h2 className="section-head">
+              Open source
+            </h2>
+            <p className="mt-3 text-base leading-relaxed text-marble-600">
+              The server, all {TOOL_COUNT} tools, the narration layer, and the agent
+              playbook are MIT-licensed. Any model that supports MCP can play.
+              Game archives with full turn-by-turn diaries, agent reflections,
+              and tool call logs are browsable on this site.
+            </p>
+            <div className="mt-5 flex flex-wrap gap-3">
+              <a
+                href="https://github.com/lmwilki/civ6-mcp"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-sm border border-marble-400 bg-marble-100 px-4 py-2 text-sm font-medium text-marble-700 transition-colors hover:border-marble-500 hover:bg-marble-200"
+              >
+                <GithubIcon className="h-4 w-4" />
+                GitHub
+              </a>
+              <Link
+                href="/docs"
+                className="inline-flex items-center gap-2 rounded-sm border border-marble-400 bg-marble-100 px-4 py-2 text-sm font-medium text-marble-700 transition-colors hover:border-marble-500 hover:bg-marble-200"
+              >
+                <BookOpen className="h-4 w-4" />
+                Docs
+              </Link>
+              <Link
+                href="/games"
+                className="inline-flex items-center gap-2 rounded-sm border border-gold/40 bg-gold/10 px-4 py-2 text-sm font-medium text-gold-dark transition-colors hover:bg-gold/20"
+              >
+                <ScrollText className="h-4 w-4" />
+                Browse games
+              </Link>
+            </div>
+          </section>
+
+          {/* Authors */}
+          <div className="mt-10 border-t border-marble-300/50 pt-6">
+            <p className="text-sm text-marble-600">
+              Built by Liam Wilkinson, Jamie Heagherty, Harry Coppock, and
+              Austin Andrews.
+            </p>
+          </div>
+        </div>
+        </div>
+      </main>
+    </PageShell>
+  );
+}

@@ -1,0 +1,327 @@
+"""Replay the turn 78 lock in Lua 5.1, without FireTuner or real save files."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+
+from civ_mcp import end_turn, game_lifecycle, narrate
+from civ_mcp import lua as lq
+from civ_mcp.game_state import GameState
+from civ_mcp.lua.turn_status import build_turn_status_query, parse_turn_status
+from civ_mcp.natural_wonder import handle_natural_wonder
+
+lua51 = pytest.importorskip("lupa.lua51")
+
+
+@pytest.fixture
+def world(monkeypatch):
+    monkeypatch.setenv("CIV_MCP_BIND_SESSION", "1")
+    monkeypatch.setenv("CIV_MCP_LANGUAGE", "zh-Hans")
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    vm = lua51.LuaRuntime()
+    lines = []
+    vm.globals().print = lines.append
+    vm.execute("""
+        turn, active, sent, visible = 78, true, false, false
+        clicks, releases, submissions = 0, 0, 0
+        title, queue = "张掖丹霞", {}
+        realID, path = "NaturalWonderPopup", "/InGame/WorldPopups/NaturalWonderPopup"
+        Game = {GetLocalPlayer=function() return 0 end, GetCurrentGameTurn=function() return turn end}
+        Players = {[0]={
+            IsTurnActive=function() return active end,
+            CanUnreadyTurn=function() return false end,
+            IsAlive=function() return true end
+        }}
+        DiplomacyManager={HasQueuedSession=function() return false end}
+        NotificationManager={GetFirstEndTurnBlocking=function() return 0 end}
+        EndTurnBlockingTypes={NO_ENDTURN_BLOCKING=0}
+        ActionTypes={ACTION_ENDTURN=12}
+        UI = {
+            HasSentTurnComplete=function() return sent end,
+            CanEndTurn=function() return true end,
+            IsProcessingMessages=function() return false end,
+            IsGameCoreBusy=function() return false end,
+            RequestAction=function(action)
+                assert(action==12)
+                submissions=submissions+1
+                -- Captured flags from T78: false, false, false, false, false, true, NONE.
+                active=false
+                visible=not late
+            end
+        }
+        ContextPtr={
+            GetID=function() return inPopup and realID or "InGame" end,
+            IsHidden=function() return not visible end,
+            LookUpControl=function(_,key)
+                if key==path then return {IsHidden=function() return not visible end} end
+                if key==overlay then return {IsHidden=function() return false end} end
+            end
+        }
+        Controls={
+            WonderName={GetText=function() return title end},
+            Close={IsHidden=function() return false end, IsDisabled=function() return disabled or false end}
+        }
+        function OnClose()
+            assert(inPopup and realID=="NaturalWonderPopup" and visible)
+            clicks=clicks+1
+            if fail then error("callback failed") end
+            if stuck then return end
+            if #queue>0 then title=table.remove(queue,1); return end
+            visible=false
+            releases=releases+1
+            if advance then turn=turn+1 end
+            active=true
+        end
+        function Close() error("never retry a failed callback") end
+    """)
+    conn = AsyncMock()
+    conn.lua_states = {17: "InvitePopup", 48: "NaturalWonderPopup", 123: "InGame"}
+    game = GameState(conn)
+    game.check_game_over = AsyncMock(
+        side_effect=lambda: (
+            lq.GameOverStatus(True, False, "中国", "永乐", "VICTORY_RELIGIOUS", True)
+            if vm.globals().turn > 78
+            else None
+        )
+    )
+    game.get_diplomacy_sessions = AsyncMock(return_value=[])
+    game.get_pending_deals = AsyncMock(return_value=[])
+    game._take_snapshot = AsyncMock(return_value=lq.TurnSnapshot(78, {}, {}, "", ""))
+    monkeypatch.setattr(
+        end_turn, "_resolve_local_blockers", AsyncMock(return_value=None)
+    )
+
+    def execute(script, *, popup=False, **kwargs):
+        if script == lq.build_threat_scan_query():
+            return []
+        vm.globals().inPopup = popup
+        lines.clear()
+        vm.execute(script)
+        assert lines.pop() == lq.SENTINEL
+        return lines.copy()
+
+    def in_state(index, script, **kwargs):
+        assert index == 48
+        return execute(script, popup=True)
+
+    conn.execute_write.side_effect = execute
+    conn.execute_read.side_effect = execute
+    conn.execute_in_state.side_effect = in_state
+    return vm, game
+
+
+@pytest.mark.parametrize("advance", [True, False])
+def test_t78_closes_on_inactive_turn_then_reconciles_without_resend(world, advance):
+    vm, game = world
+    vm.globals().advance = advance
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "张掖丹霞" in result
+    assert ("Turn 78 -> 79" if advance else "TURN_RETURNED") in result
+    assert vm.eval("submissions==1 and clicks==1 and releases==1")
+    assert not game._pending_end_turn
+    assert sum(c.args[0] for c in asyncio.sleep.await_args_list) < 15
+
+
+def test_arrival_after_quick_probe_is_not_reported_as_generic_processing(
+    world, monkeypatch
+):
+    vm, game = world
+    vm.execute("late=true")
+
+    async def during_checkpoint(*args):
+        vm.execute("visible=true")
+        return None, None
+
+    monkeypatch.setattr(end_turn, "_check_mid_turn_diplomacy", during_checkpoint)
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "TURN_RETURNED" in result and "张掖丹霞" in result
+    assert vm.eval("submissions==1 and clicks==1 and releases==1")
+
+
+@pytest.mark.parametrize(
+    "path", ["/InGame/NaturalWonderPopup", "/InGame/WorldPopups/NaturalWonderPopup"]
+)
+def test_manual_dismiss_handles_multiple_distinct_discoveries_while_waiting(
+    world, path
+):
+    vm, game = world
+    vm.globals().path = path
+    vm.execute('active=false; sent=true; visible=true; queue={"下龙湾", "大蓝洞"}')
+    lines = asyncio.run(game.conn.execute_write(build_turn_status_query()))
+    assert parse_turn_status(lines, 78) == "NATURAL_WONDER"
+    result = asyncio.run(game_lifecycle.dismiss_popup(game.conn))
+    assert "张掖丹霞, 下龙湾, 大蓝洞" in result
+    assert vm.eval("submissions==0 and clicks==3 and releases==1")
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        'realID="InvitePopup"',
+        'overlay="/InGame/Diplomacy/DiplomacyDealView"',
+        'overlay="/InGame/DiplomacyActionView"',
+        'overlay="/InGame/FakePopups/InGamePopup"',
+        'overlay="/InGame/WorldCrisisPopup"',
+        'overlay="/InGame/Screens/qd_dealpopup"',
+        'overlay="/InGame/WorldCongressPopup"',
+        "disabled=true",
+        "turn=79",
+        "Controls.WonderName=nil",
+        "Close=nil;OnClose=nil",
+        "title=''",
+    ],
+)
+def test_unknown_or_protected_screen_is_never_closed(world, condition):
+    vm, game = world
+    vm.execute("visible=true;" + condition)
+    result = asyncio.run(handle_natural_wonder(game.conn, 78, visible_hint=True))
+    assert result and not result.verified
+    assert vm.eval("clicks+submissions+releases==0")
+
+
+@pytest.mark.parametrize("change", ["stuck=true", "fail=true", "queue={title}"])
+def test_same_title_or_failure_only_attempted_once_and_never_claimed_as_success(
+    world, change
+):
+    vm, game = world
+    vm.execute(change)
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "WAITING_FOR_USER|NATURAL_WONDER" in result
+    assert vm.eval("clicks==1 and submissions==1 and releases==0 and visible")
+    assert game._pending_end_turn
+
+
+@pytest.mark.parametrize(
+    "ids", [{}, {25: "NaturalWonderPopup", 48: "NaturalWonderPopup"}]
+)
+def test_missing_or_ambiguous_state_reports_the_specific_screen(world, ids):
+    vm, game = world
+    game.conn.lua_states = ids
+    vm.execute("visible=true; active=false")
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "WAITING_FOR_USER|NATURAL_WONDER" in result
+    game.conn.execute_in_state.assert_not_awaited()
+    assert vm.globals().submissions == 0
+
+
+def test_pending_reentry_finishes_old_turn_before_any_new_diplomacy_or_orders(world):
+    vm, game = world
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 78
+    vm.execute("turn=79")
+    game.check_game_over = AsyncMock(
+        side_effect=[
+            None,
+            lq.GameOverStatus(True, False, "中国", "永乐", "VICTORY_RELIGIOUS", True),
+        ]
+    )
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert result.startswith("Turn 78 -> 79")
+    game.get_diplomacy_sessions.assert_not_called()
+    end_turn._resolve_local_blockers.assert_not_called()
+    assert vm.globals().submissions == 0 and not game._pending_end_turn
+
+
+def test_rewind_never_waits_for_a_future_turn_or_submits(world):
+    vm, game = world
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 78
+    vm.execute("turn=74")
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "TURN_REGRESSED" in result
+    assert not game._pending_end_turn and game._pending_end_turn_from is None
+    assert vm.globals().submissions == 0
+
+
+def test_manual_advance_during_diary_capture_cannot_skip_a_turn(world):
+    vm, game = world
+    result = asyncio.run(end_turn.execute_end_turn(game, expected_turn=77))
+    assert "turn has changed" in result
+    assert vm.globals().submissions == 0
+    end_turn._resolve_local_blockers.assert_not_called()
+
+
+def test_overview_exposes_wonder_even_when_turn_status_is_ambiguous():
+    ov = lq.parse_overview_response(
+        [
+            "78|0|中国|永乐|178|13|28|17|36|天文导航|封建主义|4|7|128",
+            "NATURAL_WONDER_VISIBLE",
+        ]
+    )
+    assert "自然奇观" in narrate.narrate_overview(ov, zh=True)
+    assert "dismiss_popup" in narrate.narrate_overview(ov)
+
+
+def test_t78_reentry_after_timeout_closes_existing_lock_without_reissuing(world):
+    vm, game = world
+    vm.execute("active=false; visible=true; submissions=1")
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 78
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "TURN_RETURNED" in result
+    assert vm.eval("submissions==1 and clicks==1 and releases==1")
+    end_turn._resolve_local_blockers.assert_not_called()
+
+
+def test_decision_opened_during_snapshot_prevents_submission(world):
+    vm, game = world
+
+    async def changed():
+        vm.execute('overlay="/InGame/Diplomacy/WorldCongressPopup"')
+        return lq.TurnSnapshot(78, {}, {}, "", "")
+
+    game._take_snapshot.side_effect = changed
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "decision screen" in result
+    assert vm.eval("submissions==0 and clicks==0")
+    assert not game._pending_end_turn
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/InGame/WorldPopups/TechCivicCompletedPopup",
+        "/InGame/WorldPopups/NaturalDisasterPopup",
+        "/InGame/Diplomacy/WorldCongressPopup",
+        "/InGame/WorldCrisisPopup",
+        "/InGame/FakePopups/InGamePopup",
+    ],
+)
+def test_other_visible_panels_are_identified_without_manipulating_decisions(
+    world, path
+):
+    vm, game = world
+    vm.globals().overlay = path
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 78
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert "PANEL|" + path.split("/")[-1] in result
+    assert vm.eval("submissions==0 and clicks==0")
+    assert game._pending_end_turn
+
+
+def test_normal_turn_report_after_unlock_with_no_winner_or_second_submission(
+    world, monkeypatch
+):
+    from civ_mcp import autosave
+
+    vm, game = world
+    vm.execute("advance=true")
+    game.check_game_over = AsyncMock(return_value=None)
+    game._take_snapshot.side_effect = [
+        lq.TurnSnapshot(78, {}, {}, "", ""),
+        lq.TurnSnapshot(79, {}, {}, "", ""),
+    ]
+    monkeypatch.setattr(autosave, "saves_work_on_this_platform", lambda: False)
+    monkeypatch.setattr(
+        end_turn, "_check_victory_proximity", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        end_turn, "_check_empire_warnings", AsyncMock(return_value=([], 128))
+    )
+    result = asyncio.run(end_turn.execute_end_turn(game))
+    assert result.startswith("Turn 78 -> 79") and "张掖丹霞" in result
+    assert "GAME OVER" not in result and "TURN_PROCESSING" not in result
+    assert vm.eval("submissions==1 and clicks==1 and releases==1")
+    assert game._last_snapshot.turn == 79 and not game._pending_end_turn

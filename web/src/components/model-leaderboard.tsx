@@ -1,0 +1,385 @@
+"use client";
+
+import Image from "next/image";
+import Link from "next/link";
+import { useElo, type EloFilter } from "@/lib/use-elo";
+import { getModelMeta, formatModelName } from "@/lib/model-registry";
+import type { EloEntry } from "@/lib/elo";
+import { DimensionRadar, DIMENSIONS as SCORE_DIMS } from "@/components/dimension-radar";
+import { Bot } from "lucide-react";
+import { SkeletonBlock, SkeletonLine } from "./skeleton";
+
+// ─── Shared ─────────────────────────────────────────────────────────────────
+
+function ModelAvatar({
+  entry,
+  size = "md",
+}: {
+  entry: EloEntry;
+  size?: "sm" | "md";
+}) {
+  const px = size === "sm" ? "h-6 w-6" : "h-8 w-8";
+  const iconPx = size === "sm" ? "h-3 w-3" : "h-4 w-4";
+  const meta = getModelMeta(entry.name);
+
+  const bgColor = meta.providerLogo ? `${meta.color}18` : undefined;
+
+  if (meta.providerLogo) {
+    return (
+      <span
+        className={`flex ${px} shrink-0 items-center justify-center rounded-full`}
+        style={{ backgroundColor: bgColor }}
+      >
+        <Image src={meta.providerLogo} alt={meta.provider} width={14} height={14} className={iconPx} />
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`flex ${px} shrink-0 items-center justify-center rounded-full bg-marble-200`}
+    >
+      <Bot className={`${iconPx} text-marble-600`} />
+    </span>
+  );
+}
+
+function RankBadge({ rank }: { rank: number }) {
+  return (
+    <span className="font-mono text-sm tabular-nums text-marble-600">
+      {rank}
+    </span>
+  );
+}
+
+function EloBadge({ elo }: { elo: number }) {
+  return (
+    <span className="font-mono text-base font-semibold tabular-nums text-marble-800">
+      {elo}
+    </span>
+  );
+}
+
+function WinLoss({ wins, losses }: { wins: number; losses: number }) {
+  return (
+    <span className="font-mono text-base tabular-nums text-marble-700">
+      {wins}
+      <span className="text-marble-600">&ndash;</span>
+      {losses}
+    </span>
+  );
+}
+
+function WinRateBar({ pct }: { pct: number }) {
+  return (
+    <div className="flex items-center gap-1.5">
+      <div className="relative h-1.5 w-12 overflow-hidden rounded-full bg-marble-200">
+        <div
+          className="absolute inset-y-0 left-0 rounded-full bg-patina/40"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <span className="font-mono text-sm tabular-nums text-marble-600">
+        {pct}%
+      </span>
+    </div>
+  );
+}
+
+// ─── Elo strip (home page) ──────────────────────────────────────────────────
+
+const STRIP_SIZE = 4;
+
+/**
+ * The top of the leaderboard in one row: rank, model, Elo and how many games
+ * the rating rests on. Live data; until it arrives a skeleton of the same
+ * shape holds the space, so the page does not move.
+ */
+export function EloStrip() {
+  const { ratings, loading } = useElo();
+  const models = ratings.filter((e) => e.type === "model").slice(0, STRIP_SIZE);
+
+  if (!loading && models.length === 0) return null;
+
+  return (
+    <ol className="grid grid-cols-1 gap-x-8 sm:grid-cols-2 lg:grid-cols-4">
+      {loading
+        ? Array.from({ length: STRIP_SIZE }, (_, i) => (
+            <li
+              key={i}
+              aria-hidden="true"
+              className="flex items-center gap-3 border-b border-marble-300/60 py-3"
+            >
+              <SkeletonLine className="w-4" />
+              <SkeletonBlock className="h-7 w-7 rounded-full" />
+              <div className="flex-1 space-y-1.5">
+                <SkeletonLine className="w-28" />
+                <SkeletonLine className="w-20" />
+              </div>
+            </li>
+          ))
+        : models.map((entry, i) => {
+            return (
+              <li key={entry.id} className="border-b border-marble-300/60">
+                <Link
+                  href={`/games?model=${encodeURIComponent(entry.name)}`}
+                  className="group flex items-center gap-3 py-3"
+                >
+                  <span className="w-4 shrink-0 text-center text-sm tabular-nums text-marble-600">
+                    {i + 1}
+                  </span>
+                  <ModelAvatar entry={entry} />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[15px] font-semibold leading-snug text-marble-900 group-hover:underline group-hover:underline-offset-4">
+                      {formatModelName(entry.name)}
+                    </span>
+                    <span className="block text-[13px] leading-snug text-marble-700">
+                      <span className="font-semibold tabular-nums text-marble-900">{entry.elo}</span>{" "}
+                      Elo
+                      <span aria-hidden="true" className="mx-1.5">&middot;</span>
+                      <span className="tabular-nums">{entry.games}</span>{" "}
+                      {entry.games === 1 ? "game" : "games"}
+                    </span>
+                  </span>
+                </Link>
+              </li>
+            );
+          })}
+    </ol>
+  );
+}
+
+// ─── Full Leaderboard (dedicated page) ──────────────────────────────────────
+
+export function FullLeaderboard({ filter }: { filter?: EloFilter } = {}) {
+  const { ratings, gameCount, loading, modelScores } = useElo(filter);
+
+  if (loading) {
+    return (
+      <div className="space-y-10">
+        <section>
+          <SkeletonLine className="mb-3 w-32" />
+          <div className="overflow-x-auto rounded-sm border border-marble-300/50">
+            <div className="space-y-0">
+              {[0, 1, 2, 3, 4].map((i) => (
+                <div
+                  key={i}
+                  className="flex items-center gap-3 border-b border-marble-300/30 px-3 py-3 last:border-0"
+                >
+                  <SkeletonBlock className="h-5 w-5 rounded-full" />
+                  <SkeletonBlock className="h-8 w-8 rounded-full" />
+                  <SkeletonLine className="w-32" />
+                  <div className="flex-1" />
+                  <SkeletonLine className="w-12" />
+                  <SkeletonLine className="w-16" />
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      </div>
+    );
+  }
+
+  const models = ratings.filter((e) => e.type === "model");
+
+  if (models.length === 0) {
+    return (
+      <div className="flex items-center justify-center py-20 text-sm text-marble-600">
+        No completed games yet. Ratings will appear once games finish.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-10">
+      {/* Rankings Table */}
+      <section>
+        <div className="flex items-baseline justify-between">
+          <h2 className="section-head">Rankings</h2>
+          <span className="text-xs tabular-nums text-marble-600">
+            {gameCount} game{gameCount !== 1 ? "s" : ""} played
+          </span>
+        </div>
+
+        <div className="mt-3 overflow-x-auto rounded-sm border border-marble-300/50">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-marble-300/50 bg-marble-100 text-left text-xs font-semibold text-marble-600">
+                <th className="w-10 px-3 py-2.5 text-center">#</th>
+                <th className="px-3 py-2.5">Model</th>
+                <th className="hidden px-3 py-2.5 sm:table-cell">Provider</th>
+                <th className="px-3 py-2.5 text-right">Elo</th>
+                <th className="px-3 py-2.5 text-right">W-L</th>
+                <th className="hidden px-3 py-2.5 text-right sm:table-cell">
+                  Win Rate
+                </th>
+                <th className="hidden px-3 py-2.5 text-right sm:table-cell">
+                  Games
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {models.map((entry, i) => {
+                const meta = getModelMeta(entry.name);
+                const winPct =
+                  entry.games > 0
+                    ? Math.round((entry.wins / entry.games) * 100)
+                    : 0;
+
+                return (
+                  <tr
+                    key={entry.id}
+                    className="border-b border-marble-300/30 last:border-0 transition-colors hover:bg-marble-100/50"
+                    style={{ borderLeftWidth: 5, borderLeftColor: meta.color }}
+                  >
+                    <td className="px-3 py-2.5 text-center">
+                      <RankBadge rank={i + 1} />
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <Link
+                        href={`/games?model=${encodeURIComponent(entry.name)}`}
+                        className="flex items-center gap-2.5 hover:opacity-80 transition-opacity"
+                      >
+                        <ModelAvatar entry={entry} />
+                        <span className="text-[15px] font-semibold text-marble-800 hover:underline">
+                          {formatModelName(entry.name)}
+                        </span>
+                      </Link>
+                    </td>
+                    <td className="hidden px-3 py-2.5 sm:table-cell">
+                      <div className="flex items-center gap-1.5">
+                        {meta.providerLogo && (
+                          <Image
+                            src={meta.providerLogo}
+                            alt=""
+                            width={14}
+                            height={14}
+                            className="h-3.5 w-3.5"
+                          />
+                        )}
+                        <span className="text-sm text-marble-600">
+                          {meta.provider}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      <EloBadge elo={entry.elo} />
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      <WinLoss wins={entry.wins} losses={entry.losses} />
+                    </td>
+                    <td className="hidden px-3 py-2.5 sm:table-cell">
+                      <div className="flex justify-end">
+                        <WinRateBar pct={winPct} />
+                      </div>
+                    </td>
+                    <td className="hidden px-3 py-2.5 text-right font-mono text-sm tabular-nums text-marble-600 sm:table-cell">
+                      {entry.games}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Model Cards */}
+      <section>
+        <h2 className="section-head">Model profiles</h2>
+        <div className="mt-2 flex flex-wrap justify-center gap-x-3 gap-y-1 text-xs text-marble-700">
+          {SCORE_DIMS.map((d) => {
+            const Icon = d.icon;
+            return (
+              <span
+                key={d.key}
+                className="inline-flex items-center gap-1"
+                title={d.label}
+              >
+                <Icon className="h-3 w-3" style={{ color: d.color }} aria-hidden="true" />
+                <span>{d.label}</span>
+              </span>
+            );
+          })}
+        </div>
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {models.map((entry) => {
+            const meta = getModelMeta(entry.name);
+            const winPct =
+              entry.games > 0
+                ? Math.round((entry.wins / entry.games) * 100)
+                : 0;
+            const scores = modelScores?.[entry.name] ?? null;
+            return (
+              <Link
+                key={entry.id}
+                href={`/games?model=${encodeURIComponent(entry.name)}`}
+                className="group rounded-sm border border-marble-300/50 bg-marble-50 p-4 transition-colors hover:bg-marble-100/80"
+              >
+                <div>
+                  <div className="flex items-center gap-2.5">
+                    <ModelAvatar entry={entry} />
+                    <div>
+                      <div className="text-[15px] font-semibold text-marble-800 group-hover:underline">
+                        {meta.name}
+                      </div>
+                      <div className="text-xs text-marble-600">
+                        {meta.provider}
+                      </div>
+                    </div>
+                  </div>
+                  {scores ? (
+                    <div className="-mx-3 mt-1 flex justify-center">
+                      <DimensionRadar
+                        scores={scores}
+                        color={meta.color}
+                        size={220}
+                      />
+                    </div>
+                  ) : (
+                    <div className="mt-1 flex items-center justify-center h-[160px] text-xs text-marble-600">
+                      Scores pending
+                    </div>
+                  )}
+                  <div className="mt-1 grid grid-cols-3 gap-2">
+                    <div className="text-center">
+                      <div className="font-mono text-lg font-semibold tabular-nums">
+                        <EloBadge elo={entry.elo} />
+                      </div>
+                      <div className="text-xs text-marble-600">
+                        Elo
+                      </div>
+                    </div>
+                    <div className="text-center">
+                      <div className="font-mono text-sm font-semibold tabular-nums text-marble-700">
+                        <WinLoss wins={entry.wins} losses={entry.losses} />
+                      </div>
+                      <div className="text-xs text-marble-600">
+                        W-L
+                      </div>
+                    </div>
+                    <div className="text-center">
+                      <div className="font-mono text-sm font-semibold tabular-nums text-marble-700">
+                        {winPct}%
+                      </div>
+                      <div className="mt-0.5 mx-auto h-1 w-8 overflow-hidden rounded-full bg-marble-200">
+                        <div
+                          className="h-full rounded-full bg-patina/50"
+                          style={{ width: `${winPct}%` }}
+                        />
+                      </div>
+                      <div className="mt-0.5 text-xs text-marble-600">
+                        Win
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </Link>
+            );
+          })}
+        </div>
+      </section>
+    </div>
+  );
+}

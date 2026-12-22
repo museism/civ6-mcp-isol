@@ -1,323 +1,222 @@
-# civ6-mcp
+# civ6-mcp-isol
 
-An MCP server that lets LLM agents play full games of Civilization VI.
+**English** · [Simplified Chinese](README_CN.md)
 
-Connect any MCP-compatible client — Claude Code, Codex, Gemini CLI, or your own — to a running Civ 6 game. The agent reads game state, moves units, manages cities, conducts diplomacy, and ends turns, all through the game's own rule-enforcing APIs. No cheats, no vision model required.
+Let an AI agent play Civilization VI through the [Model Context Protocol](https://modelcontextprotocol.io/). The agent reads the map, issues orders, negotiates with other leaders, and ends turns through the game's Lua interfaces. You can watch it play or ask for advice before making a move.
 
-<!-- TODO: Add screenshot or GIF of agent playing -->
+This edition builds on [lmwilki/civ6-mcp](https://github.com/lmwilki/civ6-mcp). Its main addition is **one game per Codex chat**. Reopen a chat to resume its diary and saves, or start a new chat for a fresh game. It also adds Simplified Chinese support and checks for interrupted turns, hidden trade sessions, and discovery popups.
 
-## Capabilities
+## What the agent can do
 
-76 tools covering the full gameplay loop:
+The default server exposes 76 tools. Bound mode replaces `run_lua` with `get_session_binding`.
 
-- **Units** — list, move, attack, fortify, found cities, build improvements, promote, upgrade
-- **Cities** — inspect, set production, purchase units/buildings with gold, manage focus
-- **Map** — explore terrain, resources, fog of war; get settle and district placement advice
-- **Research** — browse tech and civic trees, set research targets
-- **Diplomacy** — relationships, modifiers, delegations, embassies, alliances, peace deals
-- **Trade** — propose and respond to deals, manage trade routes and destinations
-- **Government** — swap policy cards, change governments, choose era dedications
-- **Governors** — appoint, assign to cities, promote
-- **Religion** — found pantheons and religions, select beliefs, track spread
-- **Great People** — recruit, patronize, reject
-- **World Congress** — vote on resolutions, manage diplomatic favor
-- **Victory** — track progress across all victory conditions
-- **Game lifecycle** — save, load, launch, restart, kill
+| Area | Examples |
+| --- | --- |
+| Exploration and combat | Inspect terrain and resources, locate tribal villages, move and upgrade units, estimate combat, and fight. |
+| Cities and expansion | Compare settlement sites and district locations, set production, manage citizens, and spend gold or faith. |
+| Research and government | Choose technologies and civics, change policies, appoint governors, and select dedications. |
+| Diplomacy and trade | Answer leaders, exchange delegations, form alliances, seek peace, preview deals, and manage trade routes. |
+| Religion and victory | Choose beliefs, track religious spread, recruit Great People, vote in the World Congress, and monitor victory progress. |
+| Game management | Launch the game, list and load saves, resume a session, and review turn reports. |
 
-Every turn, `end_turn` takes before/after snapshots and reports what happened: units damaged, cities grew, production completed, threats spotted near your cities.
+`end_turn` compares snapshots before and after the turn. Its report highlights changes such as damaged units, city growth, completed production, and threats near your cities.
 
 ## Quick start
 
-### 1. Configure Civ 6
+You need Civilization VI on Steam, Python 3.12 or later, [uv](https://docs.astral.sh/uv/), and an MCP client. The guide assumes Gathering Storm. Some tools depend on expansion features.
 
-Enable the FireTuner debug interface and configure recommended settings:
+### 1. Prepare Civilization VI
 
-| Setting | Value | Why |
-|---------|-------|-----|
-| **Tuner** | Enabled | Required — opens the TCP debug port the MCP server connects to. Disables achievements. |
-| **Auto End Turn** | Disabled | The agent controls when turns end. Auto-end interferes with the blocker resolution flow. |
-| **Windowed mode** | Recommended | Lets you watch the game while the agent plays. Required for OCR-based save loading. |
+| Setting | Recommended value | Why |
+| --- | --- | --- |
+| Tuner | Enabled | Opens the FireTuner connection on TCP port `4318`. **Enabling it disables achievements.** |
+| Auto End Turn | Disabled | Gives the agent time to resolve orders and check for outstanding decisions. |
+| Display mode | Windowed | Lets you watch the game and supports menu automation using optical character recognition (OCR). |
 
-**Windows:** All three settings are available in the in-game Options menu. The Tuner setting appears as "Tuner (disables achievements)" under gameplay options.
+**Windows.** Enable the tuner in the gameplay options and run the server on Windows. Avoid WSL for the connection. The [upstream Windows setup report](https://github.com/lmwilki/civ6-mcp/issues/20) describes a working Steam installation without the SDK. For the optional FireTuner GUI, install *Sid Meier's Civilization VI SDK* under Steam's Library → Tools.
 
-**macOS:** The Tuner setting is not exposed in the menu. Edit `AppOptions.txt` directly and set `EnableTuner 1`:
+**macOS and Linux.** Set `EnableTuner 1` in the appropriate `AppOptions.txt` file.
 
-```
-~/Library/Application Support/Sid Meier's Civilization VI/Firaxis Games/Sid Meier's Civilization VI/AppOptions.txt
-```
+| Platform | File |
+| --- | --- |
+| macOS | `~/Library/Application Support/Sid Meier's Civilization VI/Firaxis Games/Sid Meier's Civilization VI/AppOptions.txt` |
+| Linux | `~/.local/share/aspyr-media/Sid Meier's Civilization VI/AppOptions.txt` |
 
-**Linux:** Same as macOS — edit `AppOptions.txt` directly and set `EnableTuner 1`:
+On Linux, use the native game build and an X11 session for menu automation. The upstream setup does not support Proton or Wine.
 
-```
-~/.local/share/aspyr-media/Sid Meier's Civilization VI/AppOptions.txt
-```
+Restart the game after changing the tuner setting. **FireTuner accepts one client at a time.** Close `FireTuner.exe` and any standalone connection test before starting a session.
 
-<details>
-<summary><strong>Windows: additional setup</strong></summary>
-
-**The Civ 6 SDK is optional.** Earlier versions of this guide said the tuner server ships with the SDK rather than the base game. A user has since reported a working connection on Windows/Steam build 1.0.12.68 with only the Tuner setting enabled and no SDK installed ([#20](https://github.com/lmwilki/civ6-mcp/issues/20)), so enabling the setting and restarting the game should be enough. This has not been checked on older builds — if the connection is refused with the setting enabled, installing the SDK is worth trying.
-
-The SDK is only needed if you want Firaxis's own `FireTuner.exe` GUI. To install it:
-1. In Steam, go to Library → filter by Tools
-2. Find and install "Sid Meier's Civilization VI SDK"
-
-**Important notes:**
-- If you do install the SDK, keep `FireTuner.exe` (its GUI tool) closed while running civ6-mcp — the game only allows **one** tuner connection at a time
-- Do **not** run from WSL — the network bridging between WSL2 and Windows is unreliable and the tuner server locks up after failed connections
-- If the connection fails, **restart the game** — the tuner often hangs after a bad handshake and won't recover until the process is recycled
-</details>
-
-<details>
-<summary><strong>Linux: additional notes</strong></summary>
-
-- The **native Linux port** is required — the FireTuner debug interface is built into the native binary. Proton/Wine builds do not expose it.
-- The game runs as a single `Civ6` process launched via Steam Linux Runtime (scout-on-soldier).
-- GUI automation (OCR-based menu navigation) requires **X11**. On Wayland, the game typically runs under XWayland which should work, but a native X11 session is most reliable.
-</details>
-
-Restart Civ 6. The game will listen on TCP port 4318 for connections.
-
-### 2. Install
+### 2. Install this edition
 
 ```bash
-git clone https://github.com/lmwilki/civ6-mcp.git
-cd civ6-mcp
-uv sync
+git clone https://github.com/museism/civ6-mcp-isol.git
+cd civ6-mcp-isol
+uv sync --locked
 ```
 
-For GUI automation features (screenshot, OCR-based menu navigation):
+The repository is named `civ6-mcp-isol`. The Python package remains `civ6-mcp` and the server command is `civ-mcp`.
+
+For menu automation, use the command for your platform in the cloned directory.
+
+| Platform | Command |
+| --- | --- |
+| Windows | `uv sync --locked --extra launcher-windows` |
+| macOS | `uv sync --locked --extra launcher-macos` |
+| Linux | `uv sync --locked --extra launcher-linux` |
+
+On Ubuntu or Debian, also run `sudo apt install xdotool tesseract-ocr`. Windows uses the system OCR language. Check that Simplified Chinese OCR is available if the game uses Chinese menus.
+
+### 3. Check the connection
+
+For a first-time setup, load a map and run this test before opening the MCP client.
 
 ```bash
-# macOS
-uv pip install 'civ6-mcp[launcher-macos]'
-
-# Windows (uses built-in Windows OCR — no external binaries needed)
-uv pip install 'civ6-mcp[launcher-windows]'
-
-# Linux (Ubuntu/Debian)
-sudo apt install xdotool tesseract-ocr
-uv pip install 'civ6-mcp[launcher-linux]'
+uv run --no-sync python scripts/test_connection.py
 ```
 
-### 3. Test the connection
+Look for `GameCore_Tuner`, `InGame` and the current turn number. A successful handshake at the main menu only confirms that the port is reachable. Wait until the map is visible before testing gameplay.
 
-With Civ 6 running and a game loaded:
+### 4. Connect your MCP client
 
-```bash
-uv run python scripts/test_connection.py
-```
+#### Codex with game binding
 
-You should see a successful handshake, a list of Lua states (GameCore_Tuner, InGame, etc.), and the current turn number. If the script says no game is loaded, the connection works but the game is at the main menu — load a game and run it again.
-
-### 4. Configure your MCP client
-
-The server runs over stdio. Point your client at it:
-
-<details>
-<summary><strong>Claude Code</strong></summary>
-
-The repo includes `.mcp.json` — detected automatically:
-
-```bash
-cd civ6-mcp
-claude
-```
-</details>
-
-<details>
-<summary><strong>Claude Desktop</strong></summary>
-
-Add to your config file:
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
-
-```json
-{
-  "mcpServers": {
-    "civ6": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/civ6-mcp", "civ-mcp"]
-    }
-  }
-}
-```
-</details>
-
-<details>
-<summary><strong>Codex</strong></summary>
-
-Add to `.codex/config.toml` in the project root:
+Create or update the `[mcp_servers.civ6]` section in the project's `.codex/config.toml`. Replace both example paths with your absolute paths. This Windows example uses the environment installed above.
 
 ```toml
 [mcp_servers.civ6]
-command = "uv"
-args = ["run", "--directory", "/path/to/civ6-mcp", "civ-mcp"]
+command = 'C:\Projects\civ6-mcp-isol\.venv\Scripts\civ-mcp.exe'
+cwd = 'C:\Projects\civ6-mcp-isol'
+startup_timeout_sec = 30
+env_vars = ["CODEX_THREAD_ID"]
+env = { PYTHONUTF8 = "1", CIV_MCP_BIND_SESSION = "1", CIV_MCP_AUTO_RECOVER = "0" }
 ```
-</details>
 
-<details>
-<summary><strong>Gemini CLI</strong></summary>
+On macOS or Linux, set `command` to the absolute path of `.venv/bin/civ-mcp`. For a Simplified Chinese overview, add `CIV_MCP_LANGUAGE = "zh-Hans"` inside the same `env` table. Reconnect the MCP server after changing the configuration or updating the code.
 
-Add to `.gemini/settings.json` in the project root:
+#### Other clients
+
+Claude Code and Gemini CLI can use the included [Claude configuration](.mcp.json) and [Gemini configuration](.gemini/settings.json) from the repository root. These configurations start a standard server without Codex chat binding.
+
+For Claude Desktop, edit `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Merge the following entry and replace the project path.
 
 ```json
 {
   "mcpServers": {
     "civ6": {
       "command": "uv",
-      "args": ["run", "--directory", "/path/to/civ6-mcp", "civ-mcp"]
+      "args": ["run", "--no-sync", "--directory", "/path/to/civ6-mcp-isol", "civ-mcp"]
     }
   }
 }
 ```
-</details>
 
-<details>
-<summary><strong>Other MCP clients</strong></summary>
+Other clients can launch `uv run --no-sync civ-mcp` in the repository root and communicate over stdio using JSON-RPC.
 
-The server speaks stdio JSON-RPC:
+### 5. Start a game
 
-```bash
-uv run civ-mcp
-```
-</details>
+Open the intended map and start a new chat. For a first check, try this prompt.
 
-### 5. Play
+> Read the game overview, list my units and cities, and suggest a plan for the next five turns. Wait for my approval before issuing orders.
 
-Load a game in Civ 6, connect your client, and try:
+In bound mode, **the first `get_game_overview` permanently links the chat to the loaded game**, even when you only ask for advice. Use `get_session_binding` to inspect the chat without claiming a map.
 
-```
-Play my Civ 6 game. Start by getting an overview, then check units and
-cities, and play through the turn.
-```
+## One game per Codex chat
 
-The agent will orient with `get_game_overview`, scan the map for threats, move units, set production and research, handle diplomacy, and end the turn.
+With `CIV_MCP_BIND_SESSION=1`, each chat can own one game and each game can have one owner.
 
-### 简体中文支持
+- **Start another game** in a new chat. **Resume a game** in its original chat. The server reuses the diary and logs across restarts. Call `get_diary` to recover the plan.
+- The local civilization, game seed, and map seed identify a game. Reusing all three makes a new map look like the original. The registry lives in `~/.civ6-mcp/bindings.sqlite3`. MCP offers no tool to transfer ownership.
+- Codex supplies a thread ID. If the server does not receive it, the agent can follow the one-time pairing instructions in [AGENTS.md](AGENTS.md) from the current chat. Never copy the ID from another chat.
+- A bound server releases the FireTuner connection after game over or 40 seconds without a gameplay request. An active tool call can finish normally. The binding persists when the connection closes.
+- Bound mode disables arbitrary Lua, scenario auto-boot, automatic forced recovery, the web API, and external telemetry. The game's own menus and your local files remain accessible to you.
 
-游戏可以保持简体中文。将 `CIV_MCP_LANGUAGE` 设为 `zh-Hans`，即可让 `get_game_overview` 用中文显示回合、收支、科研、时代和胜利条件。在 Codex 的 `[mcp_servers.civ6]` 配置中加入或合并下面这行，然后新开一个会话。
+### Saves and loading
 
-```toml
-env = { PYTHONUTF8 = "1", CIV_MCP_LANGUAGE = "zh-Hans" }
-```
+On Windows and macOS, `end_turn` requests an MCP autosave after a successful turn advance. A bound filename such as `2026-12-21-23-31_0063.Civ6Save` identifies turn 63 of the game started at 23:31 local time. The server uses a verified opening autosave's timestamp when available, otherwise the first binding time. It adds seconds only when another game already owns that minute. The prefix stays fixed.
 
-初次连接时，先进入一局游戏，再对 Codex 说「用中文概括当前局势，暂时不要执行任何操作」。其他工具的部分标签和状态码仍为英文。
+1. Call `list_saves` to list files whose prefix and save header match the bound game.
+2. Use `load_game_save("0063")` for turn 63, or pass a name from the list. `load_save(save_index=1)` uses the most recent listing and rechecks the file.
+3. After loading, call `get_game_overview` to confirm the turn. If the server requests a manual click, follow the table below first.
 
-地图沿用游戏地块坐标。**Y 增大向北，减小向南**。例如从 (9,24) 到 (9,26) 是向北两格。奇数行向东偏半格，所以相邻地块的六个方向为东北、东、东南、西南、西、西北。移动和攻击直接使用工具返回的坐标。
+The native Linux port does not reliably write custom saves. For built-in autosaves or legacy shared saves, load the file through the in-game menu and resume in the original chat.
 
-| 操作 | 可用的中文参数 |
-|---|---|
-| 选择科技 | `set_research(tech_or_civic="制陶术", category="科技")` |
-| 选择市政 | `set_research(tech_or_civic="法典", category="市政")` |
-| 安排生产 | `set_city_production(city_id=1, item_type="单位", item_name="勇士")` |
-| 购买建筑 | `purchase_item(city_id=1, item_type="建筑", item_name="纪念碑", yield_type="金币")` |
+An ordinary load uses the in-game API when available. At a confirmed main menu, `load_save_from_menu` can navigate by OCR. Keep the window visible and the entire save name readable. If loading is uncertain, check the overview and save list before doing anything else. **Use `restart_and_load` only after an explicit request to restart. It can discard unsaved progress.** Bound mode requires a verified game and a uniquely identified Windows process for forced recovery.
 
-城市编号以 `get_cities` 的结果为准。购买会立即消耗金币或信仰值。名称按当前规则集中的中文全名匹配，遇到重名或找不到时会停止操作。原有的 `TECH_POTTERY`、`UNIT_WARRIOR` 等内部 ID 仍可使用。
+### If a turn or load appears stuck
 
-**Windows 自动读档**使用系统默认的 OCR 语言。请确保 Windows 能识别简体中文，并使用窗口模式。程序会识别“单人模式”“加载游戏”“自动保存”和“继续游戏”等按钮。中文存档名需在列表中完整可见且能唯一匹配。如果名称被截断、与按钮同名或无法识别，可手动读档后继续使用 MCP。局内操作通过 FireTuner 完成，无需 OCR。
+| Signal | What to do |
+| --- | --- |
+| `TURN_IN_PROGRESS` | Another `end_turn` call is running. Wait for it to return, then check the turn number. |
+| `TURN_PROCESSING` | The original request is still pending. Check the overview. If the turn is unchanged, `end_turn` resumes the wait. |
+| `TURN_PROCESSING` with `UNKNOWN` | Check `get_game_overview` and `dismiss_popup` once. If the screen is still unclear, pause and ask the player what they see. |
+| `TURN_RETURNED` | Two checks confirmed that the player has control again. Verify the turn and any remaining orders, then submit once if ready. |
+| `NATURAL_WONDER_CLOSED` | The server closed a discovery popup using the game's callback. Check the current turn before continuing. |
+| `WAITING_FOR_USER\|NATURAL_WONDER` | Ask the player to close the discovery if it is still visible. Wait for confirmation. |
+| `WAITING_FOR_USER\|CONTINUE_GAME` | On the Windows leader screen, ask the player to click **Continue Game** once. Wait for their reply, then verify the turn. |
+| Port `4318` occupied | Wait for the previous client to release the connection, or close an idle FireTuner GUI. Retry in the game's original chat. |
 
-**读档与重启**。普通 `load_game_save` 在局内使用游戏原生接口。读档请求超时或无法确认时，它会保留游戏进程。先用 `get_game_overview` 确认当前回合。如果已在主菜单，可以调用 `load_save_from_menu`。Windows 会在游戏窗口内放大重试小字识别，识别失败时请检查窗口是否最小化或被其他应用遮挡。只有明确请求强制重启时才使用 `restart_and_load`，未保存的进度会丢失。
+In bound mode on Windows, the server can use `Lua.log` to identify a completed load while the map is unavailable. It can also recognize the English and Simplified Chinese menu buttons. A manual prompt pauses automation without another load or restart.
 
-**外交对话**按当前可见的选项处理。只剩“再见”时，工具会核对会话编号后退出。若回复后仍显示相同台词，请先用 `get_pending_diplomacy` 查看是否有新选项。交易返回 `PROPOSED` 或 `PENDING` 时，先核对 `get_pending_trades`，不要重复发送或直接接受此前的试价。
+## Playing tips
 
-**交易询价**使用 `propose_trade(mode="test")`。MCP 等待游戏确认交易会话已打开才填入条款，收到对应的询价回复后才关闭自己发起的询价并核实关闭结果。询价不会正式提交交易。若后台仍有会话但界面没有待答选项，完成单位等操作后可以正常调用 `end_turn`。它会检查游戏是否允许结束回合，并在提交前再次核对。快速交易的感叹号本身不会阻止过回合。
+**Coordinates and exploration.** Higher Y is north and higher X is east. Odd rows are offset half a tile east. From `(9,24)` to `(9,26)` is two hexes north. Pass the original tile coordinates to movement and attack tools.
 
-**回合结算**期间，游戏有时会把行动权交还给本地玩家。MCP 连续两次确认原请求已失效后会返回 `TURN_RETURNED`，不自动重发。核对当前回合和待办事项后，才可以再次提交。若游戏仍在处理，绑定会话会提前返回 `TURN_PROCESSING` 并保留原请求，避免长时间等待导致工具超时。
+Map queries, movement results, and turn reports highlight tribal villages. `get_units` lists currently visible villages within four hexes of a unit. Check the route before visiting. Automatic exploration can pass a village by, and a movement target alone does not confirm a reward.
 
-**自然奇观**可能在自动探索或回合结算时出现。MCP 会在自然奇观弹窗自己的 Lua 环境中调用游戏的原生关闭函数，并在后续画面核实关闭结果。若同时发现多个奇观，会逐个核对名称。无法确认时返回 `WAITING_FOR_USER|NATURAL_WONDER`，由玩家检查。若出现 `TURN_PROCESSING | UNKNOWN`，请让代理核对当前回合并检查一次弹窗，避免反复提交。外交、交易、议会和通用确认窗口都需单独处理。
+**Diplomacy and trade.** Check `get_pending_diplomacy` before replying to a leader. If the same text persists, look for a new choice before replying again. A verified final goodbye can close the encounter.
 
-**部落村庄**会在地图、手动移动发现和单位列表中标出。每次查询单位会汇总其四格内当前可见的村庄。自动探索期间，回合摘要也会提示新出现的村庄。距离按六角格计算，实际到达时间取决于地形和剩余移动力。工具不会自动改变路线。
+Use `propose_trade(..., mode="test")` to request a quote. The server waits for the negotiation to open, requests the price, and verifies that its own preview closed. Only use `mode="send"` to submit a proposal. After `PROPOSED` or `PENDING`, check `get_pending_trades` and `get_pending_diplomacy`. Never accept a cached quote or resend a pending proposal. A Quick Deals alert alone requires no reply.
 
-**宗教胜利**以游戏结算为准。`get_religion_spread` 和 `get_victory_progress` 在对局中显示游戏提供的团队胜利进度，另列宗教在存活主要文明中的分布。分布统计包含本方，不能单凭比例判断胜负。
+**Religion.** `get_religion_spread` and `get_victory_progress` report team victory progress separately from religious majorities across living major civilizations. The distribution includes your own civilization. Use the game's victory result to confirm a win.
 
-### Codex 一局一会话
+**Simplified Chinese.** Set `CIV_MCP_LANGUAGE=zh-Hans` for a localized overview, map labels, and selected notices. Some tool labels and status codes remain in English. Supported actions accept exact localized names from the current ruleset as well as internal IDs. Ambiguous or missing names stop the action. See the [Chinese guide](README_CN.md) for localized examples.
 
-在工作区的 `.codex/config.toml` 中，把下面的设置合并到现有的 `[mcp_servers.civ6]`。重新连接 MCP 后生效。
+| Action | Example using internal IDs |
+| --- | --- |
+| Research a technology | `set_research(tech_or_civic="TECH_POTTERY", category="tech")` |
+| Study a civic | `set_research(tech_or_civic="CIVIC_CODE_OF_LAWS", category="civic")` |
+| Train a unit | `set_city_production(city_id=1, item_type="UNIT", item_name="UNIT_WARRIOR")` |
+| Buy a building | `purchase_item(city_id=1, item_type="BUILDING", item_name="BUILDING_MONUMENT", yield_type="YIELD_GOLD")` |
 
-```toml
-env_vars = ["CODEX_THREAD_ID"]
-env = { PYTHONUTF8 = "1", CIV_MCP_LANGUAGE = "zh-Hans", CIV_MCP_BIND_SESSION = "1", CIV_MCP_AUTO_RECOVER = "0" }
-```
+Use the actual city ID from `get_cities`. Purchases spend gold or faith immediately.
 
-每开一局就新建一个 Codex 会话。进入地图后，首次调用 `get_game_overview` 会将当前会话和对局双向绑定。`get_session_binding` 只查询本会话的绑定状态。继续游戏时重新打开原会话，MCP 服务重启后也会沿用本局日记和日志。如果客户端没有传入会话 ID，代理可按 `AGENTS.md` 使用当前会话的 PowerShell 完成一次性配对。
+## Configuration
 
-对局由本地文明、游戏种子和地图种子共同识别。用相同文明手动复用两项种子会被视为原局。绑定保存在 `~/.civ6-mcp/bindings.sqlite3`，MCP 不提供换绑或强制接管工具。绑定约束这个工作区的 MCP 访问，用户仍能通过游戏菜单和文件系统管理自己的存档。
-
-存档沿用本地开局时间。例如 `2026-12-21-23-41_0063.Civ6Save` 表示该局第 63 回合。优先取经存档头核实的开局自动存档时间。若开局档已轮换或不存在，使用首次绑定时间。同一分钟出现另一局才给新局补秒。时间前缀只分配一次。`list_saves` 只列出前缀和存档头都匹配的文件，`load_game_save("0063")` 只会加载本局第 63 回合。旧版共享存档和游戏内置自动存档仍可在游戏中手动加载。
-
-开启绑定会禁用任意 Lua、自动启动读档、自动强退恢复、Web 接口和外部遥测。若无法确认当前对局，MCP 会停止操作。Windows 强制重启仍需用户明确要求，并且必须能核实当前对局和游戏进程。
-
-FireTuner 只接受一个客户端连接。绑定模式在对局结束或连续 40 秒没有操作游戏后释放连接，正在执行的长回合不会被中断。会话和对局的绑定仍保留，下次调用时会重新核实身份。Windows 上如提示 4318 端口已被占用，请等旧会话释放连接，或关闭闲置的 FireTuner 客户端，再回到对应会话调用 `get_game_overview`。无需重启游戏。
-
-Windows 绑定模式读档完成后，如果领袖画面正在等你点击“继续游戏”，MCP 会返回 `WAITING_FOR_USER|CONTINUE_GAME`。代理应立即提醒你手动点击一次，等你确认后再用 `get_game_overview` 核实回合。局内读档可通过游戏的 `Lua.log` 识别本局的加载完成事件，菜单读档可通过中英文按钮识别。此时不会自动点击、重复读档或重启。
-
-### 6. Configuration
-
-The server is configured through environment variables set in your MCP client's server entry. Anything that opens a network listener, kills the game process, or deletes files is off unless you ask for it.
+Set these variables in your MCP client's server entry. All switches are off by default. For boolean switches, an empty value or `0`, `false`, `no`, or `off` means disabled. The exception is `CIV_MCP_DISABLE_LUA`, where any nonempty value removes the tool.
 
 | Variable | Default | Effect |
-|----------|---------|--------|
-| `CIV_MCP_LANGUAGE` | unset | Set to `zh-Hans` for a Simplified Chinese game overview. The default keeps English labels for benchmark parsers. Menu recognition and localized action names work independently of this setting. |
-| `CIV_MCP_BIND_SESSION` | unset | Set to `1` in a Codex workspace to bind each chat permanently to one game and scope saves, local logs and diary access. |
-| `CIV_MCP_ENABLE_WEB` | unset | Set to `1` to start the embedded read-only dashboard API (HTTP, `127.0.0.1:8000`). Unset, the server opens no listener. Nothing in this repository needs it. |
-| `CIV_MCP_WEB_HOST` | `127.0.0.1` | Bind address for the dashboard API when it is enabled. The routes are unauthenticated — only set `0.0.0.0` on a network you trust. |
-| `CIV_MCP_WEB_PORT` | `8000` | Port for the dashboard API when it is enabled. |
-| `CIV_MCP_DISABLE_WEB` | unset | Set to `1` to keep the dashboard API off even when `CIV_MCP_ENABLE_WEB` is set. |
-| `CIV_MCP_DISABLE_LUA` | unset | Set to remove the `run_lua` tool. |
-| `CIV_MCP_AUTO_RECOVER` | unset | Set to `1` to let the server force-kill, relaunch and reload the game by itself: after 5 consecutive tool calls that cannot reach the game, and when `end_turn` detects a stuck AI turn. Unset, those cases return an explanation and leave the game alone; `restart_and_load` remains available as an explicit tool. The benchmark harness sets it. |
-| `CIV_MCP_PRUNE_OLD_SAVES` | unset | `end_turn` writes a `0_MCP_NNNN` save each turn and keeps the newest eight. Unset, only saves written by the running server process are rotated; `0_MCP_*` saves from earlier sessions are left alone (delete them yourself when you no longer want them). Set to `1` to rotate across every `0_MCP_*` save in the save folder, and to delete them all when the server auto-boots a scenario (`CIV_MCP_SAVE_FILE`). The benchmark harness sets it. |
-| `CIV_MCP_LINUX_SKIP_LUA_LOAD` | unset | Linux only. Set to `1` to make `load_game_save` skip the in-game Lua load and always use OCR menu navigation, as it did before. The benchmark harness sets it. |
+| --- | --- | --- |
+| `CIV_MCP_LANGUAGE` | Unset | Use `zh-Hans` for Simplified Chinese output. English is the default for benchmark parsers. |
+| `CIV_MCP_BIND_SESSION` | Unset | Set to `1` to isolate games by Codex chat. |
+| `CIV_MCP_ENABLE_WEB` | Unset | Enable the read-only dashboard API in standard mode. |
+| `CIV_MCP_WEB_HOST` | `127.0.0.1` | Dashboard bind address. The routes have no authentication. Keep the default for local use. |
+| `CIV_MCP_WEB_PORT` | `8000` | Dashboard HTTP port. |
+| `CIV_MCP_DISABLE_WEB` | Unset | Override `CIV_MCP_ENABLE_WEB` and keep the dashboard off. |
+| `CIV_MCP_DISABLE_LUA` | Unset | Remove `run_lua` from the tool list. |
+| `CIV_MCP_AUTO_RECOVER` | Unset | In standard mode, allow a forced restart after five consecutive connection failures or a detected turn hang. Unsaved progress can be lost. |
+| `CIV_MCP_PRUNE_OLD_SAVES` | Unset | Extend save rotation to earlier server runs. See the deletion behavior below. |
+| `CIV_MCP_LINUX_SKIP_LUA_LOAD` | Unset | On Linux, skip in-game Lua loading and use menu navigation at a confirmed main menu. |
 
-Boolean switches treat `0`, `false`, `no`, `off` and empty as unset (except `CIV_MCP_DISABLE_LUA`, where any non-empty value counts).
-
-The benchmark harness (`evals/civbench.py`) sets the opt-ins that unattended runs rely on. If you run unattended games through your own MCP client config instead, set `CIV_MCP_AUTO_RECOVER=1` and `CIV_MCP_PRUNE_OLD_SAVES=1` there.
-
-## As a benchmark
-
-Civilization VI is a compelling environment for evaluating LLM strategic reasoning. Games run 300+ turns with compounding decisions, incomplete information, and multiple competing objectives — a significant step up from single-turn or short-horizon tasks.
-
-- **Multi-turn planning** — decisions compound over hundreds of turns with delayed payoffs
-- **Incomplete information** — fog of war, hidden AI intentions, unexplored map
-- **Resource management** — balancing gold, production, science, culture, faith, and military
-- **Opponent modeling** — reading diplomatic signals, anticipating AI behavior
-- **Strategic adaptation** — responding to threats, shifting priorities mid-game
-
-The MCP interface provides a clean abstraction: the model receives narrated game state as text and responds with tool calls. All game rules are enforced by the engine. A companion web app lets you replay sessions turn by turn.
+The server normally rotates only autosaves it wrote in the current process, keeping the newest eight. With pruning enabled, standard mode can rotate older `0_MCP_*` saves and **delete all such saves** when auto-booting a scenario with `CIV_MCP_SAVE_FILE`. Bound mode limits rotation to verified saves for the current game.
 
 ## How it works
 
-```
-Claude / Any MCP Client
-    |  stdio (JSON-RPC)
-    v
-MCP Server (Python)    <- 70+ tools
-    |
-    |  Generates Lua code at runtime
-    |  TCP :4318
-    v
-Civilization VI        <- Game is the TCP server
-```
+The client sends JSON-RPC requests over stdio to the Python server. The server connects to the game's FireTuner port, runs Lua in the appropriate context, and returns a text summary. `GameCore_Tuner` handles state queries. `InGame` handles orders and UI queries. Menu OCR is separate from gameplay.
 
-The server maintains a persistent TCP connection to Civ 6 via the FireTuner debug protocol. It generates Lua code, executes it inside the game's two Lua VMs (GameCore for reading state, InGame for issuing commands), parses the output, and returns narrated text to the LLM.
+The [agent playbook](AGENTS.md) covers turn order, combat, diplomacy, and recovery. `CLAUDE.md` and `GEMINI.md` point to the same playbook. The [development log](docs/devlog/) documents the original implementation and game API behavior.
 
-The repo includes an [AGENTS.md](AGENTS.md) playbook (symlinked as `CLAUDE.md` for Claude Code) with detailed instructions for agents: turn loop, combat, diplomacy, common pitfalls. See the [devlog](docs/devlog/) for the full development story, including reverse-engineering the FireTuner protocol and the many API quirks discovered along the way.
+## Benchmarks and development
 
-## Development
+[The benchmark harness](evals/civbench.py) evaluates long-term planning, resource management, adaptation, and diplomacy under fog of war. It enables automatic recovery and save pruning for unattended runs. Keep benchmark saves separate from games you want to preserve. The [web app](web/) can replay recorded sessions turn by turn.
 
-`uv sync` installs the dependency versions pinned in `uv.lock`, including the test tools. The unit tests do not need a running game:
+Run the offline test suite from the repository root after installing the project.
 
 ```bash
-uv run pytest
+uv run --no-sync pytest tests -q
 ```
 
-The scripts under `scripts/` named `test_*.py` are manual smoke tests that talk to a live game; pytest does not collect them.
-
-## Requirements
-
-- **macOS, Windows, or Linux** with Civilization VI (Steam version, Gathering Storm DLC)
-- **Python 3.12+** with [uv](https://docs.astral.sh/uv/)
-- An **MCP client** (Claude Code, Codex, Gemini CLI, or any MCP-compatible client)
+Tests under `tests/` do not need a running game. The `scripts/test_*.py` files are manual checks for a live game and are excluded from pytest collection.
 
 ## License
 
-MIT
+[MIT](LICENSE). Original project by Liam Wilkinson.

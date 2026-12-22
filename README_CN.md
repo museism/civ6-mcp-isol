@@ -1,0 +1,222 @@
+# civ6-mcp-isol
+
+[English](README.md) · **简体中文**
+
+通过 [模型上下文协议（MCP）](https://modelcontextprotocol.io/)，让 AI 代理操作《文明 VI》。代理可以通过游戏的 Lua 接口读取地图、指挥单位、开展外交和结束回合。你既可以旁观整局，也可以先听取建议，再自行操作。
+
+本项目基于 [lmwilki/civ6-mcp](https://github.com/lmwilki/civ6-mcp) 改进，主要新增了 **Codex 一局一会话**。重开原会话就能接着使用本局日记和存档，新对局则使用新会话。这个版本还支持简体中文，并改进了回合中断、后台交易会话和发现自然奇观时的弹窗处理。
+
+## 代理能做什么
+
+默认提供 76 个工具。开启会话绑定后，`get_session_binding` 会替代 `run_lua`。
+
+| 类别 | 功能示例 |
+| --- | --- |
+| 探索与战斗 | 查看地形和资源，寻找部落村庄，移动和升级单位，预估战斗结果并发起攻击。 |
+| 城市与扩张 | 比较定居点和区域选址，安排生产，管理市民，使用金币或信仰值购买单位和建筑。 |
+| 科研与政体 | 选择科技和市政，调整政策，任命总督，选择时代献策。 |
+| 外交与贸易 | 回复领袖、互派代表团、结盟、议和、交易询价和管理商路。 |
+| 宗教与胜利 | 选择信条，追踪宗教传播，招募伟人，在世界议会投票，查看各项胜利进度。 |
+| 对局管理 | 启动游戏，列出和加载存档，恢复会话，查看回合报告。 |
+
+`end_turn` 会比较回合前后的快照，在报告中列出单位受损、城市增长、生产完成和城市附近的威胁等变化。
+
+## 快速开始
+
+准备好 Steam 版《文明 VI》、Python 3.12 或更高版本、[uv](https://docs.astral.sh/uv/) 和一个 MCP 客户端。本文以《风云变幻》规则集为例，部分工具依赖资料片功能。
+
+### 1. 配置《文明 VI》
+
+| 设置 | 建议值 | 原因 |
+| --- | --- | --- |
+| 调试器（Tuner） | 开启 | 通过 TCP 端口 `4318` 接受 FireTuner 连接。**开启后会禁用成就。** |
+| 自动结束回合 | 关闭 | 留出时间让代理处理单位指令和待决事项。 |
+| 显示模式 | 窗口化 | 方便旁观，也便于通过光学字符识别（OCR）操作游戏菜单。 |
+
+**Windows** 下，在游戏选项中开启 Tuner，并直接在 Windows 上运行服务器。建议避开 WSL。[上游的 Windows 安装反馈](https://github.com/lmwilki/civ6-mcp/issues/20) 记录了无需 SDK 即可连接的 Steam 版本。如果还需要官方 FireTuner 图形界面，可在 Steam 游戏库中筛选“工具”，安装 *Sid Meier's Civilization VI SDK*。
+
+**macOS 和 Linux** 下，在对应的 `AppOptions.txt` 文件中设置 `EnableTuner 1`。
+
+| 平台 | 文件 |
+| --- | --- |
+| macOS | `~/Library/Application Support/Sid Meier's Civilization VI/Firaxis Games/Sid Meier's Civilization VI/AppOptions.txt` |
+| Linux | `~/.local/share/aspyr-media/Sid Meier's Civilization VI/AppOptions.txt` |
+
+Linux 请使用原生游戏版本，菜单自动化建议使用 X11 会话。上游配置不支持 Proton 或 Wine。
+
+更改 Tuner 设置后重启游戏。**FireTuner 同时只能连接一个客户端。** 开始对局前，请关闭 `FireTuner.exe` 并退出独立的连接测试程序。
+
+### 2. 安装本版本
+
+```bash
+git clone https://github.com/museism/civ6-mcp-isol.git
+cd civ6-mcp-isol
+uv sync --locked
+```
+
+仓库名为 `civ6-mcp-isol`，Python 包名仍为 `civ6-mcp`，启动命令为 `civ-mcp`。
+
+如果需要自动操作菜单，在克隆后的项目目录中执行适合当前平台的命令。
+
+| 平台 | 命令 |
+| --- | --- |
+| Windows | `uv sync --locked --extra launcher-windows` |
+| macOS | `uv sync --locked --extra launcher-macos` |
+| Linux | `uv sync --locked --extra launcher-linux` |
+
+Ubuntu 或 Debian 还需执行 `sudo apt install xdotool tesseract-ocr`。Windows 会使用系统 OCR 语言。使用简体中文菜单时，请确认系统能识别简体中文。
+
+### 3. 检查连接
+
+首次配置时，先在游戏中进入地图。打开 MCP 客户端之前，可以运行以下测试。
+
+```bash
+uv run --no-sync python scripts/test_connection.py
+```
+
+请检查输出中是否有 `GameCore_Tuner`、`InGame` 和当前回合数。主菜单下握手成功只能说明端口可用。进入地图后才能验证游戏状态是否可读。
+
+### 4. 连接 MCP 客户端
+
+#### Codex 一局一会话
+
+在项目的 `.codex/config.toml` 中添加或更新 `[mcp_servers.civ6]` 配置段。两个示例路径都要换成你自己的绝对路径。下面的 Windows 配置直接使用上一步安装的虚拟环境。
+
+```toml
+[mcp_servers.civ6]
+command = 'C:\Projects\civ6-mcp-isol\.venv\Scripts\civ-mcp.exe'
+cwd = 'C:\Projects\civ6-mcp-isol'
+startup_timeout_sec = 30
+env_vars = ["CODEX_THREAD_ID"]
+env = { PYTHONUTF8 = "1", CIV_MCP_LANGUAGE = "zh-Hans", CIV_MCP_BIND_SESSION = "1", CIV_MCP_AUTO_RECOVER = "0" }
+```
+
+macOS 或 Linux 下，将 `command` 换成 `.venv/bin/civ-mcp` 的绝对路径。示例中的 `CIV_MCP_LANGUAGE = "zh-Hans"` 会启用简体中文概览。更改配置或更新代码后，请重新连接 MCP 服务。
+
+#### 其他客户端
+
+Claude Code 和 Gemini CLI 可从项目根目录使用自带的 [Claude 配置](.mcp.json) 和 [Gemini 配置](.gemini/settings.json)。这两份配置启动的是标准服务，默认不启用 Codex 会话绑定。
+
+使用 Claude Desktop 时，macOS 的配置文件是 `~/Library/Application Support/Claude/claude_desktop_config.json`，Windows 的配置文件是 `%APPDATA%\Claude\claude_desktop_config.json`。合并以下配置并替换项目路径。
+
+```json
+{
+  "mcpServers": {
+    "civ6": {
+      "command": "uv",
+      "args": ["run", "--no-sync", "--directory", "/path/to/civ6-mcp-isol", "civ-mcp"]
+    }
+  }
+}
+```
+
+其他客户端可在项目根目录执行 `uv run --no-sync civ-mcp`，通过标准输入输出（stdio）使用 JSON-RPC 通信。
+
+### 5. 开始游戏
+
+进入目标对局的地图，新建一个会话。第一次使用时，可以这样告诉代理。
+
+> 先读取游戏概览，列出我的单位和城市，给出未来五回合的计划。等我确认后再下达指令。
+
+在绑定模式下，**首次调用 `get_game_overview` 就会永久绑定当前会话和已加载的对局**，即使你只想听取建议。如果只想查询绑定状态，请使用 `get_session_binding`。
+
+## 一局一会话
+
+设置 `CIV_MCP_BIND_SESSION=1` 后，每个会话只能绑定一局游戏，每局游戏也只能绑定一个会话。
+
+- **开新局时新建会话，续玩时重开原会话。** MCP 重启后仍会沿用这局的日记和日志。调用 `get_diary` 可以回顾此前的计划。
+- 服务器根据玩家文明、游戏种子和地图种子识别对局。手动复用这三项会被识别为原局。绑定关系保存在 `~/.civ6-mcp/bindings.sqlite3`。MCP 不提供换绑工具。
+- Codex 会提供会话 ID。如果服务端没有收到，代理可在当前会话中按 [AGENTS.md](AGENTS.md) 的说明完成一次性配对。不要复制其他会话的 ID。
+- 游戏结束或连续 40 秒没有游戏操作时，绑定模式会释放 FireTuner 连接。正在执行的工具调用可以正常完成，连接释放后绑定关系仍然有效。
+- 绑定模式会禁用任意 Lua、自动启动并加载场景、自动强退恢复、Web 接口和外部遥测。你仍可通过游戏菜单和本地文件管理自己的存档。
+
+### 存档与读档
+
+在 Windows 和 macOS 上，`end_turn` 成功推进回合后会请求创建 MCP 自动存档。例如，`2026-12-21-23-31_0063.Civ6Save` 表示本地时间 23:31 开局的第 63 回合。服务器优先使用经存档头核实的开局自动存档时间。若开局档已轮换或不存在，则使用首次绑定时间。同一分钟出现另一局时才补秒，分配后的时间前缀保持不变。
+
+1. 调用 `list_saves`，列出文件名前缀和存档头都匹配本局的文件。
+2. 用 `load_game_save("0063")` 加载第 63 回合，也可以传入列表中的存档名。`load_save(save_index=1)` 会按最近一次列表中的编号选择存档，并重新核实文件。
+3. 加载后调用 `get_game_overview` 确认回合。如果收到需要手动点击的提示，先按下表处理。
+
+Linux 原生版本无法稳定写入自定义存档。游戏内置自动存档和旧版共享存档可通过游戏菜单手动加载，再回到原会话继续。
+
+普通读档优先使用局内接口。确认已在主菜单后，可用 `load_save_from_menu` 通过 OCR 操作菜单。请保持窗口可见，并让存档名完整显示。加载结果不明确时，先核对游戏概览和存档列表。**只有用户明确要求重启时才使用 `restart_and_load`，强制退出会丢失未保存的进度。** 在绑定模式下，强制恢复还需核实当前对局，并唯一确定对应的 Windows 游戏进程。
+
+### 如果回合或读档看起来卡住了
+
+| 提示 | 处理方式 |
+| --- | --- |
+| `TURN_IN_PROGRESS` | 已有一个 `end_turn` 请求正在执行。等待它返回，再检查回合数。 |
+| `TURN_PROCESSING` | 原请求仍在处理中。先查概览，如果回合没变，调用 `end_turn` 继续等待。 |
+| `TURN_PROCESSING` 同时显示 `UNKNOWN` | 调用 `get_game_overview` 和 `dismiss_popup` 各检查一次。如果仍无法判断，暂停并向玩家确认画面。 |
+| `TURN_RETURNED` | 已连续两次确认行动权回到玩家手里。核实回合和剩余指令，准备好后只提交一次。 |
+| `NATURAL_WONDER_CLOSED` | MCP 已通过游戏原生回调关闭自然奇观弹窗。先核对回合，再继续操作。 |
+| `WAITING_FOR_USER\|NATURAL_WONDER` | 提醒玩家检查画面。若发现自然奇观的弹窗仍在，请玩家关闭后回复。 |
+| `WAITING_FOR_USER\|CONTINUE_GAME` | 提醒玩家在 Windows 领袖画面点击一次 **继续游戏**，等待玩家回复后再核实回合。 |
+| 端口 `4318` 已被占用 | 等前一个客户端释放连接，或关闭闲置的 FireTuner 图形客户端，再回到原会话重试。 |
+
+Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 判断读档是否完成，也能识别中英文菜单按钮。发出手动操作提示后，代理应暂停等待，不再读档或重启。
+
+## 对局技巧
+
+**坐标与探索。** Y 增大向北，X 增大向东，奇数行向东偏半格。从 `(9,24)` 到 `(9,26)` 是向北两格。移动和攻击时直接使用工具返回的地块坐标。
+
+地图查询、移动结果和回合报告会标出部落村庄。`get_units` 汇总单位四格内当前可见的村庄。到访前先确认路线安全。自动探索可能经过村庄却不进入，移动目标也不能证明奖励已领取。
+
+**外交与贸易。** 回复领袖前先调用 `get_pending_diplomacy`。若台词没变，确认有新的选项后再回复。只剩“再见”时，工具会核实会话并结束对话。
+
+使用 `propose_trade(..., mode="test")` 询价。服务器会等交易会话打开再请求报价，并核实自己发起的询价是否已关闭。正式提交时才用 `mode="send"`。出现 `PROPOSED` 或 `PENDING` 后，先检查 `get_pending_trades` 和 `get_pending_diplomacy`。不要接受缓存中的试价或重复提交待处理的交易。快速交易的感叹号本身不需要回复。
+
+**宗教胜利。** `get_religion_spread` 和 `get_victory_progress` 会分别显示团队胜利进度，以及宗教在存活主要文明中的占多数情况。分布统计包含本方文明，最终胜负以游戏结算为准。
+
+**简体中文。** 设置 `CIV_MCP_LANGUAGE=zh-Hans` 可启用中文概览、地图标签和部分提示。部分工具标签和状态码仍为英文。支持本地化的操作可使用当前规则集中的准确中文名称，也可以继续使用 `TECH_POTTERY`、`UNIT_WARRIOR` 等内部 ID。找不到名称或遇到重名时，工具会停止操作。
+
+| 操作 | 中文参数示例 |
+| --- | --- |
+| 选择科技 | `set_research(tech_or_civic="制陶术", category="科技")` |
+| 选择市政 | `set_research(tech_or_civic="法典", category="市政")` |
+| 训练单位 | `set_city_production(city_id=1, item_type="单位", item_name="勇士")` |
+| 购买建筑 | `purchase_item(city_id=1, item_type="建筑", item_name="纪念碑", yield_type="金币")` |
+
+请使用 `get_cities` 返回的实际城市编号。购买操作会立即消耗金币或信仰值。
+
+## 环境变量
+
+在 MCP 客户端的服务器配置中设置以下变量。各开关默认关闭。布尔开关的值为空，或设为 `0`、`false`、`no`、`off` 时表示关闭。`CIV_MCP_DISABLE_LUA` 是例外，任何非空值都会移除对应工具。
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `CIV_MCP_LANGUAGE` | 未设置 | 使用 `zh-Hans` 启用简体中文输出。默认使用英文，方便基准测试解析。 |
+| `CIV_MCP_BIND_SESSION` | 未设置 | 设为 `1` 后按 Codex 会话隔离对局。 |
+| `CIV_MCP_ENABLE_WEB` | 未设置 | 在标准模式下开启只读仪表盘 API。 |
+| `CIV_MCP_WEB_HOST` | `127.0.0.1` | 仪表盘监听地址。接口没有身份验证，本机使用时建议保留默认值。 |
+| `CIV_MCP_WEB_PORT` | `8000` | 仪表盘的 HTTP 端口。 |
+| `CIV_MCP_DISABLE_WEB` | 未设置 | 覆盖 `CIV_MCP_ENABLE_WEB`，保持仪表盘关闭。 |
+| `CIV_MCP_DISABLE_LUA` | 未设置 | 从工具列表移除 `run_lua`。 |
+| `CIV_MCP_AUTO_RECOVER` | 未设置 | 标准模式下，连续五次连接失败或检测到回合卡住时允许强制重启。未保存的进度可能丢失。 |
+| `CIV_MCP_PRUNE_OLD_SAVES` | 未设置 | 将自动存档清理范围扩展至此前的运行记录。具体删除行为见下文。 |
+| `CIV_MCP_LINUX_SKIP_LUA_LOAD` | 未设置 | 仅 Linux 有效。跳过局内 Lua 读档，在确认处于主菜单后使用菜单导航。 |
+
+默认只清理当前服务进程写入的自动存档，保留最新八个。开启跨进程清理后，标准模式也会轮换旧的 `0_MCP_*` 存档。通过 `CIV_MCP_SAVE_FILE` 自动启动测试场景时，还会**删除所有这类存档**。绑定模式只清理通过本局归属检查的存档。
+
+## 工作原理
+
+客户端通过标准输入输出向 Python 服务器发送 JSON-RPC 请求。服务器连接游戏的 FireTuner 端口，在合适的 Lua 环境中执行请求，并返回文字摘要。`GameCore_Tuner` 负责读取状态，`InGame` 负责下达指令和查询界面。菜单 OCR 与局内操作相互独立。
+
+[代理操作指南](AGENTS.md) 介绍了每回合的操作顺序、战斗、外交和故障恢复。`CLAUDE.md` 和 `GEMINI.md` 指向同一份指南。[开发日志](docs/devlog/) 记录了原项目的实现过程和游戏接口行为。
+
+## 基准测试与开发
+
+[基准测试程序](evals/civbench.py) 用于评估代理在战争迷雾下的长期规划、资源管理、策略调整和外交能力。无人值守测试会自动开启故障恢复和旧存档清理。建议将测试存档与需要保留的个人存档分开。[网页应用](web/) 支持按回合回放已记录的对局。
+
+安装项目后，在仓库根目录运行离线测试。
+
+```bash
+uv run --no-sync pytest tests -q
+```
+
+`tests/` 中的测试无需启动游戏。`scripts/test_*.py` 是需要真实游戏的手动检查脚本，pytest 不会自动运行它们。
+
+## 许可证
+
+本项目采用 [MIT 许可证](LICENSE)。原项目作者为 Liam Wilkinson。

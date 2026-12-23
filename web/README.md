@@ -31,30 +31,18 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 
 ## Deploy
 
-The site is a static export served by Cloudflare Workers static assets at
-https://civ6-mcp.lwilko.com. There is no server: pages are plain files in
-`out/`, and game data is read in the browser from Convex.
+This repository does not deploy the website automatically. The static export
+is written to `out/`, and the browser reads game data from Convex.
 
-GitHub Actions deploys it (`.github/workflows/deploy-web.yml`):
-
-- on every push to `main` that touches `web/`;
-- every three hours, so new games get their pages;
-- by hand: Actions, "Deploy website", "Run workflow".
-
-Each run deploys the Convex functions, then builds and uploads the site.
-
-The workflow reads the repository secrets `CLOUDFLARE_API_TOKEN` and
-`CONVEX_DEPLOY_KEY`, and the repository variables `CLOUDFLARE_ACCOUNT_ID`,
-`NEXT_PUBLIC_CONVEX_URL` and `NEXT_PUBLIC_BLOB_BASE_URL`.
-
-To deploy from a local checkout instead:
+For a manual deployment, configure your own Convex project and replace the
+upstream domain in `wrangler.jsonc` with your own before running the following
+command from `web/`.
 
 ```bash
 NEXT_PUBLIC_CONVEX_URL=... NEXT_PUBLIC_BLOB_BASE_URL=... bun run deploy
 ```
 
-`bun run deploy` runs `next build` and then `wrangler deploy` (see
-`wrangler.jsonc`, which carries the production domain). Things to know:
+`bun run deploy` runs `next build` and then `wrangler deploy`.
 
 - The build asks Convex for the list of games and writes one page per game.
   A game that first appears after a build has no page until the next deploy.

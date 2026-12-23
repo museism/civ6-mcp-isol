@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL
 from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
+from civ_mcp.lua.turn_diplomacy import CHECK_UNIT_ORDERS
 
 
 def build_turn_screen_query() -> str:
@@ -39,6 +40,7 @@ def build_turn_status_query() -> str:
     """Inspect the native ActionPanel state without making a request or subscribing."""
     return (
         TURN_POPUP_PROBE
+        + CHECK_UNIT_ORDERS
         + """
 local function snapshot()
     local turn, me = Game.GetCurrentGameTurn(), Game.GetLocalPlayer()
@@ -67,6 +69,14 @@ local function snapshot()
         if not note or note:IsDismissed() ~= false
             or note:GetEndTurnBlocking() ~= first then return end
         blocker = "BLOCKED"
+        local ok, ready, unit = pcall(unitOrdersPending, me)
+        if ok and ready == true then
+            blocker = "UNITS"
+            pcall(function()
+                print(table.concat({"READY_UNIT", turn, unit:GetID(), unit:GetX(),
+                    unit:GetY(), unit:GetMovesRemaining()}, "|"))
+            end)
+        end
     end
     if Game.GetCurrentGameTurn() ~= turn or Game.GetLocalPlayer() ~= me then return end
     return table.concat({turn, tostring(active), tostring(sent), tostring(unready),
@@ -99,7 +109,7 @@ def parse_turn_status(lines: list[str], expected_turn: int) -> str:
     _, turn, *flags, blocker = rows[0]
     if not (turn.isascii() and turn.isdigit() and len(turn) <= 10):
         return "UNKNOWN"
-    if blocker not in {"NONE", "BLOCKED"} or any(
+    if blocker not in {"NONE", "BLOCKED", "UNITS"} or any(
         flag not in {"true", "false"} for flag in flags
     ):
         return "UNKNOWN"
@@ -116,6 +126,8 @@ def parse_turn_status(lines: list[str], expected_turn: int) -> str:
         return "IN_FLIGHT"
     if not active:
         return "UNKNOWN" if can_end else "INACTIVE"
+    if blocker == "UNITS":
+        return "UNITS"
     if can_end or blocker == "BLOCKED":
         return "RETURNED"
     return "UNKNOWN"

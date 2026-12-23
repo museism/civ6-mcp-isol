@@ -81,6 +81,9 @@ from civ_mcp.web_api import (
 
 log = logging.getLogger(__name__)
 
+# Covers setup, diary capture, dispatch, waiting and reporting together.
+_INTERACTIVE_TURN_SECONDS = 30.0
+
 
 @dataclass
 class AppContext:
@@ -91,6 +94,7 @@ class AppContext:
     spatial: SpatialTracker
     map_capture: MapCapture
     watchdog: GameOverWatchdog
+    ending_turn: bool = False
 
     def start_watchers(self) -> None:
         self.camera.start()
@@ -589,12 +593,22 @@ async def _session_middleware(
     ctx: ServerRequestContext, call_next: CallNext
 ) -> HandlerResult:
     session = ctx.lifespan_context
-    if ctx.method != "tools/call" or not isinstance(session, BoundSession):
+    if ctx.method != "tools/call" or not isinstance(
+        session, (BoundSession, AppContext)
+    ):
         return await call_next(ctx)
     # Reserve before waiting on the per-session lock. Otherwise a concurrent
     # retry could sit in the queue and end the *next* turn once the first
     # request finishes. No await between the check and the reservation.
-    ending = (ctx.params or {}).get("name") == "end_turn"
+    name = (ctx.params or {}).get("name")
+    ending = name == "end_turn"
+    if name == "get_turn_status" and session.ending_turn:
+        # Do not queue behind end_turn or disclose a bound game's data.
+        message = "TURN_IN_PROGRESS | Wait for the original end_turn call. Do not submit again."
+        return CallToolResult(
+            content=[TextContent(type="text", text=message)],
+            structured_content={"result": message},
+        )
     if ending:
         if session.ending_turn:
             message = (
@@ -605,9 +619,32 @@ async def _session_middleware(
                 content=[TextContent(type="text", text=message)], is_error=True
             )
         session.ending_turn = True
+    budget = (
+        _INTERACTIVE_TURN_SECONDS if ending and not auto_recover_enabled() else None
+    )
+    deadline = asyncio.timeout(budget)
     try:
-        async with session.lock:
-            return await session.dispatch(ctx, call_next)
+        async with deadline:
+            if isinstance(session, BoundSession):
+                async with session.lock:
+                    result = await session.dispatch(ctx, call_next)
+            else:
+                result = await call_next(ctx)
+            return result
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        message = (
+            "TURN_CHECK_REQUIRED | 本次检查已到时限。请先调用 get_turn_status 核实结算，"
+            "不要重复提交、跳过单位、读档或重启。"
+            if simplified_chinese()
+            else "TURN_CHECK_REQUIRED | The time budget elapsed. Check get_turn_status before acting. "
+            "Do not resubmit, skip units, reload or restart."
+        )
+        return CallToolResult(
+            content=[TextContent(type="text", text=message)],
+            structured_content={"result": message},
+        )
     except BindingError as exc:
         return CallToolResult(
             content=[TextContent(type="text", text=str(exc))], is_error=True
@@ -625,6 +662,7 @@ mcp = MCPServer(
         "Use native tile coordinates: +Y is north (up), -Y is south (down), "
         "+X is east. Odd rows are offset half a tile east. "
         "On TURN_CHANGED, stop issuing orders and check get_game_overview. "
+        "After REQUEST_TIMEOUT or TURN_CHECK_REQUIRED, inspect get_turn_status before any retry. "
         "Never use skip_remaining_units to resolve a turn mismatch. "
         "On WAITING_FOR_USER|NATURAL_DISASTER, ask the user to close the disaster "
         "report if visible and wait for confirmation."
@@ -808,6 +846,23 @@ async def _logged(
     start = time.monotonic()
     try:
         result = await fn()
+    except asyncio.CancelledError:
+        if tool_name == "end_turn":
+            from civ_mcp.end_turn import request_state
+
+            elapsed = int((time.monotonic() - start) * 1000)
+            state = request_state(_get_game(ctx))
+            try:
+                async with asyncio.timeout(0.5):
+                    await logger.log_tool_call(
+                        "end_turn",
+                        {},
+                        f"Error: TURN_INTERRUPTED | MCP={state}",
+                        elapsed,
+                    )
+            except (OSError, RuntimeError):
+                log.warning("Interrupted end_turn at %s after %d ms", state, elapsed)
+        raise
     except (LuaError, ValueError) as e:
         result = f"Error: {e}"
         ms = int((time.monotonic() - start) * 1000)
@@ -912,6 +967,21 @@ async def _logged(
 
 
 @mcp.tool(annotations=READ_ONLY)
+async def get_turn_status(ctx: Context) -> str:
+    """Check end_turn after a timeout without submitting, skipping or dismissing.
+
+    Reports the UI and simulation turns, pending MCP dispatch, native player
+    control and current blocker. LUA_REPLIED confirms the Lua call returned,
+    not that the turn ended. Follow the returned guidance before any retry.
+    """
+    from civ_mcp.end_turn import describe_turn_status
+
+    return await _logged(
+        ctx, "get_turn_status", {}, lambda: describe_turn_status(_get_game(ctx))
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def get_game_overview(ctx: Context) -> str:
     """Get a high-level summary of the current game state.
 
@@ -956,13 +1026,23 @@ async def get_game_overview(ctx: Context) -> str:
         zh = simplified_chinese()
         text = nr.narrate_overview(ov, zh=zh)
         pending = gs._pending_end_turn_from
-        if isinstance(pending, int) and gs._pending_end_turn and ov.turn > pending:
+        if isinstance(gs._unreported_advance, tuple) or (
+            isinstance(pending, int) and gs._pending_end_turn and ov.turn > pending
+        ):
+            if isinstance(gs._unreported_advance, tuple):
+                pending = gs._unreported_advance[0]
             text += (
                 f"\nTURN_ADVANCED | 第 {pending} 回合已推进。先调用一次 end_turn 补齐上回合报告，"
                 "此调用不会提交新回合。随后再处理新回合的单位。"
                 if zh
                 else f"\nTURN_ADVANCED | Call end_turn once to collect the pending report for turn {pending} "
                 "before issuing orders. This will not submit another turn."
+            )
+        elif gs._pending_end_turn:
+            text += (
+                "\nTURN_PENDING | 尚有结算请求待核实。先查 get_turn_status，不要重复提交或跳过单位。"
+                if zh
+                else "\nTURN_PENDING | Check get_turn_status before issuing orders. Do not resubmit or skip units."
             )
         # Check for game-over state
         gameover = await gs.check_game_over()
@@ -2236,6 +2316,7 @@ async def end_turn(
     means the previous request is preserved, so another call resumes waiting.
     TURN_IN_PROGRESS means a concurrent call was refused. Wait for the
     original tool call to return, then check get_game_overview.
+    After REQUEST_TIMEOUT or TURN_CHECK_REQUIRED call get_turn_status first.
     TURN_CHANGED means the observed turn numbers differed. Do not resubmit.
     Check get_game_overview and play the new turn if it advanced. Only a
     verified report indicates a popup. For WAITING_FOR_USER|NATURAL_DISASTER
@@ -2244,6 +2325,17 @@ async def end_turn(
     the diary entry from the first call is kept — do not repeat reflections.
     """
     gs = _get_game(ctx)
+
+    if isinstance(getattr(gs, "_unreported_advance", None), tuple):
+        before, after = gs._unreported_advance
+        gs._unreported_advance = None
+        hint = (
+            "上一份结算报告被中断，未提交新回合。请查 get_game_overview、get_notifications 和 get_units。"
+            if simplified_chinese()
+            else "The previous report was interrupted. No new turn submitted. "
+            "Check get_game_overview, get_notifications and get_units."
+        )
+        return f"Turn {before} -> {after}\nTURN_ADVANCED | {hint}"
 
     reflections = {
         "tactical": tactical,
@@ -2660,6 +2752,7 @@ async def end_turn(
     if "GAME OVER" not in result:
         _get_watchdog(ctx).arm()
 
+    gs._unreported_advance = None
     return result
 
 
@@ -3324,6 +3417,7 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
     else:
         return f"FAILED: Could not verify an active game after restarting. {result}"
 
+    gs._unreported_advance = None
     gs._pending_end_turn = False
     gs._pending_end_turn_from = None
     gs._end_turn_blocked = False

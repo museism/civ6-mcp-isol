@@ -313,7 +313,7 @@ class GameConnection:
                 await self._suspend_binding()
                 raise
             except (OSError, asyncio.IncompleteReadError) as exc:
-                if scope is not None:
+                if scope is not None or "ActionTypes.ACTION_ENDTURN" in lua_code:
                     # There is no way to know whether the engine applied a
                     # command before a disconnect. Never replay it on reload.
                     await self._suspend_binding()

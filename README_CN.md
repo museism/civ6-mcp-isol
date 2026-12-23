@@ -8,7 +8,7 @@
 
 ## 代理能做什么
 
-默认提供 76 个工具。开启会话绑定后，`get_session_binding` 会替代 `run_lua`。
+默认提供 77 个工具。开启会话绑定后，`get_session_binding` 会替代 `run_lua`。
 
 | 类别 | 功能示例 |
 | --- | --- |
@@ -144,12 +144,17 @@ Linux 原生版本无法稳定写入自定义存档。游戏内置自动存档�
 
 ### 如果回合或读档看起来卡住了
 
-| 提示 | 处理方式 |
+客户端超时后，先调用只读工具 `get_turn_status`。它会对比引擎和界面的回合号，显示游戏的结算状态，并在可核实时列出首个待命单位。`LUA_REPLIED` 只说明 Lua 调用已返回，仍需核对回合是否推进。交互模式下每次结算调用最多等待约 30 秒。非绑定模式显式开启自动恢复时，仍使用较长的等待时间。
+
+| 信号 | 处理方式 |
 | --- | --- |
+| `REQUEST_TIMEOUT`、`TURN_CHECK_REQUIRED` 或 `TURN_PENDING` | 先查 `get_turn_status`。不要用批量跳过或重复提交来测试连接。 |
+| `UNITS_NEED_ORDERS` | 用 `get_units` 找到 `ready_unit_id` 对应的单位，逐个下令。驻防和自动探索中的单位也可能保留移动力。 |
+| `TURN_RECHECK` | 调用一次 `end_turn` 核实原请求。检查待命单位后再决定是否重新提交。 |
 | `TURN_IN_PROGRESS` | 已有一个 `end_turn` 请求正在执行。等待它返回，再检查回合数。 |
 | `TURN_CHANGED` 或 `InGame` 与 `GameCore` 回合不同 | 暂停下令并查概览。若仍不同步，调用一次 `dismiss_popup` 再核实。若仍不一致，请玩家确认画面。不要跳过单位或反复提交。 |
 | `TURN_ADVANCED` | 概览已确认上次请求推进了回合。调用一次 `end_turn` 补齐上回合报告，再处理本回合的单位。 |
-| `TURN_PROCESSING` | 原请求仍在处理中。先查概览，如果回合没变且界面与引擎一致，调用 `end_turn` 继续等待。 |
+| `TURN_PROCESSING` | 保留原请求。等一会再用 `get_turn_status` 核实。若仍然无法判断，请玩家确认画面。 |
 | `TURN_PROCESSING` 同时显示 `UNKNOWN` | 调用 `get_game_overview` 和 `dismiss_popup` 各检查一次。如果仍无法判断，暂停并向玩家确认画面。 |
 | `TURN_RETURNED` | 已连续两次确认行动权回到玩家手里。核实回合和剩余指令，准备好后只提交一次。 |
 | `NATURAL_WONDER_CLOSED` | MCP 已通过游戏原生回调关闭自然奇观弹窗。先核对回合，再继续操作。 |

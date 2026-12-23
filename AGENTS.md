@@ -199,6 +199,12 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
+After `REQUEST_TIMEOUT`, `TURN_CHECK_REQUIRED` or `TURN_PENDING`, use `get_turn_status` once before issuing more orders. It never submits a turn or dismisses a popup. A completed diary entry, a unit that can move, or a Lua reply alone cannot prove that a turn was accepted or cancelled.
+
+- `UNITS_NEED_ORDERS` identifies a native unit blocker. Look up `ready_unit_id` in `get_units`, give individual orders and review the remaining units. Fortified or automated units can retain movement points. Never bulk skip to troubleshoot.
+- `TURN_RECHECK` means the game appears to have returned control while MCP still has a pending request. Use `end_turn` once to reconcile it. Only a separate call after the report and any required orders can submit the next request.
+- `TURN_IN_PROGRESS`, `IN_FLIGHT`, `INACTIVE` or `BUSY` means wait. If the status remains unclear, ask the user what is visible. Do not loop on `end_turn`.
+
 The simulation can advance while the UI still shows the previous turn. On `TURN_CHANGED` or different `InGame` and `GameCore` numbers, stop issuing orders. Check `get_game_overview`. If the numbers still differ, check `dismiss_popup` once and verify the turn again. If they remain different, ask the user what is visible. Never use `skip_remaining_units`, repeated submissions, reloads or restarts to force progress. When the turns agree, collect an outstanding report with one `end_turn` only if the overview says `TURN_ADVANCED`. Review `get_units` and new orders before ending the new turn.
 
 During turn processing a discovery or a disaster report can hold an event lock. A disaster notification alone does not establish that a report is on screen. For `NATURAL_WONDER_CLOSED`, `NATURAL_DISASTER_CLOSED` or `TURN_RETURNED`, check `get_game_overview` before continuing. For `WAITING_FOR_USER|NATURAL_WONDER` or `WAITING_FOR_USER|NATURAL_DISASTER`, stop and ask the user to close the report if still visible. Wait for their reply. Never dismiss a leader, trade, vote or confirmation as if it were a report.

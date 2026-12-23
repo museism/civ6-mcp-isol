@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING
 
 import civ_mcp.narrate as nr
@@ -27,7 +28,7 @@ from civ_mcp.natural_wonder import (
     handle_natural_disaster,
     handle_natural_wonder,
 )
-from civ_mcp.settings import simplified_chinese
+from civ_mcp.settings import auto_recover_enabled, simplified_chinese
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -76,8 +77,9 @@ async def _check_mid_turn_diplomacy(
                     "Turn paused — diplomacy changed. Recheck get_pending_diplomacy before replying.",
                     None,
                 )
-            for _ in range(10):
-                await asyncio.sleep(2)
+            long_wait = auto_recover_enabled()
+            for _ in range(10 if long_wait else 2):
+                await asyncio.sleep(2 if long_wait else 0.5)
                 turn_after = await gs.get_core_turn()
                 if (
                     turn_before is not None
@@ -158,6 +160,14 @@ async def _turn_guard_message(
     )
     if reason == "TURN_CHANGED" and turn is not None:
         return await _turn_changed(gs, turn, await gs.get_core_turn())
+    if reason == "UNITS":
+        return (
+            "Cannot end turn — UNITS_NEED_ORDERS | 游戏确认仍有单位在等命令。"
+            "请用 get_turn_status 定位首个待命单位，核对 get_units 并逐个下令。本次未提交结算，不要批量跳过。"
+            if simplified_chinese()
+            else "Cannot end turn — UNITS_NEED_ORDERS | The game has units awaiting orders. "
+            "Check get_turn_status for the first ready unit, then get_units. Give individual orders. No turn submitted."
+        )
     if reason in {"NATURAL_WONDER", "NATURAL_DISASTER"} and turn is not None:
         popup = await _world_popup(gs, turn, reason)
         if popup:
@@ -549,11 +559,13 @@ async def _pending_status(gs: GameState, turn: int | None) -> str:
     try:
         probe = build_turn_status_query()
         status = parse_turn_status(await gs.conn.execute_write(probe), expected)
-        if status == "RETURNED":
+        if status in {"RETURNED", "UNITS"}:
             # The first sample may catch a UI frame before the core has
             # accepted the request. Confirm on a separate frame.
             await asyncio.sleep(0.5)
             status = parse_turn_status(await gs.conn.execute_write(probe), expected)
+            if status in {"RETURNED", "UNITS"} and await gs.get_core_turn() != expected:
+                return "UNKNOWN"
         return status
     except (ConnectionError, TimeoutError, LuaError):
         log.debug("Turn completion status unavailable", exc_info=True)
@@ -586,7 +598,10 @@ async def _after_world_popup(gs: GameState, turn: int, result: WonderResult) -> 
         if current is not None and current > turn:
             report = await _finish_turn(gs, turn, current, gs._last_snapshot, [])
             return report + "\n" + result.message
-    if gs._pending_end_turn and await _pending_status(gs, current) == "RETURNED":
+    if gs._pending_end_turn and await _pending_status(gs, current) in {
+        "RETURNED",
+        "UNITS",
+    }:
         return _turn_returned(gs) + "\n" + result.message
     guidance = (
         "请先用 get_game_overview 核对回合。若仍是原回合，调用 end_turn 继续处理。未重发结算请求。"
@@ -598,8 +613,15 @@ async def _after_world_popup(gs: GameState, turn: int, result: WonderResult) -> 
 
 async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str | None]:
     status = await _pending_status(gs, turn)
-    if status == "RETURNED":
-        return status, _turn_returned(gs)
+    if status in {"RETURNED", "UNITS"}:
+        message = _turn_returned(gs)
+        if status == "UNITS":
+            message += "\nUNITS_NEED_ORDERS | " + (
+                "仍有单位在等命令。用 get_units 核实并逐个下令，不要批量跳过。"
+                if simplified_chinese()
+                else "Check get_units and give individual orders before ending the turn."
+            )
+        return status, message
     if turn is not None:
         popup = await _world_popup(gs, turn, status)
         if popup:
@@ -623,6 +645,133 @@ async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str |
             guidance = "请告知用户当前显示的窗口，确认界面内容后再继续。"
         return status, f"Turn paused — {status} | {guidance}未重发结算请求。"
     return status, None
+
+
+def _processing_message(status: str) -> str:
+    prompt = (
+        "保留原结算请求，未重发。请先用 get_turn_status 核实行动权，"
+        "勿跳过单位、读档或重启。"
+        if simplified_chinese()
+        else "The outstanding request is preserved. Check get_turn_status. "
+        "Do not skip units, reload or restart."
+    )
+    if status == "UNKNOWN":
+        prompt = (
+            "无法确认行动权。请核对 get_game_overview 并检查一次 dismiss_popup。"
+            "仍不明确时请用户确认画面，不要循环提交。"
+            if simplified_chinese()
+            else "Control is unconfirmed. Check get_game_overview and dismiss_popup once. "
+            "If still unclear, ask the player what is visible. Do not loop."
+        )
+    return f"Turn paused — TURN_PROCESSING | {status} | {prompt}"
+
+
+def request_state(gs: GameState) -> str:
+    """Describe what this process actually saw, independently of the engine."""
+    if gs._unreported_advance is not None:
+        before, after = gs._unreported_advance
+        return f"ADVANCED({before}->{after})"
+    if not gs._pending_end_turn:
+        return "NO_PENDING"
+    state = "LUA_REPLIED" if gs._turn_acknowledged else "DISPATCH_UNCONFIRMED"
+    return f"{state}({gs._pending_end_turn_from})"
+
+
+async def describe_turn_status(gs: GameState) -> str:
+    """Read only. Never call popup handlers, respond, submit or clear pending."""
+    core = await gs.get_core_turn()
+    lines = await gs.conn.execute_write(build_turn_status_query())
+    rows = [line.split("|") for line in lines if line.startswith("TURN_STATUS|")]
+    row = rows[0] if len(rows) == 1 else []
+    ui = (
+        int(row[1])
+        if len(row) > 2 and row[1].isascii() and row[1].isdigit() and len(row[1]) <= 10
+        else None
+    )
+    status = parse_turn_status(lines, core) if core is not None else "UNKNOWN"
+    details = f"GameCore={core}, InGame={ui}, MCP={request_state(gs)}"
+    if len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
+        details += f", active={row[2]}, sent={row[3]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
+        if row[-1] in {"NONE", "BLOCKED", "UNITS"}:
+            details += f", blocker={row[-1]}"
+    if ui == core and status == "UNITS":
+        candidates = [line for line in lines if line.startswith("READY_UNIT|")]
+        if len(candidates) == 1 and re.fullmatch(
+            r"READY_UNIT(?:\|[0-9]{1,10}){5}", candidates[0]
+        ):
+            _, turn, uid, x, y, moves = candidates[0].split("|")
+            if int(turn) == core and int(moves) > 0:
+                details += f", ready_unit_id={uid} ({x},{y}) moves={moves}"
+    zh = simplified_chinese()
+    if core is not None and ui is not None and core != ui:
+        code = "TURN_CHANGED"
+        hint = (
+            "界面与引擎尚未同步。先查 get_game_overview，暂停下令。"
+            if zh
+            else "Check get_game_overview. Do not issue orders until both turns agree."
+        )
+    elif core is None or ui is None:
+        code = "TURN_UNCONFIRMED"
+        hint = (
+            "无法核实回合，请检查游戏画面，勿重发。"
+            if zh
+            else "Check the screen. Do not resubmit."
+        )
+    elif gs._unreported_advance is not None or (
+        gs._pending_end_turn
+        and gs._pending_end_turn_from is not None
+        and core > gs._pending_end_turn_from
+    ):
+        code = "TURN_ADVANCED"
+        hint = (
+            "用一次 end_turn 领取上次报告，再检查新回合的单位。"
+            if zh
+            else "Collect the previous report with end_turn once, then review the new turn."
+        )
+    elif status.startswith("PANEL|") or status == "NATURAL_WONDER":
+        code = status
+        hint = (
+            "请检查所列窗口。不要重复提交结算。"
+            if zh
+            else "Inspect the indicated screen. Do not resubmit."
+        )
+    elif status in {"RETURNED", "UNITS"}:
+        if gs._pending_end_turn:
+            code = "TURN_RECHECK"
+            hint = (
+                "游戏显示本地行动权。用一次 end_turn 复核原请求，本次不会重发。再查 get_units。"
+                if zh
+                else "Use end_turn once to reconcile the pending request without resending, then check get_units."
+            )
+        elif status == "UNITS":
+            code = "UNITS_NEED_ORDERS"
+            hint = (
+                "仍有待命单位，请查 get_units 并逐个下令，不要批量跳过。"
+                if zh
+                else "Use get_units and issue individual orders. Do not skip all units."
+            )
+        else:
+            code = "LOCAL_CONTROL"
+            hint = (
+                "本地回合。检查 get_notifications 和 get_units 后再决定是否结算。"
+                if zh
+                else "Review get_notifications and get_units before deciding whether to end the turn."
+            )
+    elif status in {"IN_FLIGHT", "INACTIVE", "BUSY"}:
+        code = "TURN_PROCESSING"
+        hint = (
+            "等待处理，勿重发或跳过单位。稍后查 get_turn_status。"
+            if zh
+            else "Wait and recheck get_turn_status. Do not resubmit or skip units."
+        )
+    else:
+        code = "TURN_UNCONFIRMED"
+        hint = (
+            "先检查 get_game_overview 和 dismiss_popup。仍不明确时请用户确认画面，不要循环提交。"
+            if zh
+            else "Check get_game_overview and dismiss_popup once. If unclear, ask the player. Do not loop."
+        )
+    return f"{code} | {details}, native={status} | {hint}"
 
 
 async def _resolve_local_blockers(
@@ -1115,28 +1264,12 @@ async def _resolve_local_blockers(
                     hard_blockers.append((blocking_type, blocking_msg))
                     continue
 
-                # --- Units blocking: auto-skip if all have 0 moves ---
-                if blocking_type == "ENDTURN_BLOCKING_UNITS":
-                    try:
-                        check_lua = (
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"local anyMoves = false; "
-                            f"for _, u in Players[me]:GetUnits():Members() do "
-                            f"  if u:GetX() ~= -9999 and u:GetMovesRemaining() > 0 then "
-                            f"    anyMoves = true; break end end; "
-                            f"if not anyMoves then "
-                            f"  for _, u in Players[me]:GetUnits():Members() do "
-                            f"    if u:GetX() ~= -9999 then UnitManager.FinishMoves(u) end "
-                            f'  end; print("AUTO_SKIPPED") '
-                            f'else print("UNITS_NEED_ORDERS") end; '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        skip_lines = await gs.conn.execute_read(check_lua)
-                        if any("AUTO_SKIPPED" in l for l in skip_lines):
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug("Auto-skip 0-move units failed", exc_info=True)
+                # The UI guard verifies actual ready units at preflight and
+                # dispatch. Never consume moves to clear a stale notification.
+                if blocking_type in {
+                    "ENDTURN_BLOCKING_UNITS",
+                    "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS",
+                }:
                     hard_blockers.append((blocking_type, blocking_msg))
                     continue
 
@@ -1317,9 +1450,16 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     if gs._pending_end_turn:
         # LocalPlayerTurnUnready can restore the human turn while a leader
         # encounter is still open. A follow-up call must first reconcile it.
-        _, decision = await _pending_decision(gs, turn_at_entry)
+        status, decision = await _pending_decision(gs, turn_at_entry)
         if decision:
             return decision
+        if not auto_recover_enabled():
+            current = await gs.get_core_turn()
+            if current is not None and current > turn_at_entry:
+                return await _finish_turn(
+                    gs, turn_at_entry, current, gs._last_snapshot, []
+                )
+            return _processing_message(status)
     else:
         # After a server restart the in-memory pending flag is gone. Verify
         # control before resolving any units, policies or popups, too.
@@ -1387,7 +1527,9 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         gs._last_snapshot = snap_before
         gs._pending_end_turn = True
         gs._pending_end_turn_from = turn_before
+        gs._turn_acknowledged = False
         reply = await gs.conn.execute_write(lua)
+        gs._turn_acknowledged = "OK:TURN_ENDED" in reply
         if "OK:TURN_ENDED" not in reply and any(
             line.startswith("TURN_BLOCKED|") for line in reply
         ):
@@ -1423,8 +1565,25 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
             if popup:
                 return await _after_world_popup(gs, turn_before, popup)
 
-    # Phase 2: slow GameCore polling. A bound chat returns a status at
-    # the first diplomacy checkpoint, comfortably before the client timeout.
+    # Both unbound and bound interactive clients need a prompt reply. A
+    # single diplomacy check catches decisions that arrived during movement.
+    if not advanced and not auto_recover_enabled():
+        message, observed = await _check_mid_turn_diplomacy(gs, turn_before)
+        if message is not None:
+            return message
+        if observed is None:
+            status, decision = await _pending_decision(gs, turn_after)
+            if decision:
+                return decision
+            observed = await gs.get_core_turn()
+            if observed is None or observed <= turn_before:
+                return _processing_message(status)
+        return await _finish_turn(
+            gs, turn_before, observed, snap_before, threats_before
+        )
+
+    # Only clients explicitly opting into automatic hang recovery use the
+    # extended wait. A timeout from an interactive client is never a hang.
     if not advanced:
         # 10 min total: AI can take several minutes on large maps with wars.
         # Quick polls early (catch fast turns), then escalate to 30s intervals.
@@ -1514,35 +1673,9 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
                     turn_after = observed_turn
                     advanced = True
                     break
-                status, decision = await _pending_decision(gs, turn_after)
+                _, decision = await _pending_decision(gs, turn_after)
                 if decision:
                     return decision
-                if strict_mode():
-                    # A turn can advance during the asynchronous UI checks.
-                    turn_after = await gs.get_core_turn()
-                    if (
-                        turn_after is not None
-                        and turn_before is not None
-                        and turn_after > turn_before
-                    ):
-                        advanced = True
-                        break
-                    prompt = (
-                        "仍未确认回合推进。保留原结算请求，未重发。请先核对 get_game_overview，"
-                        "若仍在原回合，可用 end_turn 继续等待。不要读档或重启。"
-                        if simplified_chinese()
-                        else "Turn advance unconfirmed. The previous request is preserved. "
-                        "Check get_game_overview and use end_turn to resume waiting if still on the same turn."
-                    )
-                    if status == "UNKNOWN":
-                        prompt = (
-                            "无法确认行动权，未重发结算。请核对 get_game_overview 并检查 dismiss_popup。"
-                            "若未找到可处理的窗口且没有进展，暂停并请用户确认画面，不要循环等待。"
-                            if simplified_chinese()
-                            else "Control is unconfirmed. Check get_game_overview and dismiss_popup. "
-                            "If the screen is still unclear, pause and ask the user what is visible. Do not loop."
-                        )
-                    return f"Turn paused — TURN_PROCESSING | {status} | {prompt}"
 
     # Phase 3: long-running clients that do not use the chat timeout.
     # AI processing either completed (blocker is on our side) or is
@@ -1718,6 +1851,9 @@ async def _report_advance(
     snap_before: lq.TurnSnapshot | None,
     threats_before: list[lq.ThreatInfo],
 ) -> str:
+    # Keep a receipt through snapshot capture, autosave and logging. If the
+    # client cancels during reporting, a retry must not end the next turn.
+    gs._unreported_advance = (turn_before, turn_after)
     gs._pending_end_turn = False
     gs._pending_end_turn_from = None
     gs._last_snapshot = None

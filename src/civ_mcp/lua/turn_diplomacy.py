@@ -61,12 +61,50 @@ _CHECK_BACKGROUND = """
 """
 
 
+# ActionPanel routes these blockers to a ready unit even if CanEndTurn is
+# true. Use its native ready list, which excludes automated units. Neither
+# a command notification nor a sleeping unit's movement points suffice.
+CHECK_UNIT_ORDERS = """
+local function unitOrdersPending(me)
+    local first = NotificationManager.GetFirstEndTurnBlocking(me)
+    local kinds = EndTurnBlockingTypes
+    if type(first) ~= "number" or first == kinds.NO_ENDTURN_BLOCKING then return false end
+    if first ~= kinds.ENDTURN_BLOCKING_UNITS
+        and first ~= kinds.ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS
+        and first ~= kinds.ENDTURN_BLOCKING_STACKED_UNITS then return false end
+    local note = NotificationManager.FindEndTurnBlocking(first, me)
+    if not note or note:IsDismissed() ~= false or note:GetEndTurnBlocking() ~= first then
+        return false
+    end
+    local units = Players[me]:GetUnits()
+    if units.GetFirstReadyUnit then
+        local unit = units:GetFirstReadyUnit()
+        if unit and unit:GetX() >= 0 and unit:GetMovesRemaining() > 0
+            and (not unit.IsReadyToMove or unit:IsReadyToMove() == true) then
+            return true, unit
+        end
+        return false
+    end
+    -- Older rulesets may expose readiness on each unit only.
+    for _, unit in units:Members() do
+        if unit:GetX() >= 0 and unit:GetMovesRemaining() > 0
+            and unit:IsReadyToMove() == true
+            and UnitManager.GetActivityType(unit) == ActivityTypes.ACTIVITY_AWAKE then
+            return true, unit
+        end
+    end
+    return false
+end
+"""
+
+
 def _guard(turn: int, session: DiplomacySession | None) -> str:
     """Recheck the turn and all participants in the Lua frame used for dispatch."""
     other = lua_int(session.other_player_id) if session else -1
     sid = lua_int(session.session_id) if session else -1
     return (
         POPUP_VISIBILITY
+        + CHECK_UNIT_ORDERS
         + f"""
 local function checkTurn()
     local me = Game.GetLocalPlayer()
@@ -95,6 +133,9 @@ local function checkTurn()
         end
     end
     if found ~= (other >= 0) then return nil, "CHANGED" end
+    -- A missing optional API must not bypass the existing readiness checks.
+    local supported, needsOrders = pcall(unitOrdersPending, me)
+    if supported and needsOrders then return nil, "UNITS" end
     {_CHECK_BACKGROUND if session else 'return "CLEAR"'}
 end
 local ok, state, reason = pcall(checkTurn)

@@ -68,6 +68,8 @@ class GameState:
         )
         self._end_turn_blocked: bool = False  # last end_turn hit a blocker (diplo/WC)
         self._pending_end_turn: bool = False  # ACTION_ENDTURN already in flight
+        self._turn_acknowledged = False  # Lua returned after RequestAction
+        self._unreported_advance: tuple[int, int] | None = None
         self._pending_end_turn_from: int | None = (
             None  # turn number when ACTION_ENDTURN was sent
         )
@@ -124,6 +126,9 @@ class GameState:
                 if self._game_identity is not None and new_id != self._game_identity:
                     log.info("Game changed: %s → %s", self._game_identity, new_id)
                     self._last_snapshot = None
+                    self._unreported_advance = None
+                    self._pending_end_turn = False
+                    self._pending_end_turn_from = None
                     self._diary_written_turn = None
                     self._last_game_over = None
                     self._save_load_history = []
@@ -1955,6 +1960,7 @@ class GameState:
         import time
 
         # Neither a named nor an indexed load may inherit a diplomacy wait.
+        self._unreported_advance = None
         self._pending_end_turn = False
         self._pending_end_turn_from = None
         self._end_turn_blocked = False

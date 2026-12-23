@@ -8,7 +8,7 @@ This edition builds on [lmwilki/civ6-mcp](https://github.com/lmwilki/civ6-mcp). 
 
 ## What the agent can do
 
-The default server exposes 76 tools. Bound mode replaces `run_lua` with `get_session_binding`.
+The default server exposes 77 tools. Bound mode replaces `run_lua` with `get_session_binding`.
 
 | Area | Examples |
 | --- | --- |
@@ -144,12 +144,17 @@ An ordinary load uses the in-game API when available. At a confirmed main menu, 
 
 ### If a turn or load appears stuck
 
+After a client timeout, call `get_turn_status` first. This read-only tool compares the simulation and UI turns, reports native turn flags, and shows the first unit awaiting orders when available. `LUA_REPLIED` means the Lua call returned. Only a confirmed advance proves the turn ended. Interactive requests have a 30-second budget. Unbound clients that explicitly enable automatic recovery retain the longer wait.
+
 | Signal | What to do |
 | --- | --- |
+| `REQUEST_TIMEOUT`, `TURN_CHECK_REQUIRED` or `TURN_PENDING` | Inspect `get_turn_status` before issuing more orders. Do not bulk skip or resubmit to test the connection. |
+| `UNITS_NEED_ORDERS` | Find `ready_unit_id` in `get_units` and give that unit orders. Fortified and automated units may retain movement points. |
+| `TURN_RECHECK` | Use `end_turn` once to reconcile the pending request. Review units before making a fresh submission. |
 | `TURN_IN_PROGRESS` | Another `end_turn` call is running. Wait for it to return, then check the turn number. |
 | `TURN_CHANGED` or different `InGame` and `GameCore` turns | Stop issuing orders. Check the overview. If still out of sync, use `dismiss_popup` once and recheck. If the mismatch persists, ask the player what they see. Never skip units to force progress. |
 | `TURN_ADVANCED` | The overview confirms that a previous request advanced the game. Call `end_turn` once to collect its report before issuing new orders. |
-| `TURN_PROCESSING` | The original request is still pending. Check the overview. If the turn is unchanged, `end_turn` resumes the wait. |
+| `TURN_PROCESSING` | The original request is preserved. Wait before checking `get_turn_status`. If still unclear, ask the player what is visible. |
 | `TURN_PROCESSING` with `UNKNOWN` | Check `get_game_overview` and `dismiss_popup` once. If the screen is still unclear, pause and ask the player what they see. |
 | `TURN_RETURNED` | Two checks confirmed that the player has control again. Verify the turn and any remaining orders, then submit once if ready. |
 | `NATURAL_WONDER_CLOSED` | The server closed a discovery popup using the game's callback. Check the current turn before continuing. |

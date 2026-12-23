@@ -16,8 +16,17 @@ from civ_mcp.lua.turn_diplomacy import (
     build_checked_end_turn,
     build_turn_probe,
 )
-from civ_mcp.lua.turn_status import build_turn_status_query, parse_turn_status
-from civ_mcp.natural_wonder import WonderResult, handle_natural_wonder
+from civ_mcp.lua.turn_status import (
+    build_turn_screen_query,
+    build_turn_status_query,
+    parse_turn_screen,
+    parse_turn_status,
+)
+from civ_mcp.natural_wonder import (
+    WonderResult,
+    handle_natural_disaster,
+    handle_natural_wonder,
+)
 from civ_mcp.settings import simplified_chinese
 
 if TYPE_CHECKING:
@@ -69,7 +78,7 @@ async def _check_mid_turn_diplomacy(
                 )
             for _ in range(10):
                 await asyncio.sleep(2)
-                turn_after = await _get_turn_number(gs)
+                turn_after = await gs.get_core_turn()
                 if (
                     turn_before is not None
                     and turn_after is not None
@@ -91,27 +100,71 @@ async def _check_mid_turn_diplomacy(
         return None, None
 
 
-async def _get_turn_number(gs: GameState) -> int | None:
-    """Read the current game turn number."""
+async def _turn_screen(gs: GameState) -> tuple[int | None, str]:
     try:
-        lines = await gs.conn.execute_read(
-            'print(Game.GetCurrentGameTurn()); print("---END---")'
-        )
-        if lines:
-            return int(lines[0])
-    except (LuaError, ValueError, IndexError):
-        pass
+        return parse_turn_screen(await gs.conn.execute_write(build_turn_screen_query()))
+    except (ConnectionError, TimeoutError, LuaError):
+        log.debug("UI turn unavailable", exc_info=True)
+        return None, "UNKNOWN"
+
+
+async def _world_popup(gs: GameState, turn: int, panel: str) -> WonderResult | None:
+    """Only an identified informational screen can unlock a turn in progress."""
+    if panel == "NATURAL_WONDER":
+        return await handle_natural_wonder(gs.conn, turn, visible_hint=True)
+    if panel in {"NATURAL_DISASTER", "PANEL|NaturalDisasterPopup"}:
+        return await handle_natural_disaster(gs.conn, turn, visible_hint=True)
     return None
 
 
-async def _turn_guard_message(gs: GameState, lines: list[str]) -> str:
+async def _turn_changed(
+    gs: GameState, expected: int, observed: int | None, source: str = "GameCore"
+) -> str:
+    """Never apply an earlier request to a newer turn, even after a popup closes."""
+    ui_turn, panel = await _turn_screen(gs)
+    details = (
+        f"expected={expected}, {source}={observed}, InGame={ui_turn}, screen={panel}"
+    )
+    popup = None
+    # The engine may have advanced one turn while the UI is still showing
+    # the old turn's cinematic. Never close anything on an unrelated turn.
+    if (
+        source == "GameCore"
+        and ui_turn is not None
+        and observed == ui_turn + 1
+        and expected in (ui_turn, observed)
+    ):
+        popup = await _world_popup(gs, ui_turn, panel)
+    if popup and not popup.verified:
+        return f"Turn paused — {popup.message}\nTURN_CHANGED | {details}"
+    guidance = (
+        "回合读数不一致，未提交结算。请用 get_game_overview 核对回合。"
+        "若已推进，按新回合行动；若仍不一致，暂停并请用户核实画面。不要反复提交或读档。"
+        if simplified_chinese()
+        else "The turn has changed. No end-turn action submitted. Check get_game_overview. "
+        "If advanced, play the new turn. If still inconsistent, pause and ask the player. Do not retry or reload."
+    )
+    extra = f"\n{popup.message}" if popup else ""
+    return f"Cannot end turn — TURN_CHANGED | {details} | {guidance}{extra}"
+
+
+async def _turn_guard_message(
+    gs: GameState, lines: list[str], turn: int | None = None
+) -> str:
     """Report an engine blocker without inventing a reply to a hidden session."""
     reason = next(
         (s.split("|", 1)[1] for s in lines if s.startswith("TURN_BLOCKED|")),
         "UNKNOWN",
     )
-    if reason == "NATURAL_WONDER":
-        return "Turn paused — NATURAL_WONDER_VISIBLE | Use dismiss_popup, then check get_game_overview. No turn submitted."
+    if reason == "TURN_CHANGED" and turn is not None:
+        return await _turn_changed(gs, turn, await gs.get_core_turn())
+    if reason in {"NATURAL_WONDER", "NATURAL_DISASTER"} and turn is not None:
+        popup = await _world_popup(gs, turn, reason)
+        if popup:
+            return await _after_world_popup(gs, turn, popup)
+        return (
+            "Turn paused — screen changed. Check get_game_overview. No turn submitted."
+        )
     if reason == "NOT_READY":
         report = "Cannot end turn: UI.CanEndTurn() did not confirm readiness."
         try:
@@ -126,7 +179,6 @@ async def _turn_guard_message(gs: GameState, lines: list[str]) -> str:
         "DECISION": "A decision screen is visible. Use dismiss_popup to identify the panel without answering it.",
         "ALREADY_SENT": "The game still has an end-turn request. Check get_game_overview before continuing.",
         "PROCESSING": "The game is processing messages. Check get_game_overview before continuing.",
-        "TURN_CHANGED": "The turn has changed. Check get_game_overview.",
         "INACTIVE": "Local turn inactive. Wait for the next turn.",
         "QUEUED": "Diplomacy queue not clear. Check get_pending_diplomacy.",
         "INCOMING": "Possible incoming request. Check get_pending_diplomacy and get_pending_trades.",
@@ -524,13 +576,13 @@ def _turn_returned(gs: GameState) -> str:
     return f"Turn paused — TURN_RETURNED | {message}"
 
 
-async def _after_wonder(gs: GameState, turn: int, result: WonderResult) -> str:
-    """Closing the discovery can advance the game or return control to us."""
+async def _after_world_popup(gs: GameState, turn: int, result: WonderResult) -> str:
+    """Closing a report can advance the game or return control to us."""
     if not result.verified:
         return "Turn paused — " + result.message
     for _ in range(3):
         await asyncio.sleep(0.5)
-        current = await _get_turn_number(gs)
+        current = await gs.get_core_turn()
         if current is not None and current > turn:
             report = await _finish_turn(gs, turn, current, gs._last_snapshot, [])
             return report + "\n" + result.message
@@ -541,17 +593,20 @@ async def _after_wonder(gs: GameState, turn: int, result: WonderResult) -> str:
         if simplified_chinese()
         else "Check get_game_overview first. If still on the same turn use end_turn to continue. Nothing was resent."
     )
-    return f"Turn paused — NATURAL_WONDER_CLOSED | {result.message} {guidance}"
+    return f"Turn paused — {result.kind}_CLOSED | {result.message} {guidance}"
 
 
 async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str | None]:
     status = await _pending_status(gs, turn)
     if status == "RETURNED":
         return status, _turn_returned(gs)
-    if status == "NATURAL_WONDER" and turn is not None:
-        wonder = await handle_natural_wonder(gs.conn, turn, visible_hint=True)
-        if wonder:
-            return status, await _after_wonder(gs, turn, wonder)
+    if turn is not None:
+        popup = await _world_popup(gs, turn, status)
+        if popup:
+            message = await _after_world_popup(gs, turn, popup)
+            if not popup.verified:
+                message += f"\n{status}"
+            return status, message
     if status.startswith("PANEL|"):
         name = status.split("|", 1)[1]
         if name in {"DiplomacyActionView", "DiplomacyDealView", "LeaderScene"}:
@@ -586,12 +641,6 @@ async def _resolve_local_blockers(
                 "Turn paused — "
                 + pre_dismiss
                 + ". Verify the panel before ending the turn."
-            )
-        if strict_mode() and "Popup closure unconfirmed" in pre_dismiss:
-            return (
-                "Turn paused — "
-                + pre_dismiss
-                + ". Check the visible screen before continuing."
             )
         if strict_mode() and pre_dismiss.startswith(
             (
@@ -1118,7 +1167,7 @@ async def _resolve_local_blockers(
             # If we have hard blockers, check if turn advanced externally
             # (e.g. game auto-end-turn after skip_remaining_units)
             if hard_blockers:
-                turn_now = await _get_turn_number(gs)
+                turn_now = await gs.get_core_turn()
                 if (
                     turn_now is not None
                     and turn_at_entry is not None
@@ -1207,7 +1256,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
 
     # Record turn number at entry so we can detect external advancement
     # (e.g. game auto-ends turn when skip_remaining_units finishes all moves)
-    turn_at_entry = await _get_turn_number(gs)
+    turn_at_entry = await gs.get_core_turn()
     if turn_at_entry is None:
         return await _turn_guard_message(gs, [])
     pending_from = gs._pending_end_turn_from if gs._pending_end_turn else None
@@ -1218,7 +1267,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
             gs, pending_from, turn_at_entry, gs._last_snapshot, []
         )
     if pending_from is not None and turn_at_entry < pending_from:
-        if await _get_turn_number(gs) == turn_at_entry:
+        if await gs.get_core_turn() == turn_at_entry:
             gs._pending_end_turn = False
             gs._pending_end_turn_from = None
             gs._last_snapshot = None
@@ -1227,9 +1276,9 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
                 f"Turn paused — TURN_REGRESSED | {pending_from} -> {turn_at_entry}. "
                 "Check get_game_overview and verify the loaded save. No action submitted."
             )
-        return await _turn_guard_message(gs, ["TURN_BLOCKED|TURN_CHANGED"])
+        return await _turn_changed(gs, pending_from, turn_at_entry)
     if expected_turn is not None and turn_at_entry != expected_turn:
-        return await _turn_guard_message(gs, ["TURN_BLOCKED|TURN_CHANGED"])
+        return await _turn_changed(gs, expected_turn, turn_at_entry)
 
     # 1. A hidden EQUALIZE session may outlive the preview without leaving
     # anything to answer. Never close it or accept its cached terms.
@@ -1276,14 +1325,8 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         # control before resolving any units, policies or popups, too.
         check = await gs.conn.execute_write(build_turn_probe(turn_at_entry, background))
         results = [s for s in check if s.startswith(("BACKGROUND|", "TURN_BLOCKED|"))]
-        if results == ["TURN_BLOCKED|NATURAL_WONDER"]:
-            wonder = await handle_natural_wonder(
-                gs.conn, turn_at_entry, visible_hint=True
-            )
-            if wonder:
-                return await _after_wonder(gs, turn_at_entry, wonder)
         if len(results) != 1 or not results[0].startswith("BACKGROUND|"):
-            return await _turn_guard_message(gs, check)
+            return await _turn_guard_message(gs, check, turn_at_entry)
         expected = results[0].split("|", 1)[1]
         blocker = await _resolve_local_blockers(gs, turn_at_entry)
         if blocker:
@@ -1293,18 +1336,20 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     # When re-entering after mid-turn diplomacy (_pending_end_turn=True),
     # the turn may have already advanced. Use the previous call's snapshot
     # as the baseline so the diff captures what changed across the turn.
-    if gs._pending_end_turn and gs._last_snapshot is not None:
+    # A cached snapshot is only an event baseline. A failed read must
+    # never turn the previous turn's cached number into a permanent veto.
+    if gs._last_snapshot is not None and gs._last_snapshot.turn != turn_at_entry:
+        gs._last_snapshot = None
+    if gs._pending_end_turn:
         snap_before = gs._last_snapshot
-        log.debug(
-            "Using previous snapshot (turn %s) as baseline for pending end-turn",
-            snap_before.turn,
-        )
     else:
         try:
             snap_before = await gs._take_snapshot()
         except Exception:
             log.debug("Pre-turn snapshot failed", exc_info=True)
             snap_before = gs._last_snapshot
+        if snap_before is not None and snap_before.turn != turn_at_entry:
+            return await _turn_changed(gs, turn_at_entry, snap_before.turn, "snapshot")
 
     # Pre-turn threat scan (for fog-of-war direction tracking)
     threats_before: list[lq.ThreatInfo] = []
@@ -1314,7 +1359,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     except Exception:
         log.debug("Pre-turn threat scan failed", exc_info=True)
 
-    turn_before = snap_before.turn if snap_before else await _get_turn_number(gs)
+    turn_before = turn_at_entry
 
     # Request end turn — but skip if a previous ACTION_ENDTURN is still in flight.
     # This prevents duplicate requests that cause turns to skip (e.g. 412 → 415).
@@ -1330,8 +1375,13 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         if gs._pending_end_turn_from is not None:
             turn_before = gs._pending_end_turn_from
     else:
-        if turn_at_entry is None or turn_before != turn_at_entry:
-            return await _turn_guard_message(gs, ["TURN_BLOCKED|TURN_CHANGED"])
+        # Re-read GameCore after the asynchronous snapshot and threat scan.
+        # The Lua guard separately verifies the UI turn in the dispatch frame.
+        live_turn = await gs.get_core_turn()
+        if live_turn is None:
+            return "Cannot end turn — TURN_UNCONFIRMED | Check get_game_overview. No action submitted."
+        if live_turn != turn_at_entry:
+            return await _turn_changed(gs, turn_at_entry, live_turn)
         lua = build_checked_end_turn(turn_at_entry, background, expected)
         # If the reply is lost after dispatch, preserve the pending action.
         gs._last_snapshot = snap_before
@@ -1343,7 +1393,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         ):
             gs._pending_end_turn = False
             gs._pending_end_turn_from = None
-            return await _turn_guard_message(gs, reply)
+            return await _turn_guard_message(gs, reply, turn_at_entry)
 
     # Poll for turn advancement using GameCore-only queries.
     # CRITICAL: Do NOT send InGame queries while AI civs are processing
@@ -1356,7 +1406,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     # Phase 1: Quick check (4s) — turn sometimes advances within 1-2s
     for _ in range(8):
         await asyncio.sleep(0.5)
-        turn_after = await _get_turn_number(gs)
+        turn_after = await gs.get_core_turn()
         if (
             turn_after is not None
             and turn_before is not None
@@ -1365,12 +1415,13 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
             advanced = True
             break
 
-    # A discovery triggered by automated movement holds a UI event lock.
-    # Probe just that named VM once, not every popup on every AI poll.
+    # A discovery or disaster may hold a UI event lock during AI processing.
+    # Probe only those named VMs once, never on every AI poll.
     if not advanced and turn_after == turn_before and turn_before is not None:
-        wonder = await handle_natural_wonder(gs.conn, turn_before)
-        if wonder:
-            return await _after_wonder(gs, turn_before, wonder)
+        for handler in (handle_natural_wonder, handle_natural_disaster):
+            popup = await handler(gs.conn, turn_before)
+            if popup:
+                return await _after_world_popup(gs, turn_before, popup)
 
     # Phase 2: slow GameCore polling. A bound chat returns a status at
     # the first diplomacy checkpoint, comfortably before the client timeout.
@@ -1414,7 +1465,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         ]:
             await asyncio.sleep(delay)
             cumulative_wait += delay
-            turn_after = await _get_turn_number(gs)
+            turn_after = await gs.get_core_turn()
             if (
                 turn_after is not None
                 and turn_before is not None
@@ -1468,7 +1519,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
                     return decision
                 if strict_mode():
                     # A turn can advance during the asynchronous UI checks.
-                    turn_after = await _get_turn_number(gs)
+                    turn_after = await gs.get_core_turn()
                     if (
                         turn_after is not None
                         and turn_before is not None
@@ -1517,7 +1568,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
                 # A popup closing does not mean the previous turn request was lost.
                 for _ in range(5):
                     await asyncio.sleep(2.0)
-                    turn_after = await _get_turn_number(gs)
+                    turn_after = await gs.get_core_turn()
                     if (
                         turn_after is not None
                         and turn_before is not None
@@ -1531,7 +1582,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     if not advanced:
         # Final verification — turn may have slipped through
         await asyncio.sleep(2.0)
-        turn_after = await _get_turn_number(gs)
+        turn_after = await gs.get_core_turn()
         if (
             turn_after is not None
             and turn_before is not None
@@ -1628,8 +1679,50 @@ async def _finish_turn(
     threats_before: list[lq.ThreatInfo],
 ) -> str:
     """Finalize exactly the observed advance, without submitting an action."""
+    # GameCore can move on before InGame finishes playing an event. A save
+    # or snapshot taken during that gap can still belong to the old turn.
+    note = ""
+    if gs._pending_end_turn and turn_after > turn_before:
+        ui_turn, panel = await _turn_screen(gs)
+        if ui_turn in (turn_before, turn_after):
+            popup = await _world_popup(gs, ui_turn, panel)
+            if popup:
+                if not popup.verified:
+                    return "Turn paused — " + popup.message
+                note = "\n" + popup.message
+        if ui_turn != turn_after:
+            await asyncio.sleep(0.5)
+            ui_turn, panel = await _turn_screen(gs)
+            if ui_turn != turn_after and await gs.check_game_over() is None:
+                guidance = (
+                    "界面和引擎尚未同步，保留原请求。先查 get_game_overview。"
+                    "若仍未同步，请用户确认画面，不要循环提交。"
+                    if simplified_chinese()
+                    else "UI and engine are out of sync. Check get_game_overview. "
+                    "If still out of sync, ask the player to check the screen. Do not resubmit."
+                )
+                return (
+                    f"Turn paused — TURN_PROCESSING | GameCore={turn_after}, "
+                    f"InGame={ui_turn}, screen={panel} | {guidance}{note}"
+                )
+    report = await _report_advance(
+        gs, turn_before, turn_after, snap_before, threats_before
+    )
+    return report + note
+
+
+async def _report_advance(
+    gs: GameState,
+    turn_before: int,
+    turn_after: int,
+    snap_before: lq.TurnSnapshot | None,
+    threats_before: list[lq.ThreatInfo],
+) -> str:
     gs._pending_end_turn = False
     gs._pending_end_turn_from = None
+    gs._last_snapshot = None
+    if snap_before is not None and snap_before.turn != turn_before:
+        snap_before = None
 
     # Turn regression detection — catch accidental wrong-save loads
     if turn_after is not None and gs._high_water_turn > 0:
@@ -1680,6 +1773,9 @@ async def _finish_turn(
     snap_after = None
     try:
         snap_after = await gs._take_snapshot()
+        if snap_after is not None and snap_after.turn != turn_after:
+            log.warning("Ignoring T%s snapshot for T%s", snap_after.turn, turn_after)
+            snap_after = None
         gs._last_snapshot = snap_after
     except Exception:
         log.warning("Post-turn snapshot failed — events will be limited", exc_info=True)

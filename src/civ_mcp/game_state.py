@@ -138,10 +138,27 @@ class GameState:
     # Query methods
     # ------------------------------------------------------------------
 
+    async def get_core_turn(self) -> int | None:
+        """Read the simulation turn independently from the InGame UI."""
+        try:
+            lines = await self.conn.execute_read(
+                'print(Game.GetCurrentGameTurn()); print("---END---")'
+            )
+        except LuaError:
+            return None
+        if len(lines) == 1 and re.fullmatch(r"[0-9]{1,10}", str(lines[0])):
+            return int(lines[0])
+        return None
+
     async def get_game_overview(self) -> lq.GameOverview:
         # InGame context needed for GetFavor() (nil in GameCore)
         lines = await self.conn.execute_write(lq.build_overview_query())
         ov = lq.parse_overview_response(lines)
+        ov.core_turn = await self.get_core_turn()
+        if ov.core_turn is not None and ov.core_turn != ov.turn:
+            # UI data can still belong to the old turn while an event plays.
+            # Keep the original baseline until the outstanding request settles.
+            return ov
         # Bootstrap: capture baseline snapshot for first end_turn diff
         if self._last_snapshot is None:
             try:
@@ -561,26 +578,80 @@ class GameState:
         return result
 
     async def skip_unit(self, unit_index: int) -> str:
-        lua = lq.build_skip_unit(unit_index)
-        lines = await self.conn.execute_read(lua)
-        return _action_result(lines)
+        if type(unit_index) is not int or unit_index < 0:
+            return "Error: Invalid unit index."
+        return await self._skip_moves(unit_index)
 
     async def skip_remaining_units(self) -> str:
-        # First try to fortify/heal combat units (InGame context)
-        fortify_result = ""
+        return await self._skip_moves(None)
+
+    async def _skip_moves(self, unit_index: int | None) -> str:
+        """Pin both phases to one turn, including when an event delays InGame."""
+        from civ_mcp.lua.units import build_skip_unit_probe
+
+        guidance = (
+            "暂停下令，先用 get_game_overview 核对回合。确认回合一致后再用 get_units 检查剩余行动力。"
+            if simplified_chinese()
+            else "Pause orders. Check get_game_overview and verify movement with get_units once turns agree."
+        )
+        pending = f"Error: TURN_PROCESSING | {guidance}"
+        if self._pending_end_turn:
+            return pending
+        turn = await self.get_core_turn()
+        if self._pending_end_turn:
+            return pending
+        if turn is None:
+            return f"Error: TURN_UNCONFIRMED | {guidance}"
+
+        def confirmed(lines: list[str], pattern: str) -> str:
+            replies = [
+                line
+                for line in lines
+                if line.startswith(("OK:", "ERR:", lq.UNSUPPORTED_PREFIX))
+            ]
+            if len(replies) == 1:
+                if re.fullmatch(pattern, replies[0]):
+                    return _action_result(replies)
+                if not replies[0].startswith("OK:"):
+                    return f"{_action_result(replies)} | {guidance}"
+            return f"Error: SKIP_UNCONFIRMED | {guidance}"
+
+        batch = unit_index is None
+        ui = (
+            lq.build_fortify_remaining_units(turn)
+            if batch
+            else build_skip_unit_probe(turn)
+        )
         try:
-            lua_fort = lq.build_fortify_remaining_units()
-            fort_lines = await self.conn.execute_write(lua_fort)
-            fortify_result = _action_result(fort_lines)
-        except Exception as e:
-            log.debug("Fortify remaining failed: %s", e)
-        # Then skip anything still with moves (GameCore context)
-        lua = lq.build_skip_remaining_units()
-        lines = await self.conn.execute_read(lua)
-        skip_result = _action_result(lines)
-        if fortify_result and not fortify_result.startswith("Error"):
-            return f"{fortify_result}\n{skip_result}"
-        return skip_result
+            first = confirmed(
+                await self.conn.execute_write(ui),
+                r"OK:FORTIFIED\|[0-9]+ fortified, [0-9]+ healing"
+                if batch
+                else "OK:SKIP_READY",
+            )
+        except (LuaError, TimeoutError):
+            return f"Error: SKIP_UNCONFIRMED | {guidance}"
+        if first.startswith("Error:"):
+            return first
+        if self._pending_end_turn:
+            return pending
+
+        # Fortifying the last unit may have advanced the turn. GameCore
+        # must validate the original number again before calling FinishMoves.
+        core = (
+            lq.build_skip_remaining_units(turn)
+            if unit_index is None
+            else lq.build_skip_unit(unit_index, turn)
+        )
+        result = confirmed(
+            await self.conn.execute_read(core),
+            r"OK:SKIPPED\|[0-9]+ units" if batch else "OK:SKIPPED",
+        )
+        if not batch:
+            return result
+        if result.startswith("Error:"):
+            return f"{result}\n{first}"
+        return f"{first}\n{result}"
 
     async def automate_explore(self, unit_index: int) -> str:
         lua = lq.build_automate_explore(unit_index)
@@ -1592,8 +1663,8 @@ class GameState:
             ov_lines = await self.conn.execute_write(lq.build_overview_query())
             overview = lq.parse_overview_response(ov_lines)
 
-        unit_lines = await self.conn.execute_read(lq.build_units_query())
-        units = lq.parse_units_response(unit_lines)
+        # Ranged attack checks in the unit query require the InGame context.
+        units = await self.get_units()
 
         city_lines = await self.conn.execute_write(lq.build_cities_query())
         cities, _ = lq.parse_cities_response(city_lines)

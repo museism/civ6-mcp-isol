@@ -5,7 +5,6 @@ from __future__ import annotations
 from civ_mcp.lua._helpers import (
     _LUA_COMPAT,
     _LUA_WINNER,
-    _LUA_WONDER_VISIBLE,
     SENTINEL,
     _int,
 )
@@ -20,11 +19,12 @@ from civ_mcp.lua.models import (
     RivalSnapshot,
     ScoreEntry,
 )
+from civ_mcp.lua.popup import POPUP_VISIBILITY
 
 
 def build_overview_query() -> str:
     return (
-        _LUA_WONDER_VISIBLE
+        POPUP_VISIBILITY
         + """
 local id = Game.GetLocalPlayer()
 local p = Players[id]
@@ -189,6 +189,8 @@ if #vEnabled < #vtypes then
 end
 local okPopup, visible = pcall(naturalWonderVisible)
 if okPopup and visible then print("NATURAL_WONDER_VISIBLE") end
+local okDisaster, disaster = pcall(naturalDisasterVisible)
+if okDisaster and disaster then print("NATURAL_DISASTER_VISIBLE") end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
     )
@@ -521,6 +523,7 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
     return GameOverview(
         turn=int(parts[0]),
         natural_wonder_visible="NATURAL_WONDER_VISIBLE" in lines,
+        natural_disaster_visible="NATURAL_DISASTER_VISIBLE" in lines,
         player_id=int(parts[1]),
         civ_name=parts[2],
         leader_name=parts[3],

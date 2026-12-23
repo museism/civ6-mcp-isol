@@ -198,6 +198,8 @@ class GameOverview:
     # Victory conditions (empty = all enabled)
     enabled_victories: set[str] = field(default_factory=set)
     natural_wonder_visible: bool = False
+    natural_disaster_visible: bool = False
+    core_turn: int | None = None
 
 
 @dataclass

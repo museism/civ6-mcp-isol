@@ -11,6 +11,7 @@ from civ_mcp.lua._helpers import (
     _lua_get_unit,
     _lua_get_unit_gamecore,
     lua_ident,
+    lua_int,
 )
 from civ_mcp.lua.models import (
     BuilderInfo,
@@ -20,6 +21,7 @@ from civ_mcp.lua.models import (
     ThreatInfo,
     UnitInfo,
 )
+from civ_mcp.lua.popup import TURN_POPUP_PROBE
 
 
 def build_units_query() -> str:
@@ -861,24 +863,66 @@ print("{SENTINEL}")
 """
 
 
-def build_skip_unit(unit_index: int) -> str:
+def _skip_guard(turn: int, *, in_game: bool = False) -> str:
+    """Check the turn in the same VM and frame as the orders it protects."""
+    expected = lua_int(turn)
+    source = "InGame" if in_game else "GameCore"
+    guard = f"""
+local me = Game.GetLocalPlayer()
+local actual = Game.GetCurrentGameTurn()
+if actual ~= {expected} then
+    print("ERR:TURN_CHANGED|expected={expected}, {source}=" .. tostring(actual))
+    print("{SENTINEL}"); return
+end
+local player = me and me >= 0 and Players[me]
+if not player or not player.IsTurnActive or player:IsTurnActive() ~= true then
+    {_bail("ERR:TURN_INACTIVE")}
+end
+"""
+    if not in_game:
+        return guard
+    return (
+        TURN_POPUP_PROBE
+        + guard
+        + f"""
+local ok, panel = pcall(turnPopup)
+if not ok or not ContextPtr or not UI then {_bail("ERR:TURN_UNCONFIRMED")} end
+if panel then {_bail_lua('"ERR:TURN_BLOCKED|" .. panel')} end
+if not UI.HasSentTurnComplete or UI.HasSentTurnComplete() ~= false
+    or not player.CanUnreadyTurn or player:CanUnreadyTurn() ~= false
+    or not UI.IsProcessingMessages or UI.IsProcessingMessages() ~= false
+    or not UI.IsGameCoreBusy or UI.IsGameCoreBusy() ~= false then
+    {_bail("ERR:TURN_PROCESSING")}
+end
+"""
+    )
+
+
+def build_skip_unit_probe(turn: int) -> str:
+    """A single-unit skip has no fortify phase, but still needs the UI check."""
+    return _skip_guard(turn, in_game=True) + _bail("OK:SKIP_READY")
+
+
+def build_skip_unit(unit_index: int, turn: int) -> str:
     """Skip a unit's turn (GameCore context — uses FinishMoves)."""
     return f"""
-{_lua_get_unit_gamecore(unit_index)}
+{_skip_guard(turn)}
+{_lua_get_unit_gamecore(lua_int(unit_index))}
 UnitManager.FinishMoves(unit)
 print("OK:SKIPPED")
 print("{SENTINEL}")
 """
 
 
-def build_fortify_remaining_units() -> str:
+def build_fortify_remaining_units(turn: int) -> str:
     """Fortify/heal combat units with remaining moves (InGame context).
 
     Tries to fortify (or heal if damaged) combat units. Non-combat units
     and units that can't fortify are left for skip_remaining_units to handle.
     """
-    return """
-local me = Game.GetLocalPlayer()
+    return (
+        _skip_guard(turn, in_game=True)
+        + """
 local fortified = 0
 local healed = 0
 local healHash = GameInfo.UnitOperations["UNITOPERATION_HEAL"] and GameInfo.UnitOperations["UNITOPERATION_HEAL"].Hash
@@ -888,20 +932,14 @@ for _, unit in Players[me]:GetUnits():Members() do
         local info = GameInfo.Units[unit:GetType()]
         local isCombat = info and info.Combat > 0
         if isCombat then
-            if unit:GetDamage() > 0 and healHash then
-                local ok = pcall(function()
-                    if UnitManager.CanStartOperation(unit, healHash, nil, true) then
-                        UnitManager.RequestOperation(unit, healHash)
-                        healed = healed + 1
-                    end
-                end)
-            else
-                local ok = pcall(function()
-                    if UnitManager.CanStartOperation(unit, UnitOperationTypes.FORTIFY, nil, true) then
-                        UnitManager.RequestOperation(unit, UnitOperationTypes.FORTIFY)
-                        fortified = fortified + 1
-                    end
-                end)
+            local healing = unit:GetDamage() > 0 and healHash
+            local op = healing or UnitOperationTypes.FORTIFY
+            if UnitManager.CanStartOperation(unit, op, nil, true) then
+                if UnitManager.RequestOperation(unit, op) == false then
+                    print("ERR:FORTIFY_UNCONFIRMED")
+                    print("{SENTINEL}"); return
+                end
+                if healing then healed = healed + 1 else fortified = fortified + 1 end
             end
         end
     end
@@ -909,12 +947,14 @@ end
 print("OK:FORTIFIED|" .. fortified .. " fortified, " .. healed .. " healing")
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
+    )
 
 
-def build_skip_remaining_units() -> str:
+def build_skip_remaining_units(turn: int) -> str:
     """Skip all units with moves remaining (GameCore context — FinishMoves for each)."""
-    return """
-local me = Game.GetLocalPlayer()
+    return (
+        _skip_guard(turn)
+        + """
 local count = 0
 for _, unit in Players[me]:GetUnits():Members() do
     local x = unit:GetX()
@@ -926,6 +966,7 @@ end
 print("OK:SKIPPED|" .. count .. " units")
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
+    )
 
 
 def build_automate_explore(unit_index: int) -> str:

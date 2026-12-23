@@ -16,7 +16,7 @@ from civ_mcp.lua.popup import (
     PROTECTED_POPUPS,
     popup_check,
 )
-from civ_mcp.natural_wonder import handle_natural_wonder
+from civ_mcp.natural_wonder import handle_natural_disaster, handle_natural_wonder
 from civ_mcp.settings import env_flag, prune_old_saves_enabled, simplified_chinese
 
 log = logging.getLogger(__name__)
@@ -33,6 +33,11 @@ _POPUP_GUARD = (
         for name in PROTECTED_POPUPS
     )
     + f"""
+if not pending and naturalDisasterVisible() then
+    print("NATURAL_DISASTER_VISIBLE|" .. tostring(Game.GetCurrentGameTurn()))
+    print("{lq.SENTINEL}")
+    return
+end
 local me = Game.GetLocalPlayer()
 if pending or not Players[me] or Players[me]:IsTurnActive() ~= true or UI.HasSentTurnComplete() ~= false then
     print("{lq.SENTINEL}")
@@ -52,6 +57,7 @@ async def dismiss_popup(conn: GameConnection) -> str:
         + "".join(
             f'if {popup_check(name)} then print("EXCL_VISIBLE|{name}") end\n'
             for name in NOTICE_POPUPS
+            if name != "NaturalDisasterPopup"
         )
         + f"""
 if UI.GetInterfaceMode() == InterfaceModeTypes.CINEMATIC then print("CINEMATIC") end
@@ -81,6 +87,24 @@ print("{lq.SENTINEL}")
         return "Diplomacy session active. Check get_pending_diplomacy before replying."
     if pending:
         return "Screen left open for review: " + ", ".join(pending)
+    reports = [
+        line.split("|", 1)[1]
+        for line in lines
+        if line.startswith("NATURAL_DISASTER_VISIBLE|")
+    ]
+    if reports:
+        if len(reports) != 1 or not (
+            reports[0].isascii() and reports[0].isdigit() and len(reports[0]) <= 10
+        ):
+            return "Popup visibility unconfirmed. No action taken."
+        disaster = await handle_natural_disaster(
+            conn, int(reports[0]), visible_hint=True
+        )
+        return (
+            disaster.message
+            if disaster
+            else "Disaster report changed. Recheck get_game_overview."
+        )
     if "POPUP_CHECKED" not in lines:
         return "Popup visibility unconfirmed or turn in progress. No action taken."
 

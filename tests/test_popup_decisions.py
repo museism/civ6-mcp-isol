@@ -21,7 +21,7 @@ def ui(monkeypatch):
     vm.globals().print = lines.append
     vm.execute("""
         visible, calls, mode, hits = {}, {}, 1, 0
-        Game = {GetLocalPlayer=function() return 0 end}
+        Game = {GetLocalPlayer=function() return 0 end, GetCurrentGameTurn=function() return 67 end}
         Players = {[0]={IsTurnActive=function() return true end}}
         InterfaceModeTypes = {CINEMATIC=2}
         local function forbidden()
@@ -57,7 +57,8 @@ def ui(monkeypatch):
         Locale = {Lookup=function(k) return k end, ToUpper=string.upper}
         PlayerConfigurations = {[0]={GetCivilizationDescription=function() return "china" end}}
         local title={GetText=function() return caption end}
-        Controls={ModalScreenTitle=title, GreatWorkHeader=title}
+        Controls={ModalScreenTitle=title, GreatWorkHeader=title, DisasterName=title,
+            Close={IsHidden=function() return false end, IsDisabled=function() return false end}}
     """)
 
     def execute(script, **kwargs):
@@ -138,7 +139,7 @@ def test_unknown_movie_does_not_fake_success_by_popping_input_or_resetting_camer
     [
         ("TechCivicCompletedPopup", "TryClose", ""),
         ("BoostUnlockedPopup", "OnClose", ""),
-        ("NaturalDisasterPopup", "OnClose", ""),
+        ("NaturalDisasterPopup", "OnClose", "Catastrophic Eruption"),
         ("WorldCongressIntro", "OnClose", ""),
         ("HistoricMoments", "OnClose", "LOC_HISTORY_NEW_MOMENT"),
         ("GreatWorkShowcase", "OnHideScreen", "LOC_GREAT_WORKS_NEW_GREAT_WORK"),
@@ -154,7 +155,11 @@ def test_use_native_button_callback_and_confirm_actual_disappearance(
     vm.globals().caption = caption
     conn.lua_states[2] = name
     assert asyncio.run(spectator.PopupWatcher(conn)._poll()) == "POPUP"
-    assert asyncio.run(game_lifecycle.dismiss_popup(conn)) == f"Dismissed: {name}"
+    result = asyncio.run(game_lifecycle.dismiss_popup(conn))
+    if name == "NaturalDisasterPopup":
+        assert result == f"Dismissed: {name} ({caption})."
+    else:
+        assert result == f"Dismissed: {name}"
     assert vm.eval("table.concat(calls)") == callback
     assert asyncio.run(spectator.PopupWatcher(conn)._poll()) == "CLEAR"
 

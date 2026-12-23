@@ -623,7 +623,11 @@ mcp = MCPServer(
         "Read game state and issue commands to a running Civ 6 game. "
         "Call get_game_overview first to orient yourself. "
         "Use native tile coordinates: +Y is north (up), -Y is south (down), "
-        "+X is east. Odd rows are offset half a tile east."
+        "+X is east. Odd rows are offset half a tile east. "
+        "On TURN_CHANGED, stop issuing orders and check get_game_overview. "
+        "Never use skip_remaining_units to resolve a turn mismatch. "
+        "On WAITING_FOR_USER|NATURAL_DISASTER, ask the user to close the disaster "
+        "report if visible and wait for confirmation."
         + (
             " One game per Codex thread. get_session_binding checks ownership without claiming. "
             "The first get_game_overview permanently claims the loaded map. "
@@ -913,13 +917,17 @@ async def get_game_overview(ctx: Context) -> str:
 
     Returns turn number, civilization, yields (gold/science/culture/faith),
     current research and civic, and counts of cities and units.
-    Call this first to orient yourself. WAITING_FOR_USER|CONTINUE_GAME means
+    Call this first to orient yourself. TURN_CHANGED means the UI and simulation
+    are out of sync. Follow the report before issuing orders or skipping units.
+    WAITING_FOR_USER|CONTINUE_GAME means
     ask the user to click 继续游戏 once and wait for their reply before retrying.
     """
     gs = _get_game(ctx)
 
     async def _run():
         ov = await gs.get_game_overview()
+        if ov.core_turn is not None and ov.core_turn != ov.turn:
+            return nr.narrate_overview(ov, zh=simplified_chinese())
         logger = _get_logger(ctx)
         logger.set_turn(ov.turn)
         spatial = _get_spatial(ctx)
@@ -947,6 +955,15 @@ async def get_game_overview(ctx: Context) -> str:
                 log.debug("Failed to seed revealed tiles", exc_info=True)
         zh = simplified_chinese()
         text = nr.narrate_overview(ov, zh=zh)
+        pending = gs._pending_end_turn_from
+        if isinstance(pending, int) and gs._pending_end_turn and ov.turn > pending:
+            text += (
+                f"\nTURN_ADVANCED | 第 {pending} 回合已推进。先调用一次 end_turn 补齐上回合报告，"
+                "此调用不会提交新回合。随后再处理新回合的单位。"
+                if zh
+                else f"\nTURN_ADVANCED | Call end_turn once to collect the pending report for turn {pending} "
+                "before issuing orders. This will not submit another turn."
+            )
         # Check for game-over state
         gameover = await gs.check_game_over()
         if gameover is not None:
@@ -2083,7 +2100,7 @@ async def skip_remaining_units(ctx: Context) -> str:
     """Skip all units that still have moves remaining.
 
     Useful after diplomacy encounters invalidate all standing orders.
-    Uses GameCore FinishMoves on each unit — fast, reliable, no async issues.
+    Never use this to recover a turn mismatch or while a report is open.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -2219,6 +2236,10 @@ async def end_turn(
     means the previous request is preserved, so another call resumes waiting.
     TURN_IN_PROGRESS means a concurrent call was refused. Wait for the
     original tool call to return, then check get_game_overview.
+    TURN_CHANGED means the observed turn numbers differed. Do not resubmit.
+    Check get_game_overview and play the new turn if it advanced. Only a
+    verified report indicates a popup. For WAITING_FOR_USER|NATURAL_DISASTER
+    ask the player to close the visible report and wait for their reply.
     If end_turn is blocked and you call it again after resolving the blocker,
     the diary entry from the first call is kept — do not repeat reflections.
     """
@@ -2251,6 +2272,7 @@ async def end_turn(
     # A retry may arrive after the game has moved on. In that case it
     # reconciles the outstanding request without writing either turn.
     _diary_turn = 0
+    _diary_in_sync = False
     _diary_player_id = -1
     _diary_civ_type = None
     _diary_seed = None
@@ -2260,9 +2282,12 @@ async def end_turn(
         ov = await gs.get_game_overview()
         _diary_player_id = ov.player_id
         _diary_turn = ov.turn
-        # Keep logger/spatial turn in sync (agent may not call get_game_overview every turn)
-        _get_logger(ctx).set_turn(ov.turn)
-        _get_spatial(ctx).set_turn(ov.turn)
+        # Do not overwrite the previous diary or mix snapshots during a
+        # transition. The end-turn state machine will reconcile the request.
+        _diary_in_sync = getattr(ov, "core_turn", ov.turn) == ov.turn
+        if _diary_in_sync:
+            _get_logger(ctx).set_turn(ov.turn)
+            _get_spatial(ctx).set_turn(ov.turn)
     except Exception:
         log.warning("Diary: failed to capture overview", exc_info=True)
     try:
@@ -2271,7 +2296,8 @@ async def end_turn(
         log.warning("Diary: failed to get game identity", exc_info=True)
 
     record_turn = (
-        _diary_civ_type is not None
+        _diary_in_sync
+        and _diary_civ_type is not None
         and _diary_turn > 0
         and (not gs._pending_end_turn or gs._pending_end_turn_from == _diary_turn)
     )
@@ -3120,7 +3146,7 @@ async def set_city_focus(ctx: Context, city_id: int, focus: str) -> str:
 async def dismiss_popup(ctx: Context) -> str:
     """Identify open panels and close verified informational popups only.
 
-    Safe to check for a natural wonder discovery during a pending turn.
+    Safe to check for a natural wonder or disaster report during a pending turn.
     Dialogue, trade, voting, and confirmation screens are left to the player.
     If WAITING_FOR_USER is returned, stop and ask the user to inspect the screen.
     """

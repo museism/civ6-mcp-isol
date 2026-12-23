@@ -90,6 +90,25 @@ def narrate_overview(ov: lq.GameOverview, *, zh: bool = False) -> str:
             if zh
             else "Natural wonder discovery is on screen. Use dismiss_popup and verify the turn before continuing.",
         )
+    elif ov.natural_disaster_visible:
+        lines.insert(
+            1,
+            "NATURAL_DISASTER_VISIBLE | 自然灾害报告仍在显示。调用一次 dismiss_popup，再核对回合。不要重复提交结算。"
+            if zh
+            else "NATURAL_DISASTER_VISIBLE | A disaster report is on screen. Use dismiss_popup once and check the turn. Do not resubmit.",
+        )
+    if ov.core_turn is not None and ov.core_turn != ov.turn:
+        guidance = (
+            "界面与引擎尚未同步，以下是界面读数。暂停单位指令，不要跳过单位或结束回合。"
+            "检查一次 dismiss_popup 后再核对回合。若仍不一致，请用户确认当前画面。"
+            if zh
+            else "The UI and simulation disagree. Values below are from the UI. "
+            "Do not issue orders, skip units or end the turn. Check dismiss_popup once, "
+            "then verify the turn. If still inconsistent, ask the player to check the screen."
+        )
+        lines.insert(
+            0, f"TURN_CHANGED | InGame={ov.turn}, GameCore={ov.core_turn} | {guidance}"
+        )
     if ov.total_land > 0:
         pct = ov.explored_land * 100 // ov.total_land
         lines.append(

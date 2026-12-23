@@ -123,6 +123,17 @@ def test_no_overview_does_not_rewrite_previous_turn(session):
     assert session.path.read_bytes() == original
 
 
+def test_mismatched_ui_cannot_merge_stale_reflections(session):
+    ctx, game = session.reopen()
+    game.get_game_overview.return_value.turn = 23
+    _submit(ctx)
+    original = session.path.read_bytes()
+    game.get_game_overview.return_value.core_turn = 24
+    _submit(ctx, "等待界面同步")
+    assert session.path.read_bytes() == original
+    game.get_diary_snapshot.assert_awaited_once()
+
+
 def test_existing_manual_notes_and_unrelated_bytes_survive_update(session):
     corrupted = b"\xffinterrupted\r\n"
     manual = {"turn": 78, "reflections": {"tactical": "手动记录", "other": "保留"}}

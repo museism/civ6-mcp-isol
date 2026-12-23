@@ -199,7 +199,9 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
-During settlement a discovery can hold the game on the same turn. `end_turn` checks for `NaturalWonderPopup` in its own Lua state. For `NATURAL_WONDER_CLOSED` or `TURN_RETURNED`, call `get_game_overview` and check the turn before continuing. For `WAITING_FOR_USER|NATURAL_WONDER`, stop and ask the user to close the discovery if still visible. Never dismiss a leader, trade, vote or confirmation as if it were a discovery.
+The simulation can advance while the UI still shows the previous turn. On `TURN_CHANGED` or different `InGame` and `GameCore` numbers, stop issuing orders. Check `get_game_overview`. If the numbers still differ, check `dismiss_popup` once and verify the turn again. If they remain different, ask the user what is visible. Never use `skip_remaining_units`, repeated submissions, reloads or restarts to force progress. When the turns agree, collect an outstanding report with one `end_turn` only if the overview says `TURN_ADVANCED`. Review `get_units` and new orders before ending the new turn.
+
+During turn processing a discovery or a disaster report can hold an event lock. A disaster notification alone does not establish that a report is on screen. For `NATURAL_WONDER_CLOSED`, `NATURAL_DISASTER_CLOSED` or `TURN_RETURNED`, check `get_game_overview` before continuing. For `WAITING_FOR_USER|NATURAL_WONDER` or `WAITING_FOR_USER|NATURAL_DISASTER`, stop and ask the user to close the report if still visible. Wait for their reply. Never dismiss a leader, trade, vote or confirmation as if it were a report.
 
 If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `dismiss_popup` once. If there is still no progress or clear explanation, tell the user what was verified and ask what they see. Do not loop on `end_turn`. `TURN_IN_PROGRESS` means another request is still executing. Wait for that request to return. `TURN_REGRESSED` means the loaded turn went backwards. Verify the save before taking any action.
 

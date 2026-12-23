@@ -73,6 +73,7 @@ local function checkTurn()
     if Game.GetCurrentGameTurn() ~= {lua_int(turn)} then return nil, "TURN_CHANGED" end
     if naturalWonderVisible() then return nil, "NATURAL_WONDER" end
     if {PROTECTED_VISIBLE} then return nil, "DECISION" end
+    if naturalDisasterVisible() then return nil, "NATURAL_DISASTER" end
     if not me or me < 0 or Players[me]:IsTurnActive() ~= true then return nil, "INACTIVE" end
     -- An active player can still have a completion request in flight.
     -- Recheck on the same frame as ACTION_ENDTURN, including after an MCP restart.

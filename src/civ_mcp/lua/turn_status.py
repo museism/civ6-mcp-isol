@@ -6,6 +6,35 @@ from civ_mcp.lua._helpers import SENTINEL
 from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
 
 
+def build_turn_screen_query() -> str:
+    """Read the UI's turn and any blocking screen together, even between turns."""
+    return (
+        TURN_POPUP_PROBE
+        + f"""
+local turn = Game.GetCurrentGameTurn()
+local ok, panel = pcall(turnPopup)
+if type(turn) == "number" and turn == Game.GetCurrentGameTurn() then
+    print("TURN_SCREEN|" .. tostring(turn) .. "|" .. (ok and (panel or "CLEAR") or "UNKNOWN"))
+end
+print("{SENTINEL}")
+"""
+    )
+
+
+def parse_turn_screen(lines: list[str]) -> tuple[int | None, str]:
+    rows = [line.split("|", 2) for line in lines if line.startswith("TURN_SCREEN|")]
+    if len(rows) != 1 or len(rows[0]) != 3:
+        return None, "UNKNOWN"
+    _, turn, panel = rows[0]
+    if not (turn.isascii() and turn.isdigit() and len(turn) <= 10):
+        return None, "UNKNOWN"
+    if panel not in {"NATURAL_WONDER", "CLEAR", "UNKNOWN"}:
+        prefix, _, name = panel.partition("|")
+        if prefix != "PANEL" or name not in (*PROTECTED_POPUPS, *NOTICE_POPUPS):
+            return None, "UNKNOWN"
+    return int(turn), panel
+
+
 def build_turn_status_query() -> str:
     """Inspect the native ActionPanel state without making a request or subscribing."""
     return (

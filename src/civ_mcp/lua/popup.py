@@ -35,6 +35,7 @@ POPUP_VISIBILITY = (
     _LUA_WONDER_VISIBLE
     + """
 local function popupVisible(short, full)
+    if not ContextPtr then return nil end
     local direct = ContextPtr:LookUpControl(short)
     if direct and direct:IsHidden() == false then return true end
     local nested = ContextPtr:LookUpControl(full)
@@ -54,6 +55,12 @@ def popup_check(name: str) -> str:
 
 
 PROTECTED_VISIBLE = " or ".join(popup_check(name) for name in PROTECTED_POPUPS)
+
+POPUP_VISIBILITY += f"""
+local function naturalDisasterVisible()
+    return {popup_check("NaturalDisasterPopup")} == true
+end
+"""
 
 # When the turn is in flight do not switch through every popup VM. A
 # single HUD read can give the agent a specific panel to inspect.

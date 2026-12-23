@@ -147,11 +147,15 @@ An ordinary load uses the in-game API when available. At a confirmed main menu, 
 | Signal | What to do |
 | --- | --- |
 | `TURN_IN_PROGRESS` | Another `end_turn` call is running. Wait for it to return, then check the turn number. |
+| `TURN_CHANGED` or different `InGame` and `GameCore` turns | Stop issuing orders. Check the overview. If still out of sync, use `dismiss_popup` once and recheck. If the mismatch persists, ask the player what they see. Never skip units to force progress. |
+| `TURN_ADVANCED` | The overview confirms that a previous request advanced the game. Call `end_turn` once to collect its report before issuing new orders. |
 | `TURN_PROCESSING` | The original request is still pending. Check the overview. If the turn is unchanged, `end_turn` resumes the wait. |
 | `TURN_PROCESSING` with `UNKNOWN` | Check `get_game_overview` and `dismiss_popup` once. If the screen is still unclear, pause and ask the player what they see. |
 | `TURN_RETURNED` | Two checks confirmed that the player has control again. Verify the turn and any remaining orders, then submit once if ready. |
 | `NATURAL_WONDER_CLOSED` | The server closed a discovery popup using the game's callback. Check the current turn before continuing. |
 | `WAITING_FOR_USER\|NATURAL_WONDER` | Ask the player to close the discovery if it is still visible. Wait for confirmation. |
+| `NATURAL_DISASTER_CLOSED` | The server verified that the disaster report closed. Check the overview before continuing. |
+| `WAITING_FOR_USER\|NATURAL_DISASTER` | Ask the player to close the disaster report if it is still visible. Wait for confirmation. A disaster notification alone does not identify an open report. |
 | `WAITING_FOR_USER\|CONTINUE_GAME` | On the Windows leader screen, ask the player to click **Continue Game** once. Wait for their reply, then verify the turn. |
 | Port `4318` occupied | Wait for the previous client to release the connection, or close an idle FireTuner GUI. Retry in the game's original chat. |
 

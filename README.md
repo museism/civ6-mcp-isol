@@ -212,7 +212,7 @@ The server normally rotates only autosaves it wrote in the current process, keep
 
 The client sends JSON-RPC requests over stdio to the Python server. The server connects to the game's FireTuner port, runs Lua in the appropriate context, and returns a text summary. `GameCore_Tuner` handles state queries. `InGame` handles orders and UI queries. Menu OCR is separate from gameplay.
 
-The [agent playbook](AGENTS.md) covers turn order, combat, diplomacy, and recovery. `CLAUDE.md` and `GEMINI.md` point to the same playbook. The [development log](docs/devlog/) documents the original implementation and game API behavior.
+The [agent playbook](AGENTS.md) covers turn order, combat, diplomacy, and recovery. `CLAUDE.md` and `GEMINI.md` point to the same playbook. The [architecture diagrams](docs/architecture-diagrams.md) show how tool calls reach the game engine.
 
 ## Benchmarks and development
 

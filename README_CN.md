@@ -212,7 +212,7 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 
 客户端通过标准输入输出向 Python 服务器发送 JSON-RPC 请求。服务器连接游戏的 FireTuner 端口，在合适的 Lua 环境中执行请求，并返回文字摘要。`GameCore_Tuner` 负责读取状态，`InGame` 负责下达指令和查询界面。菜单 OCR 与局内操作相互独立。
 
-[代理操作指南](AGENTS.md) 介绍了每回合的操作顺序、战斗、外交和故障恢复。`CLAUDE.md` 和 `GEMINI.md` 指向同一份指南。[开发日志](docs/devlog/) 记录了原项目的实现过程和游戏接口行为。
+[代理操作指南](AGENTS.md) 介绍了每回合的操作顺序、战斗、外交和故障恢复。`CLAUDE.md` 和 `GEMINI.md` 指向同一份指南。[架构图](docs/architecture-diagrams.md) 展示了工具调用如何传递到游戏引擎。
 
 ## 基准测试与开发
 

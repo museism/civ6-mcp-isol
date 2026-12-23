@@ -30,8 +30,8 @@ ISSUE_33_TOKENS = (
     .splitlines()
 )
 
-# State names reported at the main menu (docs/devlog/game_001_poland_jadwiga.md),
-# numbered 0-30 in this order. No game is loaded, so there are no game states.
+# The main menu reports these states in order, numbered 0-30.
+# No game is loaded, so there are no game states.
 MAIN_MENU_NAMES = [
     "Main State",
     "DebugHotloadCache",

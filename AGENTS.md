@@ -226,6 +226,8 @@ If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `dismiss_popup` o
 
 ## Diplomacy
 
+After a trade, the game can return to the leader's intelligence overview. `DIPLOMACY_OVERVIEW` means there is no verified reply to send. Use `dismiss_popup` once to return to the map. `DIPLOMACY_OVERVIEW_CLOSED` confirms the screen closed, but says nothing about whether a deal was accepted. Check `get_turn_status` before continuing. On `DIPLOMACY_VIEW_CHANGED`, check `get_pending_diplomacy` and `get_pending_trades` again. On `WAITING_FOR_USER|DIPLOMACY_OVERVIEW`, stop and ask the player to use the top-right close button only if the idle overview is still visible. Wait for their reply. Never repeat a trade, send EXIT or end a turn just to close this screen.
+
 **Reactive (AI-initiated)** — Check `get_pending_diplomacy` and answer each new choice once with `respond_to_diplomacy`. A delegation uses POSITIVE or NEGATIVE. When only the verified Goodbye remains, the tool closes that session. If a delayed Goodbye is still visible, use EXIT. On SESSION_CONTINUES or SESSION_UNCONFIRMED, reread the choices before answering. Repeated leader text alone does not establish a new choice. Resume the interrupted turn with `end_turn` after the encounter closes.
 
 **Proactive:**

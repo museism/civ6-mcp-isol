@@ -165,6 +165,40 @@ print("{SENTINEL}")
     )
 
 
+# InGame may expose the same panel directly or under the Diplomacy container.
+# Resolve its visible root before reading any children. Looking up the two
+# button paths independently can pick up a recycled choice on a hidden panel.
+_LUA_DIPLOMACY_VIEW = """
+local function diplomacyView(name)
+    local roots = {}
+    local visible, found = nil, false
+    for _, prefix in ipairs({"/InGame/", "/InGame/Diplomacy/"}) do
+        local path = prefix .. name
+        local view = ContextPtr:LookUpControl(path)
+        if view then
+            found = true
+            local hidden = view:IsHidden()
+            if hidden == false then
+                if visible and visible ~= view then return nil, "UNKNOWN" end
+                visible = view
+                roots[#roots+1] = path
+            elseif hidden ~= true then
+                return nil, "UNKNOWN"
+            end
+        end
+    end
+    if not visible then return nil, found and "HIDDEN" or "MISSING" end
+    local function child(id)
+        for _, root in ipairs(roots) do
+            local control = ContextPtr:LookUpControl(root .. "/" .. id)
+            if control then return control end
+        end
+    end
+    return child, "VISIBLE"
+end
+"""
+
+
 # GetWorkingDeal(INCOMING) can retain the terms of a completed trade even
 # during a later delegation from that same leader. The game's
 # DiplomacyActionView.MakeDeal_TestValid checks the initiator and the deal,
@@ -175,8 +209,8 @@ _LUA_INCOMING_DEAL = """
 local function incomingDeal(me, other, sid)
     if not sid or sid < 0 then return nil end
     local ok, deal = pcall(function()
-        local view = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
-        if not view or view:IsHidden() then return nil end
+        local view = diplomacyView("DiplomacyDealView")
+        if not view then return nil end
         local info = DiplomacyManager.GetSessionInfo(sid)
         if not info then return nil end
         local initiatedHere = info.FromPlayer == me and info.ToPlayer == other
@@ -185,7 +219,7 @@ local function incomingDeal(me, other, sid)
 
         -- Only one panel is visible even if more than one session is open.
         -- Use the same localized heading as DiplomacyDealView.UpdateOtherPlayerText.
-        local heading = ContextPtr:LookUpControl("/InGame/DiplomacyDealView/OtherPlayerBubbleName")
+        local heading = view("OtherPlayerBubbleName")
         local label = heading and heading.GetText and heading:GetText()
         if label and label ~= "" then
             local leader = PlayerConfigurations[other]:GetLeaderName()
@@ -197,7 +231,7 @@ local function incomingDeal(me, other, sid)
         -- its current terms match the outgoing copy (OnProposeOrAcceptDeal).
         if initiatedHere then
             if not label or label == "" then return nil end
-            local btn = ContextPtr:LookUpControl("/InGame/DiplomacyDealView/AcceptDeal")
+            local btn = view("AcceptDeal")
             if not btn or btn:IsHidden() or btn:IsDisabled() then return nil end
             if not DealManager.AreWorkingDealsEqual(me, other) then return nil end
         end
@@ -215,18 +249,20 @@ end
 # alongside the two real choices. Only a sole, enabled exit ends the exchange.
 _LUA_CONVERSATION = """
 local function readConversation(other)
-    local path = "/InGame/DiplomacyActionView"
-    local trade = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
-    if trade and not trade:IsHidden() then return "DEAL", "" end
-    local view = ContextPtr:LookUpControl(path)
-    local container = ContextPtr:LookUpControl(path .. "/ConversationContainer")
-    local stack = ContextPtr:LookUpControl(path .. "/ConversationSelectionStack")
-    if not view or view:IsHidden() or not container or container:IsHidden()
-        or not stack or stack:IsHidden() then return "WAIT", "" end
+    local trade, state = diplomacyView("DiplomacyDealView")
+    if trade then return "DEAL", "" end
+    if state == "UNKNOWN" then return "WAIT", "" end
+    local view = diplomacyView("DiplomacyActionView")
+    if not view then return "WAIT", "" end
+    local container = view("ConversationContainer")
+    local stack = view("ConversationSelectionStack")
+    if not container or container:IsHidden() or not stack or stack:IsHidden() then
+        return "WAIT", ""
+    end
 
     -- The conversation panel is shared by all leaders. Check the heading
     -- against the same localized text the game sets in ApplyStatement.
-    local heading = ContextPtr:LookUpControl(path .. "/LeaderResponseName")
+    local heading = view("LeaderResponseName")
     if heading and heading.GetText then
         local name = PlayerConfigurations[other]:GetLeaderName()
         local expected = Locale.ToUpper(Locale.Lookup("LOC_DIPLOMACY_DEAL_OTHER_PLAYER_SAYS", name))
@@ -271,16 +307,30 @@ def build_diplomacy_session_query() -> str:
     Button info helps detect goodbye phase (only "Goodbye" button visible).
     """
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 {_LUA_INCOMING_DEAL}
 {_LUA_CONVERSATION}
 local me = Game.GetLocalPlayer()
 local found = false
-local dialogueText = ""
-local reasonText = ""
-local ctrl1 = ContextPtr:LookUpControl("/InGame/DiplomacyActionView/LeaderResponseText")
-local ctrl2 = ContextPtr:LookUpControl("/InGame/DiplomacyActionView/LeaderReasonText")
-if ctrl1 then local ok, t = pcall(ctrl1.GetText, ctrl1); if ok and t and t ~= "" then dialogueText = t end end
-if ctrl2 then local ok, t = pcall(ctrl2.GetText, ctrl2); if ok and t and t ~= "" then reasonText = t end end
+local actionView, actionState = diplomacyView("DiplomacyActionView")
+local dealView, dealState = diplomacyView("DiplomacyDealView")
+-- In overview mode the visible view still owns the last exchange's text.
+local conversationPanel = actionView and actionView("ConversationContainer")
+if conversationPanel and conversationPanel:IsHidden() then actionView = nil end
+-- Some UI variants expose standalone speech labels with no addressable
+-- panel. They are descriptive only and never authorize a response.
+local function speech(id)
+    local ctrl = actionView and actionView(id)
+    if actionState == "MISSING" then
+        ctrl = ContextPtr:LookUpControl("/InGame/DiplomacyActionView/" .. id)
+            or ContextPtr:LookUpControl("/InGame/Diplomacy/DiplomacyActionView/" .. id)
+    end
+    if not ctrl or (ctrl.IsHidden and ctrl:IsHidden() ~= false) then return "" end
+    local ok, text = pcall(ctrl.GetText, ctrl)
+    return ok and text or ""
+end
+local dialogueText = speech("LeaderResponseText")
+local reasonText = speech("LeaderReasonText")
 for i = 0, 62 do
     if i ~= me and Players[i] and Players[i]:IsAlive() then
         local sid = DiplomacyManager.FindOpenSessionID(me, i)
@@ -294,19 +344,14 @@ for i = 0, 62 do
             local text, reason = dialogueText, reasonText
             if phase == "OTHER" or phase == "DEAL" then text, reason = "", "" end
             local hidden = false
-            if phase == "WAIT" then
-                local view = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
-                local trade = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
-                if view and trade and view:IsHidden() and trade:IsHidden() then
-                    -- The hidden controls can retain a prior leader's dialogue.
-                    hidden, text, reason = true, "", ""
-                end
+            if phase == "WAIT" and actionState == "HIDDEN" and dealState == "HIDDEN" then
+                hidden, text, reason = true, "", ""
             end
             if deal then
                 -- The hidden conversation controls can still hold the last exchange.
                 text, reason, buttons = "", "", ""
-                local ctrl = ContextPtr:LookUpControl("/InGame/DiplomacyDealView/LeaderDialog")
-                if ctrl then
+                local ctrl = dealView and dealView("LeaderDialog")
+                if ctrl and (not ctrl.IsHidden or ctrl:IsHidden() == false) then
                     local ok, t = pcall(ctrl.GetText, ctrl)
                     if ok and t and t ~= "" then text = t end
                 end
@@ -363,12 +408,12 @@ print("{SENTINEL}")
 def build_diplomacy_choices_query(other_player_id: int) -> str:
     """Get available dialogue choices for an open session with a specific player."""
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 local me = Game.GetLocalPlayer()
 local sid = DiplomacyManager.FindOpenSessionID(me, {other_player_id})
 if sid == nil or sid < 0 then {_bail("ERR:NO_SESSION")} end
 print("SESSION|" .. sid)
-local ctrl = ContextPtr:LookUpControl("/InGame/DiplomacyActionView")
-local isVisible = ctrl and not ctrl:IsHidden() or false
+local isVisible = diplomacyView("DiplomacyActionView") ~= nil
 print("VISIBLE|" .. tostring(isVisible))
 for row in GameInfo.DiplomacySelections() do
     if string.find(row.Type, "FIRST_MEET") or string.find(row.Type, "GREETING") or string.find(row.Type, "DECLARE_FRIEND") or string.find(row.Type, "DENOUNCE") then
@@ -392,6 +437,7 @@ def build_diplomacy_respond(
     lua_ident(response, "response")
     expected = "nil" if expected_session_id is None else lua_int(expected_session_id)
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 {_LUA_CONVERSATION}
 local me = Game.GetLocalPlayer()
 local other = {lua_int(other_player_id)}
@@ -751,7 +797,8 @@ def parse_deal_options_response(lines: list[str]) -> DealOptions:
 def build_pending_deals_query() -> str:
     """Scan all met players for incoming trade deal offers (InGame context)."""
     return (
-        _LUA_INCOMING_DEAL
+        _LUA_DIPLOMACY_VIEW
+        + _LUA_INCOMING_DEAL
         + """
 local me = Game.GetLocalPlayer()
 local pDiplo = Players[me]:GetDiplomacy()
@@ -829,6 +876,7 @@ def build_respond_to_deal(other_player_id: int, accept: bool) -> str:
     action = "DealProposalAction.ACCEPTED" if accept else "DealProposalAction.REJECTED"
     verb = "ACCEPTED" if accept else "REJECTED"
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 {_LUA_INCOMING_DEAL}
 local me = Game.GetLocalPlayer()
 local target = {lua_int(other_player_id, "other_player_id")}
@@ -994,6 +1042,7 @@ print("{SENTINEL}")
 def build_trade_status_query(other_player_id: int) -> str:
     """Read the post-send state in a later frame without replying to anything."""
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 {_LUA_INCOMING_DEAL}
 local me = Game.GetLocalPlayer()
 local target = {lua_int(other_player_id, "other_player_id")}
@@ -1027,6 +1076,7 @@ def build_test_trade(
 ) -> str:
     """Open an empty negotiation. A later poll prices the draft after MAKE_DEAL is acknowledged."""
     return f"""
+{_LUA_DIPLOMACY_VIEW}
 {_lua_trade_preflight(other_player_id, offer_items, request_items)}
 local function items(d)
     local rows = {{}}
@@ -1091,13 +1141,13 @@ function q.closed(sid)
     if sid == q.sid then q.ended = true end
 end
 local function busy()
-    local path = "/InGame/DiplomacyActionView"
-    local view = ContextPtr:LookUpControl(path)
-    local dialog = ContextPtr:LookUpControl(path .. "/ConversationContainer")
-    if view and not view:IsHidden() and (not dialog or not dialog:IsHidden()) then return true end
-    local trade = ContextPtr:LookUpControl("/InGame/DiplomacyDealView")
-    if trade and not trade:IsHidden() then
-        local accept = ContextPtr:LookUpControl("/InGame/DiplomacyDealView/AcceptDeal")
+    local view, actionState = diplomacyView("DiplomacyActionView")
+    local trade, dealState = diplomacyView("DiplomacyDealView")
+    if actionState == "UNKNOWN" or dealState == "UNKNOWN" then return true end
+    local dialog = view and view("ConversationContainer")
+    if view and (not dialog or not dialog:IsHidden()) then return true end
+    if trade then
+        local accept = trade("AcceptDeal")
         if not accept or (not accept:IsHidden() and not accept:IsDisabled()) then return true end
     end
     return false

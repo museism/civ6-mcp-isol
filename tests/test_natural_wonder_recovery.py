@@ -439,7 +439,7 @@ def test_manual_dismiss_during_processing_does_not_touch_a_decision(eruption):
     vm.execute(
         'visible=true; sent=true; active=false; overlay="/InGame/DiplomacyActionView"'
     )
-    assert "Diplomacy session active" in asyncio.run(
+    assert "Screen left open for review: DiplomacyActionView" in asyncio.run(
         game_lifecycle.dismiss_popup(game.conn)
     )
     assert vm.eval("clicks==0")

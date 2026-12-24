@@ -11,6 +11,7 @@ import civ_mcp.narrate as nr
 from civ_mcp import lua as lq
 from civ_mcp.binding import strict_mode
 from civ_mcp.connection import LuaError
+from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
 from civ_mcp.lua.turn_diplomacy import (
     background_candidate,
@@ -160,6 +161,15 @@ async def _turn_guard_message(
     )
     if reason == "TURN_CHANGED" and turn is not None:
         return await _turn_changed(gs, turn, await gs.get_core_turn())
+    if reason == "DIPLOMACY_VIEW" and turn is not None:
+        outcome = await diplomacy_overview(gs.conn, close=True, expected_turn=turn)
+        if outcome:
+            return "Turn paused — " + outcome
+        return (
+            "Cannot end turn: DiplomacyActionView visible. "
+            "Check get_pending_diplomacy and get_pending_trades. "
+            "If no choice is visible, inspect dismiss_popup once. No action submitted."
+        )
     if reason == "UNITS":
         return (
             "Cannot end turn — UNITS_NEED_ORDERS | 游戏确认仍有单位在等命令。"
@@ -631,6 +641,10 @@ async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str |
             return status, message
     if status.startswith("PANEL|"):
         name = status.split("|", 1)[1]
+        if name == "DiplomacyActionView" and turn is not None:
+            outcome = await diplomacy_overview(gs.conn, close=True, expected_turn=turn)
+            if outcome:
+                return status, "Turn paused — " + outcome
         if name in {"DiplomacyActionView", "DiplomacyDealView", "LeaderScene"}:
             guidance = (
                 "先用 get_pending_diplomacy 和 get_pending_trades 核实可操作选项。"
@@ -729,6 +743,10 @@ async def describe_turn_status(gs: GameState) -> str:
             else "Collect the previous report with end_turn once, then review the new turn."
         )
     elif status.startswith("PANEL|") or status == "NATURAL_WONDER":
+        if status == "PANEL|DiplomacyActionView":
+            overview = await diplomacy_overview(gs.conn, expected_turn=core)
+            if overview:
+                return f"{overview} | {details}"
         code = status
         hint = (
             "请检查所列窗口。不要重复提交结算。"
@@ -783,7 +801,9 @@ async def _resolve_local_blockers(
     # that may hold engine locks blocking turn advancement.
     try:
         pre_dismiss = await gs.dismiss_popup()
-        if "WAITING_FOR_USER|" in pre_dismiss:
+        if "WAITING_FOR_USER|" in pre_dismiss or pre_dismiss.startswith(
+            ("DIPLOMACY_OVERVIEW_CLOSED", "DIPLOMACY_VIEW_CHANGED")
+        ):
             return "Turn paused — " + pre_dismiss
         if strict_mode() and "Popup closure unconfirmed" in pre_dismiss:
             return (
@@ -795,7 +815,6 @@ async def _resolve_local_blockers(
             (
                 "Screen left open for review:",
                 "Trade view active.",
-                "Diplomacy session active.",
             )
         ):
             return "Turn paused — " + pre_dismiss

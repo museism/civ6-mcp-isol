@@ -160,6 +160,9 @@ After a client timeout, call `get_turn_status` first. This read-only tool compar
 | `NATURAL_WONDER_CLOSED` | The server closed a discovery popup using the game's callback. Check the current turn before continuing. |
 | `WAITING_FOR_USER\|NATURAL_WONDER` | Ask the player to close the discovery if it is still visible. Wait for confirmation. |
 | `NATURAL_DISASTER_CLOSED` | The server verified that the disaster report closed. Check the overview before continuing. |
+| `DIPLOMACY_OVERVIEW` | The leader's information screen remains open. Use `dismiss_popup` once. Do not resend the trade or send a reply. |
+| `DIPLOMACY_OVERVIEW_CLOSED` | Check `get_turn_status`. Closing the screen does not confirm acceptance or submit a turn. |
+| `WAITING_FOR_USER\|DIPLOMACY_OVERVIEW` | Ask the player to click the top-right × only if the idle overview is still visible. Wait for confirmation. |
 | `WAITING_FOR_USER\|NATURAL_DISASTER` | Ask the player to close the disaster report if it is still visible. Wait for confirmation. A disaster notification alone does not identify an open report. |
 | `WAITING_FOR_USER\|CONTINUE_GAME` | On the Windows leader screen, ask the player to click **Continue Game** once. Wait for their reply, then verify the turn. |
 | Port `4318` occupied | Wait for the previous client to release the connection, or close an idle FireTuner GUI. Retry in the game's original chat. |

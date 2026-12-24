@@ -263,13 +263,25 @@ class GameConnection:
         )
 
     async def execute_in_state(
-        self, state_index: int, lua_code: str, timeout: float = 5.0
+        self,
+        state_index: int,
+        lua_code: str,
+        timeout: float = 5.0,
+        *,
+        retry_on_disconnect: bool = True,
     ) -> list[str]:
         """Execute Lua in an arbitrary state index. Returns parsed output lines."""
-        return await self._execute_and_collect(state_index, lua_code, timeout)
+        return await self._execute_and_collect(
+            state_index, lua_code, timeout, retry_on_disconnect=retry_on_disconnect
+        )
 
     async def _execute_and_collect(
-        self, state: int | str, lua_code: str, timeout: float
+        self,
+        state: int | str,
+        lua_code: str,
+        timeout: float,
+        *,
+        retry_on_disconnect: bool = True,
     ) -> list[str]:
         """Serialize state discovery, identity checks and the actual command."""
         async with self._request_lock():
@@ -313,7 +325,11 @@ class GameConnection:
                 await self._suspend_binding()
                 raise
             except (OSError, asyncio.IncompleteReadError) as exc:
-                if scope is not None or "ActionTypes.ACTION_ENDTURN" in lua_code:
+                if (
+                    scope is not None
+                    or not retry_on_disconnect
+                    or "ActionTypes.ACTION_ENDTURN" in lua_code
+                ):
                     # There is no way to know whether the engine applied a
                     # command before a disconnect. Never replay it on reload.
                     await self._suspend_binding()

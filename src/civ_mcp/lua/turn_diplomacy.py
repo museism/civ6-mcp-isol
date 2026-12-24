@@ -5,7 +5,7 @@ from __future__ import annotations
 from civ_mcp.lua._helpers import SENTINEL, _bail, lua_int, lua_str
 from civ_mcp.lua.models import DiplomacySession
 from civ_mcp.lua.notifications import build_end_turn
-from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE
+from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, popup_check
 
 
 def background_candidate(session: DiplomacySession) -> bool:
@@ -35,9 +35,10 @@ _CHECK_BACKGROUND = """
     if type(outgoing) ~= "boolean" or type(incoming) ~= "boolean" then return nil, "UNKNOWN" end
     if theirs and not outgoing and not incoming then return nil, "INCOMING" end
 
-    for _, path in ipairs({"/InGame/DiplomacyActionView", "/InGame/DiplomacyDealView"}) do
-        local view = ContextPtr:LookUpControl(path)
-        if not view or view:IsHidden() ~= true then return nil, "PANEL" end
+    for _, name in ipairs({"DiplomacyActionView", "DiplomacyDealView"}) do
+        if popupVisible("/InGame/" .. name, "/InGame/Diplomacy/" .. name) ~= false then
+            return nil, "PANEL"
+        end
     end
     -- Quick Deals reparents its modal under Screens when it opens. Its
     -- toolbar alert by itself is just a notification about available goods.
@@ -110,6 +111,7 @@ local function checkTurn()
     local me = Game.GetLocalPlayer()
     if Game.GetCurrentGameTurn() ~= {lua_int(turn)} then return nil, "TURN_CHANGED" end
     if naturalWonderVisible() then return nil, "NATURAL_WONDER" end
+    if {popup_check("DiplomacyActionView")} then return nil, "DIPLOMACY_VIEW" end
     if {PROTECTED_VISIBLE} then return nil, "DECISION" end
     if naturalDisasterVisible() then return nil, "NATURAL_DISASTER" end
     if not me or me < 0 or Players[me]:IsTurnActive() ~= true then return nil, "INACTIVE" end

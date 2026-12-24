@@ -50,6 +50,7 @@ from civ_mcp.diary import (
 from civ_mcp.diary import (
     read_diary_entries as _read_diary_entries,
 )
+from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.game_over_watchdog import GameOverWatchdog
 from civ_mcp.game_state import GameState
 from civ_mcp.logger import GameLogger
@@ -662,6 +663,8 @@ mcp = MCPServer(
         "Use native tile coordinates: +Y is north (up), -Y is south (down), "
         "+X is east. Odd rows are offset half a tile east. "
         "On TURN_CHANGED, stop issuing orders and check get_game_overview. "
+        "DIPLOMACY_OVERVIEW is a leader information screen. Use dismiss_popup once, "
+        "then check get_turn_status. Never resend a deal to leave the screen. "
         "After REQUEST_TIMEOUT or TURN_CHECK_REQUIRED, inspect get_turn_status before any retry. "
         "Never use skip_remaining_units to resolve a turn mismatch. "
         "On WAITING_FOR_USER|NATURAL_DISASTER, ask the user to close the disaster "
@@ -1454,14 +1457,20 @@ async def get_pending_diplomacy(ctx: Context) -> str:
     Returns open sessions and visible choices. A hidden negotiation can
     outlive a preview. Do not reply to it. When ready to finish the turn,
     end_turn checks the game for an actual decision before proceeding.
+    DIPLOMACY_OVERVIEW means an idle leader information screen. Use
+    dismiss_popup to return to the map without sending a reply or offer.
     """
     gs = _get_game(ctx)
-    return await _logged(
-        ctx,
-        "get_pending_diplomacy",
-        {},
-        lambda: _narrate(gs.get_diplomacy_sessions, nr.narrate_diplomacy_sessions),
-    )
+
+    async def _run():
+        sessions = await gs.get_diplomacy_sessions()
+        if not sessions:
+            overview = await diplomacy_overview(gs.conn)
+            if overview:
+                return overview
+        return nr.narrate_diplomacy_sessions(sessions)
+
+    return await _logged(ctx, "get_pending_diplomacy", {}, _run)
 
 
 # ---------------------------------------------------------------------------
@@ -3240,6 +3249,7 @@ async def dismiss_popup(ctx: Context) -> str:
     """Identify open panels and close verified informational popups only.
 
     Safe to check for a natural wonder or disaster report during a pending turn.
+    A verified idle leader overview uses its normal close button.
     Dialogue, trade, voting, and confirmation screens are left to the player.
     If WAITING_FOR_USER is returned, stop and ask the user to inspect the screen.
     """

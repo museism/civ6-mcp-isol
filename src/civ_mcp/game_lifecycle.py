@@ -10,6 +10,7 @@ from uuid import uuid4
 from civ_mcp import autosave, binding, load_screen
 from civ_mcp import lua as lq
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.lua.popup import (
     NOTICE_POPUPS,
     POPUP_VISIBILITY,
@@ -47,7 +48,7 @@ end
 )
 
 
-async def dismiss_popup(conn: GameConnection) -> str:
+async def dismiss_popup(conn: GameConnection, *, allow_overview: bool = True) -> str:
     """Report decisions, then use native handlers for visible notifications."""
     dismissed = []
     # Phase 1 is read-only. Never force-hide a generic modal, pop the input
@@ -84,7 +85,15 @@ print("{lq.SENTINEL}")
     if "DiplomacyDealView" in pending:
         return "Trade view active. Check get_pending_trades before replying."
     if "DiplomacyActionView" in pending:
-        return "Diplomacy session active. Check get_pending_diplomacy before replying."
+        if allow_overview and set(pending) <= {"DiplomacyActionView", "LeaderScene"}:
+            outcome = await diplomacy_overview(conn, close=True)
+            if outcome:
+                return outcome
+        return (
+            "Screen left open for review: DiplomacyActionView. "
+            "Check get_pending_diplomacy and get_pending_trades. "
+            "If only the leader overview is visible, ask the player to close it. Do not resend."
+        )
     if pending:
         return "Screen left open for review: " + ", ".join(pending)
     reports = [

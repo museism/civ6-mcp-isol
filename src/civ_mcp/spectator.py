@@ -244,7 +244,8 @@ class PopupWatcher:
                             now - first_seen,
                         )
                         waiting_for_clear = True
-                        outcome = await dismiss_popup(self._conn)
+                        # The player may have opened diplomacy since the last poll.
+                        outcome = await dismiss_popup(self._conn, allow_overview=False)
                         waiting_for_clear = (
                             "WAITING_FOR_USER|" in outcome or "unconfirmed" in outcome
                         )

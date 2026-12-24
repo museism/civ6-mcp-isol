@@ -17,6 +17,7 @@ from uuid import uuid4
 from civ_mcp import lua as lq
 from civ_mcp.binding import current_scope
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.narrate import (
     narrate_combat_estimate,
     narrate_move_discoveries,
@@ -1104,12 +1105,16 @@ class GameState:
             )
         if "TRADE|SESSION" in status:
             return f"{result}. Session open. Check get_pending_diplomacy and get_pending_trades."
-        if "TRADE|IDLE" not in status:
+        if [row for row in status if row.startswith("TRADE|")] != ["TRADE|IDLE"]:
             return (
                 f"{result}. Reply pending or unconfirmed. Do not resend. "
                 "Check get_pending_trades and get_pending_diplomacy."
             )
-        return f"{result}. No open session. Acceptance is unconfirmed."
+        message = f"{result}. No open session. Acceptance is unconfirmed."
+        overview = await diplomacy_overview(
+            self.conn, close=True, expected_player=other_player_id
+        )
+        return f"{message}\n{overview}" if overview else message
 
     async def test_trade(
         self,

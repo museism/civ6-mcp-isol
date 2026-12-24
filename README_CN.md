@@ -160,6 +160,9 @@ Linux 原生版本无法稳定写入自定义存档。游戏内置自动存档�
 | `NATURAL_WONDER_CLOSED` | MCP 已通过游戏原生回调关闭自然奇观弹窗。先核对回合，再继续操作。 |
 | `WAITING_FOR_USER\|NATURAL_WONDER` | 提醒玩家检查画面。若发现自然奇观的弹窗仍在，请玩家关闭后回复。 |
 | `NATURAL_DISASTER_CLOSED` | 已确认自然灾害报告关闭。核实当前回合后再继续。 |
+| `DIPLOMACY_OVERVIEW` | 当前是领袖的「情报：概述」页。调用一次 `dismiss_popup` 返回地图。不要重发交易或回复领袖。 |
+| `DIPLOMACY_OVERVIEW_CLOSED` | 已确认概述页关闭。先查 `get_turn_status`。关闭页面不代表交易已成交，也不会提交回合。 |
+| `WAITING_FOR_USER\|DIPLOMACY_OVERVIEW` | 请玩家核实画面，仅在仍显示空闲概述页时点右上角的 ×。等待玩家回复。 |
 | `WAITING_FOR_USER\|NATURAL_DISASTER` | 若灾害报告仍在前台，请玩家关闭后回复。仅凭灾害通知无法判断是否存在弹窗。 |
 | `WAITING_FOR_USER\|CONTINUE_GAME` | 提醒玩家在 Windows 领袖画面点击一次 **继续游戏**，等待玩家回复后再核实回合。 |
 | 端口 `4318` 已被占用 | 等前一个客户端释放连接，或关闭闲置的 FireTuner 图形客户端，再回到原会话重试。 |

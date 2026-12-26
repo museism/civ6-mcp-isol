@@ -1198,7 +1198,7 @@ class CongressProposal:
     sender_name: str
     target_id: int
     target_name: str
-    proposal_type: int
+    proposal_type: int | str
     description: str
     allow_for: bool = True
     allow_against: bool = True
@@ -1221,6 +1221,7 @@ class WorldCongressStatus:
     ballot_summary: str = ""
     selected_votes: int | None = None
     last_votes: list[str] = field(default_factory=list)
+    unknown_proposals: int = 0
 
 
 # --- Scattered dataclasses (originally defined mid-file near their builders) ---

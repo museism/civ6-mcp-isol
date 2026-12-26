@@ -7,7 +7,7 @@ then immediately restores it. No callbacks remain installed between requests.
 
 from __future__ import annotations
 
-from civ_mcp.lua._helpers import SENTINEL, _require_feature, lua_int, lua_str
+from civ_mcp.lua._helpers import SENTINEL, _require_feature, lua_ident, lua_int, lua_str
 from civ_mcp.lua.popup import (
     NOTICE_POPUPS,
     POPUP_VISIBILITY,
@@ -191,12 +191,33 @@ end
 
 # Capture the actual objects already held by the popup. Do not synthesize
 # a second set of widgets or write a response to the simulation from here.
-_OBSERVE = """
+# The keys of GetProposals().Proposals name categories. An individual
+# discussion can have TypeName and no numeric Type. The native popup
+# identifies those rows by TypeName, Target and optional Sender.
+PROPOSAL_IDENTITY = """
+local function proposalType(p)
+    if type(p.TypeName)=="string" and p.TypeName:match("^[A-Za-z_][A-Za-z0-9_]*$") then return p.TypeName end
+    local id=tonumber(p.Type) or tonumber(p.EmergencyType)
+    if id and id%1==0 then return id end
+    if type(p.Type)=="string" and p.Type:match("^[A-Za-z_][A-Za-z0-9_]*$") then return p.Type end
+end
 local function proposalKey(p)
-    local kind=tonumber(p.Type)
-    if not kind then kind=GameInfo.ProposalTypes[p.TypeName or p.Type].Hash end
+    local kind=proposalType(p)
+    if not kind then return nil end
     return table.concat({p.Sender or -1,p.Target or -1,kind},":")
 end
+local function proposalRights(p)
+    if p.Disabled then return false,false end
+    if not p.VotingRestriction or p.VotingRestriction==-1 or p.VotingRestriction=="" then return true,true end
+    local rules=GameInfo.VotingBlockers
+    local block=rules and rules[p.VotingRestriction]
+    if not block then return nil,nil end
+    return not block.NoUpvote,not block.NoDownvote
+end
+"""
+_OBSERVE = (
+    PROPOSAL_IDENTITY
+    + """
 local function scanBallot()
     if type(UpdateVotingWidget)~="function" or type(UpdateAllVotingWidgets)~="function" then return nil end
     local rows,props={},{}
@@ -261,6 +282,7 @@ local function currentPlan()
         and (p.stage==stage or stage==0) then return p end
 end
 """
+)
 
 
 def _popup(turn: int, player: int, stage: int) -> str:
@@ -339,12 +361,17 @@ def ballot_preferences(
             raise ValueError(
                 "Please supply sender, target, type and signed votes for each proposal"
             )
-        a, b, t, n = (lua_int(v[k], k) for k in ("sender", "target", "type", "votes"))
+        a, b, n = (lua_int(v[k], k) for k in ("sender", "target", "votes"))
+        kind = v["type"]
+        if isinstance(kind, str) and not kind.removeprefix("-").isdecimal():
+            t = lua_ident(kind, "proposal type")
+        else:
+            t = lua_int(kind, "proposal type")
         key = f"{a}:{b}:{t}"
         if key in proposals or not (
             -1 <= a < 2**31
             and -1 <= b < 2**31
-            and -(2**31) <= t < 2**32
+            and (isinstance(t, str) or -(2**31) <= t < 2**32)
             and 1 <= abs(n) < 2**31
         ):
             raise ValueError("Use each proposal once with nonzero signed votes")
@@ -450,14 +477,16 @@ local function prepare(p,scan)
     if not agendas then return end
     for _,cat in pairs(agendas.Proposals or {}) do
         for _,proposal in pairs(cat.ProposalsOfType) do
-            local block=proposal.VotingRestriction and GameInfo.VotingBlockers[proposal.VotingRestriction]
-            if not proposal.Disabled and not (block and block.NoUpvote and block.NoDownvote) then
+            local up,down=proposalRights(proposal)
+            if up==nil or down==nil then return end
+            if up or down then
                 local key=proposalKey(proposal)
+                if not key then return end
                 local n=p.props[key]
                 local row=scan.props[key]
                 if not n or not row or row.disabled or found[key] then return end
                 if row.data.VotingRestriction~=proposal.VotingRestriction or
-                    (block and ((n>0 and block.NoUpvote) or (n<0 and block.NoDownvote))) then return end
+                    (n>0 and not up) or (n<0 and not down) then return end
                 entries[#entries+1]={key=key,row=row,widget=row.instance.Vote,
                     dir=n>0 and 1 or -1,limit=math.abs(n)}
                 found[key]=true

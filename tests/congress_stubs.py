@@ -208,7 +208,7 @@ function OnAccept()
         _G.favor=favor-r.A.cost-r.B.cost
     end
     for _,p in pairs(props) do
-        sentRows[p.data.Type]=p.voteDirection*p.votes
+        sentRows[p.data.TypeName or p.data.Type]=p.voteDirection*p.votes
         _G.favor=favor-p.cost
     end
     if failAccept then error("lost ACK") end

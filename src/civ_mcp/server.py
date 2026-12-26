@@ -3295,6 +3295,7 @@ async def queue_wc_votes(
     allow_free_defaults: bool = False,
     proposal_votes: str = "[]",
     confirm_empty_legacy: bool = False,
+    open_only: bool = False,
 ) -> str:
     """Select and confirm a complete ballot on the live voting page, or register before Congress.
 
@@ -3306,7 +3307,10 @@ async def queue_wc_votes(
         allow_free_defaults: Explicitly allow one free A vote on the first target
             of each unlisted resolution. Never applies to proposals.
         proposal_votes: JSON array with sender, target, type and signed votes
-            for each eligible proposal. Positive supports, negative opposes.
+            for each eligible proposal. Use the displayed type as an integer
+            or a quoted native ID. Positive supports, negative opposes.
+        open_only: With votes="[]" and no proposals, open a verified introduction
+            without selecting anything. The game can advance an ineligible player.
         confirm_empty_legacy: Only after WC_LEGACY_EMPTY and verification of an
             empty native voting page. Requires one explicit free vote per resolution.
 
@@ -3337,6 +3341,7 @@ async def queue_wc_votes(
             allow_free_defaults=allow_free_defaults,
             proposal_votes=proposals,
             confirm_empty_legacy=confirm_empty_legacy,
+            open_only=open_only,
         )
 
     return await _logged(
@@ -3347,6 +3352,7 @@ async def queue_wc_votes(
             "allow_free_defaults": allow_free_defaults,
             "proposal_votes": proposals,
             "confirm_empty_legacy": confirm_empty_legacy,
+            "open_only": open_only,
         },
         _run,
     )

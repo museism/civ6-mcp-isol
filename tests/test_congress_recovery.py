@@ -391,3 +391,78 @@ def test_uninitialized_congress_is_not_imminent():
         ["WC_STATUS|true|0|0|0|0", "WC_PLAN|NEEDS_REVIEW"]
     )
     assert "WC_NEEDS_REVIEW" in narrate_world_congress(active)
+
+
+def test_t186_special_uses_native_proposal_name_without_category_row():
+    g = CongressGame("""
+        stage=2;turn=186;remaining=25;favor=174;visible="WorldCongressIntro"
+        setProposal()
+        local p=proposals.Proposals[8].ProposalsOfType[1]
+        p.Type=nil;p.TypeName="WC_EMERGENCY_REQUEST_AID";p.Name="请求援助";p.Sender=nil
+        GameInfo.ProposalTypes={[8]={Hash=666,ProposalType="PROPOSAL_EMERGENCY"}}
+    """)
+    status = g.query()
+    item = status.proposals[0]
+    assert status.page == "INTRO" and status.stage == 2
+    assert item.sender_id == -1 and item.proposal_type == "WC_EMERGENCY_REQUEST_AID"
+    assert "请求援助" in item.description and "刚果" in narrate_world_congress(
+        status, zh=True
+    )
+    g.check("notices==0 and clicks==0 and accepts==0")
+    result = g.queue(
+        [],
+        proposal_votes=[
+            {"sender": -1, "target": 7, "type": item.proposal_type, "votes": -1}
+        ],
+    )
+    assert "WC_VOTING_EXITED" in result
+    g.check(
+        "sentRows.WC_EMERGENCY_REQUEST_AID==-1 and notices==1 and accepts==1 and favor==174"
+    )
+
+
+@pytest.mark.parametrize(
+    "type_field", ["WC_EMERGENCY_MILITARY", "WC_EMERGENCY_REQUEST_AID"]
+)
+def test_type_name_prevents_wrong_emergency_on_same_player(type_field):
+    g = CongressGame("""stage=2;setProposal()
+        local p=proposals.Proposals[8].ProposalsOfType[1]
+        p.Type=nil;p.TypeName="WC_EMERGENCY_REQUEST_AID"
+        GameInfo.ProposalTypes=nil""")
+    assert g.query().proposals[0].proposal_type == "WC_EMERGENCY_REQUEST_AID"
+    msg = g.queue([], proposal_votes=[{**PROP, "type": type_field}])
+    if type_field == "WC_EMERGENCY_REQUEST_AID":
+        assert "WC_VOTING_EXITED" in msg
+    else:
+        assert "WC_NEEDS_REVIEW" in msg
+        g.check("clicks==0 and accepts==0")
+
+
+def test_unknown_proposal_keeps_other_choices_readable_and_never_sends():
+    g = CongressGame(
+        "setProposal(); proposals.Proposals[8].ProposalsOfType[1].Type=nil"
+    )
+    status = g.query()
+    assert len(status.resolutions) == 2 and status.unknown_proposals == 1
+    assert "WC_PROPOSAL_UNCONFIRMED" in narrate_world_congress(status)
+    assert "WC_VOTING_EXITED" not in g.queue(VOTES)
+    g.check("clicks==0 and accepts==0")
+
+
+@pytest.mark.parametrize("name", ['A"=1', "X|Y", "\\n", "-", "X:1:2", True, None])
+def test_proposal_identifier_cannot_change_lookup(name):
+    g = CongressGame("stage=2;setProposal()")
+    with pytest.raises(ValueError):
+        g.queue([], proposal_votes=[{**PROP, "type": name}])
+    g.check("clicks==0 and accepts==0")
+
+
+def test_intro_only_never_chooses_and_cannot_confirm_anything():
+    g = CongressGame('stage=2;visible="WorldCongressIntro";setProposal(2)')
+    assert "open_only=True" in narrate_world_congress(g.query())
+    assert "Error" in g.queue([], open_only=True, allow_free_defaults=True)
+    assert "Error" in g.queue(VOTES, open_only=True)
+    g.check("notices==0")
+    assert "WC_INTRO_CLOSED" in g.queue([], open_only=True)
+    assert "WC_CHANGED" in g.queue([], open_only=True)
+    g.check("notices==1 and clicks==0 and accepts==0")

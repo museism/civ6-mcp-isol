@@ -183,7 +183,9 @@ async def query(gs: GameState) -> WorldCongressStatus:
         status.page = b.page
     status.ballot_summary = b.summary
     status.selected_votes = b.total
-    status.vote_status = _status(f, b)
+    status.vote_status = (
+        "PROPOSAL_UNCONFIRMED" if status.unknown_proposals else _status(f, b)
+    )
     return status
 
 
@@ -211,7 +213,11 @@ async def _notice(gs: GameState, f: Frame) -> Frame | None:
             now
             and now.player == f.player
             and now.panel not in {f.panel, "OVERLAY"}
-            and (f.panel != INTRO or now.panel == POPUP or now.stage != f.stage)
+            and (
+                f.panel != INTRO
+                or now.panel in (POPUP, WAITING)
+                or now.stage != f.stage
+            )
         ):
             return now
     return None
@@ -270,9 +276,12 @@ async def _drive(
     proposals: list[dict] | None = None,
     defaults: bool = False,
     legacy: bool = False,
+    open_only: bool = False,
 ) -> str:
     f = await read_frame(gs)
     if not f or (turn is not None and f.turn != turn) or (panel and f.panel != panel):
+        return STALE
+    if open_only and f.panel != INTRO:
         return STALE
     explicit = votes is not None
     if f.panel == "OVERLAY":
@@ -281,8 +290,12 @@ async def _drive(
         if not f.active or recover or legacy:
             return "WC_INTRO | Read get_world_congress and use queue_wc_votes for the active session."
         opened = await _notice(gs, f)
+        if opened and (opened.stage != f.stage or opened.panel == WAITING):
+            return "WC_INTRO_CLOSED | The game advanced without a ballot from MCP. Check get_turn_status."
         if not opened or opened.args != f.args or opened.panel != POPUP:
             return CHECK
+        if open_only:
+            return "WC_INTRO_CLOSED | Review get_world_congress. No votes cast by MCP."
         f = opened
     if f.panel == WAITING or (f.panel == POPUP and not f.active):
         if explicit:
@@ -391,12 +404,23 @@ async def queue(
     allow_free_defaults: bool = False,
     proposal_votes: list[dict] | None = None,
     confirm_empty_legacy: bool = False,
+    open_only: bool = False,
 ) -> str:
     """Handle an existing voting page or register a regular pre-session ballot."""
     props = proposal_votes if proposal_votes is not None else []
     ui.ballot_preferences(votes, props, allow_free_defaults)
     if type(confirm_empty_legacy) is not bool:
         raise ValueError("confirm_empty_legacy must be a boolean")
+    if open_only:
+        if (
+            open_only is not True
+            or votes
+            or props
+            or allow_free_defaults
+            or confirm_empty_legacy
+        ):
+            return "Error: open_only requires empty arrays without default votes or recovery flags."
+        return await _bounded(gs, open_only=True)
     if not votes and not props and not allow_free_defaults:
         return "Error: Review get_world_congress. Supply choices or explicitly enable allow_free_defaults."
     return await _bounded(

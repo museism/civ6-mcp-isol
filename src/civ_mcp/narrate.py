@@ -1816,6 +1816,17 @@ def narrate_world_congress(status: lq.WorldCongressStatus, *, zh: bool = False) 
             if zh
             else "Plan stored. No votes cast. Resume end_turn when ready."
         )
+    elif (
+        status.page == "INTRO"
+        and not decision
+        and not status.resolutions
+        and not any(p.allow_for or p.allow_against for p in status.proposals)
+    ):
+        lines.append(
+            '介绍页暂无可投票项目。用 queue_wc_votes(votes="[]", open_only=True) 只打开会议。'
+            if zh
+            else 'No eligible choices on the intro page. Open with queue_wc_votes(votes="[]", open_only=True).'
+        )
     elif decision in {"NEEDS_REVIEW", "LEGACY_ARMED"} or (
         status.page == "INTRO" and not decision
     ):
@@ -1892,11 +1903,17 @@ def narrate_world_congress(status: lq.WorldCongressStatus, *, zh: bool = False) 
         else:
             effect = {0: "A " + r.effect_a, 1: "B " + r.effect_b}.get(r.winner, "?")
             lines.append(f"{r.name} — {effect} {r.chosen_thing}".rstrip())
+    if status.unknown_proposals:
+        lines.append(
+            "有提案缺少可核实的标识或资格信息，已保留其他议程。请勿猜测或提交。"
+            if zh
+            else "A proposal lacks a verified ID or voting restriction. No complete ballot is available."
+        )
     if status.proposals:
         lines.append(
-            "proposal_votes 正数支持，负数反对，跳过不可投票的提案。"
+            "proposal_votes 的 type 照填，字母开头的标识用 JSON 字符串。正数支持，负数反对，跳过不可投票的提案。"
             if zh
-            else "proposal_votes uses positive for, negative against. Omit ineligible proposals."
+            else "For proposal_votes copy the displayed type, quoting named IDs. Positive supports, negative opposes. Omit ineligible proposals."
         )
         for p in status.proposals:
             allowed = ("+" if p.allow_for else "") + ("-" if p.allow_against else "")

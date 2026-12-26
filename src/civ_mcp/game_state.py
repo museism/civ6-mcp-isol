@@ -1660,6 +1660,7 @@ class GameState:
         allow_free_defaults: bool = False,
         proposal_votes: list[dict] | None = None,
         confirm_empty_legacy: bool = False,
+        open_only: bool = False,
     ) -> str:
         return await world_congress.queue(
             self,
@@ -1667,6 +1668,7 @@ class GameState:
             allow_free_defaults=allow_free_defaults,
             proposal_votes=proposal_votes,
             confirm_empty_legacy=confirm_empty_legacy,
+            open_only=open_only,
         )
 
     # ------------------------------------------------------------------

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, _require_feature, raise_if_unsupported
-from civ_mcp.lua.congress_ui import FRAME
+from civ_mcp.lua.congress_ui import FRAME, PROPOSAL_IDENTITY
 from civ_mcp.lua.models import CongressProposal, CongressResolution, WorldCongressStatus
 
 
@@ -12,6 +12,7 @@ def build_world_congress_query() -> str:
     return (
         _require_feature("world_congress")
         + FRAME
+        + PROPOSAL_IDENTITY
         + """
 local me = Game.GetLocalPlayer()
 local pDiplo = Players[me]:GetDiplomacy()
@@ -40,7 +41,8 @@ local function label(s)
     return clean(ok and v or s)
 end
 local function playerName(pid)
-    if pid and pid>=0 and PlayerConfigurations[pid] and (pid==me or pDiplo:HasMet(pid)) then
+    if not pid or pid<0 then return "-" end
+    if PlayerConfigurations[pid] and (pid==me or pDiplo:HasMet(pid)) then
         return label(PlayerConfigurations[pid]:GetCivilizationShortDescription())
     end
     return "Unmet Player"
@@ -71,16 +73,25 @@ for i,res in pairs(wc:GetResolutions(me) or {}) do
 end
 if inSession then
     local props=wc:GetProposals(me)
+    local function emitProposal(p)
+        local a,b=tonumber(p.Sender) or -1,tonumber(p.Target) or -1
+        local kind=proposalType(p)
+        local up,down=proposalRights(p)
+        if not kind or up==nil or down==nil then return false end
+        local dest=playerName(b)
+        local title=p.Name and clean(Locale.Lookup(p.Name,dest)) or ""
+        local desc=label(p.Description or p.TypeName or p.Type)
+        if title~="" and title~=desc then desc=title.." "..desc end
+        print(table.concat({"WC_PROP",a,playerName(a),b,dest,kind,desc,tostring(up),tostring(down)},"|"))
+        return true
+    end
     for _,cat in pairs(props and props.Proposals or {}) do
-        for _,p in pairs(cat.ProposalsOfType) do
-            local a,b=p.Sender or -1,p.Target or -1
-            local k=tonumber(p.Type) or GameInfo.ProposalTypes[p.TypeName or p.Type].Hash
-            local block=p.VotingRestriction and GameInfo.VotingBlockers[p.VotingRestriction]
-            local up=not p.Disabled and not (block and block.NoUpvote)
-            local down=not p.Disabled and not (block and block.NoDownvote)
-            print(table.concat({"WC_PROP",a,playerName(a),b,playerName(b),k,label(p.Description or p.TypeName),
-                tostring(up),tostring(down)},"|"))
-        end
+        if type(cat)=="table" and type(cat.ProposalsOfType)=="table" then
+            for _,p in pairs(cat.ProposalsOfType) do
+                local ok,known=pcall(emitProposal,p)
+                if not ok or not known then print("WC_PROPOSAL_UNKNOWN") end
+            end
+        else print("WC_PROPOSAL_UNKNOWN") end
     end
 elseif wc.GetReview then
     -- A review can still describe the previous meeting. Keep it separate
@@ -151,6 +162,8 @@ def parse_world_congress_response(lines: list[str]) -> WorldCongressStatus:
                     chosen_thing=parts[9],
                 )
             )
+        elif line == "WC_PROPOSAL_UNKNOWN":
+            status.unknown_proposals += 1
         elif line.startswith("WC_PROP|"):
             parts = line.split("|")
             status.proposals.append(
@@ -159,7 +172,9 @@ def parse_world_congress_response(lines: list[str]) -> WorldCongressStatus:
                     sender_name=parts[2],
                     target_id=int(parts[3]),
                     target_name=parts[4],
-                    proposal_type=int(parts[5]),
+                    proposal_type=int(parts[5])
+                    if parts[5].removeprefix("-").isdecimal()
+                    else parts[5],
                     description=parts[6] if len(parts) > 6 else "",
                     allow_for=len(parts) < 8 or parts[7] == "true",
                     allow_against=len(parts) < 9 or parts[8] == "true",

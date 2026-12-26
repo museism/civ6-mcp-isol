@@ -231,6 +231,25 @@ print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 
 
+# WorldInput uses GetMoveToPathEx. Reading a path must never issue a
+# movement, finish a unit's moves, or silently redirect it to a waypoint.
+_MOVE_PATH = """
+local function movePath(unit,goal)
+    local dest=goal:GetIndex()
+    if UnitManager.GetMoveToPathEx then
+        local ok,data=pcall(UnitManager.GetMoveToPathEx,unit,dest)
+        if ok and type(data)=="table" and type(data.plots)=="table" then
+            return data.plots,data.turns
+        end
+    end
+    if UnitManager.GetMoveToPath then
+        local ok,path=pcall(UnitManager.GetMoveToPath,unit,dest)
+        if ok and type(path)=="table" then return path,nil end
+    end
+end
+"""
+
+
 def build_move_unit(unit_index: int, target_x: int, target_y: int) -> str:
     return f"""
 {_lua_get_unit(unit_index)}
@@ -247,14 +266,13 @@ if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true
 end
 -- Pre-check: stacking conflict at target tile
 local unitInfo = GameInfo.Units[unit:GetType()]
-local isCivilian = (unitInfo and unitInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
+local formation = unitInfo and unitInfo.FormationClass
 local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
 if tgtUnits then
     for other in tgtUnits:Units() do
         if other:GetOwner() == me then
             local otherInfo = GameInfo.Units[other:GetType()]
-            local otherCivilian = (otherInfo and otherInfo.FormationClass == "FORMATION_CLASS_CIVILIAN")
-            if isCivilian == otherCivilian then
+            if formation and otherInfo and formation==otherInfo.FormationClass then
                 local otherName = otherInfo and otherInfo.UnitType or "unit"
                 {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
             end
@@ -274,8 +292,21 @@ if tgtUnits then
         end
     end
 end
+{_MOVE_PATH}
 if hasHostile then
     params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
+else
+    local dest=Map.GetPlot({target_x},{target_y})
+    local ok,path,turns=pcall(movePath,unit,dest)
+    if ok and path then
+        if #path==0 or path[#path]~=dest:GetIndex() then
+            {_bail("ERR:NO_PATH|No native route to this destination. No movement requested.")}
+        end
+        if #path>1 and type(turns)=="table" and turns[2] and turns[2]>1
+            and Map.GetPlot(fromX,fromY):GetIndex()==path[1] then
+            {_bail("ERR:NO_STEP_THIS_TURN|The native route starts on a later turn. No movement requested.")}
+        end
+    end
 end
 if UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params) == false then
     {_bail("ERR:MOVE_REJECTED|The game rejected this move. Check get_units.")}
@@ -304,43 +335,17 @@ def build_unit_position_query(
 pcall(function()
     local plot = Map.GetPlot({move_target_x}, {move_target_y})
     if not plot then print("DIAG|UNKNOWN|tile does not exist"); return end
-    if plot:IsWater() then
-        local hasShip = false
-        pcall(function()
-            local tech = GameInfo.Technologies["TECH_SHIPBUILDING"]
-            if tech then hasShip = Players[me]:GetTechs():HasTech(tech.Index) end
-        end)
-        if hasShip then print("DIAG|WATER_OK|water tile (can embark)")
-        else print("DIAG|WATER|water tile - land units need Shipbuilding tech to embark") end
-    elseif plot:IsMountain() then
-        print("DIAG|MOUNTAIN|impassable mountain")
-    elseif plot:IsImpassable() then
-        print("DIAG|IMPASSABLE|impassable terrain (ice or natural wonder)")
-    else
-        local owner = plot:GetOwner()
-        if owner >= 0 and owner ~= me then
-            local atWar = false
-            pcall(function() atWar = Players[me]:GetDiplomacy():IsAtWarWith(owner) end)
-            if atWar then
-                print("DIAG|UNKNOWN|tile is enemy territory but movement still blocked - check path")
-            else
-                local civName = "player " .. owner
-                pcall(function()
-                    local cfg = PlayerConfigurations[owner]
-                    civName = cfg and Locale.Lookup(cfg:GetCivilizationShortDescription()) or civName
-                end)
-                local isMajor = true
-                pcall(function() isMajor = Players[owner]:IsMajor() end)
-                if isMajor then
-                    print("DIAG|BORDER|foreign territory (" .. civName .. ") - need Open Borders via propose_trade")
-                else
-                    print("DIAG|BORDER_CS|city-state territory (" .. civName .. ") - need suzerainty or Open Borders")
-                end
-            end
-        else
-            print("DIAG|UNKNOWN|tile appears passable - path may be blocked by intermediate tiles")
-        end
+    local vis=PlayersVisibility and PlayersVisibility[me]
+    if not vis or not vis:IsRevealed(plot:GetIndex()) then
+        print("DIAG|UNKNOWN|destination not revealed");return
     end
+    -- Location alone cannot establish the cause of a failed move.
+    -- Missionaries, for example, can enter foreign lands without a treaty.
+    local terrain=plot:IsMountain() and "mountain" or plot:IsWater() and "water" or "land"
+    local owner=plot:GetOwner()
+    local info=GameInfo.Units[unit:GetType()]
+    local kind=info and info.UnitType or "unit"
+    print("DIAG|TARGET|"..kind.." target="..terrain.." owner="..tostring(owner)..". Path restriction not established.")
 end)
 """
     return f"""

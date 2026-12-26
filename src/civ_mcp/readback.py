@@ -69,7 +69,15 @@ async def check_move(
         point = _position(lines)
         return bool(point and (point.x, point.y) != (x, y) and point.moves > 0)
 
+    # Long routes can be animated over several frames. Wait longer only
+    # while the unit has yet to leave its origin. Never resubmit the move.
     lines = await observe(lambda: conn.execute_read(query), in_progress)
+    initial = _position(lines)
+    if initial and (initial.x, initial.y) == (old_x, old_y) and initial.moves > 0:
+        await asyncio.sleep(0.6)
+        lines = await observe(
+            lambda: conn.execute_read(query), in_progress, delays=(0.9,)
+        )
     point = _position(lines)
     if not point:
         detail = next((line[4:] for line in lines if line.startswith("ERR:")), "")
@@ -81,7 +89,7 @@ async def check_move(
     if (point.x, point.y) == (old_x, old_y):
         hint = next((s.split("|", 2)[-1] for s in lines if s.startswith("DIAG|")), "")
         return (
-            result + f"|NO_DISPLACEMENT {hint} | Check get_units before retrying.",
+            result + f"|NO_DISPLACEMENT {hint} | Do not repeat or redirect this move.",
             None,
         )
     result += f"|(moved dx:{point.x - old_x:+d} dy:{point.y - old_y:+d})"

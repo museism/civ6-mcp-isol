@@ -16,6 +16,7 @@ from civ_mcp.lua._helpers import MOVE_POINTS
 from civ_mcp.lua.charges import read_charge
 from civ_mcp.lua.combat_events import CombatWatch
 from civ_mcp.lua.movement import queued_move_query
+from civ_mcp.unit_roster import movement_after_order
 
 log = logging.getLogger(__name__)
 
@@ -112,10 +113,40 @@ async def check_move(
                     None,
                 )
             lines = late
-    result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves:g}"
+    # A simulation receipt establishes position, but it can truncate
+    # movement points on a road. Use the roster's own matched UI reading.
+    precise = None
+    display = f"{point.moves:g}"
+    sources = [row for row in lines if row.startswith("POS_SOURCE|")]
+    if frame and sources:
+        tag = rf"POS_SOURCE\|{frame[0]}\|{frame[1]}\|{observed_id}\|([0-9]+)"
+        stamp_hp = re.fullmatch(tag, sources[0]) if len(sources) == 1 else None
+        if not stamp_hp:
+            return (
+                order + "|MOVE_UNCONFIRMED | Unit frame changed. No repeat order.",
+                None,
+            )
+        try:
+            precise = await movement_after_order(
+                conn,
+                *frame,
+                observed_id,
+                point.x,
+                point.y,
+                int(stamp_hp[1]),
+                point.moves,
+            )
+        except LuaError as exc:
+            return order + f"|MOVE_UNCONFIRMED | {exc}. Do not resend.", None
+        if precise:
+            point = Position(point.x, point.y, precise.moves)
+            display = f"{point.moves:g}"
+        else:
+            display = "pending (check get_units, preserve route)"
+    result = order + f"|now_at:{point.x},{point.y}|moves_left:{display}"
     if (point.x, point.y) == (old_x, old_y):
         if frame:
-            state = queue
+            state = [f"MOVE_QUEUE|{precise.goal}"] if precise else queue
             if state == [f"MOVE_QUEUE|{x},{y}"]:
                 return (
                     result
@@ -135,8 +166,23 @@ async def check_move(
             None,
         )
     result += f"|(moved dx:{point.x - old_x:+d} dy:{point.y - old_y:+d})"
+    if precise and precise.goal != "NONE":
+        if precise.goal != f"{x},{y}":
+            return (
+                result
+                + f"|QUEUE_CHANGED | ROUTE_QUEUED → ({precise.goal}). Preserve orders and verify get_units.",
+                point,
+            )
+        if (point.x, point.y) != (x, y):
+            return (
+                result
+                + f"|PARTIAL_MOVE|ROUTE_QUEUED → ({precise.goal}) | Preserve this route. No new order needed.",
+                point,
+            )
     if (point.x, point.y) == (x, y):
         return result + "|ARRIVED", point
+    if display.startswith("pending"):
+        return result + "|PARTIAL_MOVE (review get_units before further orders)", point
     detail = (
         "moves exhausted"
         if point.moves == 0
@@ -304,7 +350,7 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             return (
                 f"UNEXPECTED_DISPLACEMENT | turn={origin.turn} unit_id={origin.uid} "
                 f"requested=RANGE_ATTACK from=({origin.x},{origin.y}) "
-                f"now_at=({observed[0]},{observed[1]}) moves_left={observed[3]:g}. "
+                f"now_at=({observed[0]},{observed[1]}) core_moves_left={observed[3]:g} (may omit fractions). "
                 "Stop and report this order. Do not retry, redirect, or move another unit to compensate.\n"
                 + order
                 + summary

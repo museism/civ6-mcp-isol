@@ -297,3 +297,77 @@ def test_queued_builder_at_center_is_not_recommended_for_other_work(state, expec
         -1 if state.startswith("UnitManager") else 131075
     )
     assert "nearest builder id:7012380" not in text
+
+
+@pytest.mark.parametrize(
+    "update,expected",
+    [
+        ("", "moves_left:2.5|"),
+        ("uiMoves=2", "moves_left:2|"),
+        ("uiMoves=2.75", "moves_left:2.75|"),
+        ("uiMoves=3.75", "moves_left:pending"),
+        ("wrongTile=true", "moves_left:pending"),
+        ("hurt=true", "moves_left:pending"),
+        ("stale=true", "moves_left:pending"),
+        ("newTurn=true", "TURN_CHANGED"),
+        ("route=19", "QUEUE_CHANGED"),
+        ("changing=true", "moves_left:pending"),
+        ("route=nil; ready=true", "check get_units for remaining orders"),
+        ("arrived=true; route=nil; ready=true", "ARRIVED"),
+    ],
+)
+def test_t244_movement_uses_the_same_fractional_queue_as_units(
+    monkeypatch, update, expected
+):
+    from civ_mcp.readback import check_move
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    vm = lua51.LuaRuntime()
+    vm.execute("""
+        uiMoves,route,ready,queries=2.5,11,false,0
+        Game={GetLocalPlayer=function()return 0 end,
+            GetCurrentGameTurn=function()return ui and newTurn and 245 or 244 end}
+        local unit={GetID=function()return ui and stale and 34 or 7405602 end,
+            GetX=function()return arrived and 39 or ui and wrongTile and 56 or 55 end,
+            GetY=function()return arrived and 27 or 35 end,
+            GetMaxDamage=function()return 100 end,
+            GetDamage=function()return ui and hurt and 1 or 0 end,
+            GetMovesRemaining=function()
+                if not ui then return 2 end
+                queries=queries+1
+                return uiMoves+(changing and queries%2==1 and 0.25 or 0)
+            end,
+            IsReadyToMove=function()return ready end}
+        local roster={FindID=function(_,id)assert(id==34);return unit end,
+            Members=function()return ipairs({unit})end}
+        Players={[0]={GetUnits=function()return roster end}}
+        UnitManager={GetQueuedDestination=function()return route end}
+        Map={GetPlotByIndex=function(i)return {GetX=function()return i==11 and 39 or 40 end,GetY=function()return 27 end}end}
+    """)
+    vm.execute(update)
+
+    def run(script, ui):
+        assert "RequestOperation" not in script and "FinishMoves" not in script
+        rows = []
+        vm.globals().ui = ui
+        vm.globals().print = rows.append
+        vm.execute(script)
+        assert rows.pop() == lq.SENTINEL
+        return rows
+
+    conn = AsyncMock()
+    conn.execute_read.side_effect = lambda script: run(script, False)
+    conn.execute_write.side_effect = lambda script: run(script, True)
+    order = "MOVING_TO|39,27|frame:244,0|from:57,35|unit:7405602"
+    report, pos = asyncio.run(check_move(conn, order, 7405602, 39, 27))
+    assert expected in report, report
+    assert conn.execute_write.await_count <= 3
+    if not update:
+        assert pos and pos.moves == 2.5
+        assert (
+            "now_at:55,35" in report and "PARTIAL_MOVE|ROUTE_QUEUED → (39,27)" in report
+        )
+        assert "check get_units for remaining orders" not in report
+        assert vm.eval("queries==2")
+    if expected == "moves_left:pending":
+        assert "moves exhausted" not in report and "ROUTE_QUEUED" not in report

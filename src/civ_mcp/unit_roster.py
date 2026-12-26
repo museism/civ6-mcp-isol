@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 
@@ -142,58 +143,48 @@ def _core_queues(rows: list[str], current: dict[int, _Physical]) -> dict[int, st
     return result
 
 
-def _reconcile_unit(
-    unit: lq.UnitInfo, state: _Physical, fields: list[str], prior: float | None
-) -> None:
+@dataclass(frozen=True)
+class MoveReading:
+    moves: float
+    goal: str
+    ready: bool | None
+
+
+def _ui_movement(state: _Physical, fields: list[str]) -> MoveReading | None:
     if (
         len(fields) != 8
         or fields[7] not in ("true", "false", "?")
         or not re.fullmatch(MOVE_POINTS, fields[5])
+        or not re.fullmatch(r"NONE|[0-9]+,[0-9]+", fields[6])
     ):
-        return
-    try:
-        tile = (int(fields[2]), int(fields[3]), int(fields[4]))
-        moves = float(fields[5])
-    except ValueError:
-        return
-    if tile != (state.x, state.y, state.hp):
-        return
-    # Road movement can be fractional in InGame while the simulation
-    # reports whole points. Require two stable UI observations at this
-    # same tile and HP. Never turn a disagreement into a new order.
-    if moves != state.moves and not (
-        prior == moves
-        and moves > 0
-        and not moves.is_integer()
+        return None
+    if fields[2:5] != [str(state.x), str(state.y), str(state.hp)]:
+        return None
+    return MoveReading(
+        float(fields[5]), fields[6], {"true": True, "false": False}.get(fields[7])
+    )
+
+
+def _matched_moves(state: _Physical, sample: MoveReading, prior: float | None) -> bool:
+    # InGame retains fractional road moves where GameCore prints an
+    # integer. Accept finer precision only on two matching UI readings.
+    return sample.moves == state.moves or (
+        prior == sample.moves
+        and sample.moves > 0
+        and not sample.moves.is_integer()
         and state.moves.is_integer()
-        and abs(moves - state.moves) < 1
-        and fields[7] != "?"
-    ):
-        return
-    goal = fields[6]
-    if not re.fullmatch(r"NONE|\d+,\d+", goal):
-        return
-    dest = None if goal == "NONE" else goal
-    if unit.route_verified and dest != unit.queued_destination:
-        return
-    unit.route_verified = True
-    unit.queued_destination = dest
-    if fields[7] != "?":
-        unit.ready_to_move = fields[7] == "true" and dest is None and moves > 0
-        unit.moves_remaining = moves
+        and abs(sample.moves - state.moves) < 1
+        and sample.ready is not None
+    )
 
 
-async def _verify_queues(
+async def _queue_frame(
     conn: GameConnection,
     turn: int,
     player: int,
     current: dict[int, _Physical],
-    wanted: list[lq.UnitInfo],
-    prior: dict[int, float],
-) -> None:
-    # Recheck only the affected units. The full ID, turn and local player
-    # must match before using a queue or a ready flag.
-    ids = ",".join(f"[{unit.unit_id}]=true" for unit in wanted)
+) -> dict[int, MoveReading]:
+    ids = ",".join(f"[{uid}]=true" for uid in current)
     query = (
         _ROUTE_CHECK.replace("{turn}", str(turn))
         .replace("{player}", str(player))
@@ -204,19 +195,68 @@ async def _verify_queues(
     except BindingError:
         raise
     except (LuaError, OSError, EOFError):
-        return
+        return {}
     stamps = [row for row in rows if row.startswith("QUEUE_FRAME|")]
     if not stamps or any(row.startswith("ERR:") for row in rows):
-        return
+        return {}
     if stamps != [f"QUEUE_FRAME|{turn}|{player}"]:
         raise LuaError("TURN_CHANGED | Queue frame changed. Check get_game_overview.")
-    for unit in wanted:
-        uid = unit.unit_id
+    result = {}
+    for uid, state in current.items():
         candidates = [row for row in rows if row.startswith(f"UI_QUEUE|{uid}|")]
         if len(candidates) == 1:
-            _reconcile_unit(
-                unit, current[uid], candidates[0].split("|"), prior.get(uid)
-            )
+            sample = _ui_movement(state, candidates[0].split("|"))
+            if sample:
+                result[uid] = sample
+    return result
+
+
+async def movement_after_order(
+    conn: GameConnection,
+    turn: int,
+    player: int,
+    uid: int,
+    x: int,
+    y: int,
+    hp: int,
+    moves: float,
+) -> MoveReading | None:
+    """Reconcile the exact moved unit without issuing a follow-up order."""
+    state = _Physical(x, y, hp, moves, -1)
+    prior = None
+    for delay in (0.0, 0.08, 0.18):
+        if delay:
+            await asyncio.sleep(delay)
+        row = (await _queue_frame(conn, turn, player, {uid: state})).get(uid)
+        if row and _matched_moves(state, row, prior):
+            return row
+        prior = row.moves if row else None
+    return None
+
+
+async def _verify_queues(
+    conn: GameConnection,
+    turn: int,
+    player: int,
+    current: dict[int, _Physical],
+    wanted: list[lq.UnitInfo],
+    prior: dict[int, float],
+) -> None:
+    subset = {u.unit_id: current[u.unit_id] for u in wanted}
+    samples = await _queue_frame(conn, turn, player, subset)
+    for unit in wanted:
+        uid = unit.unit_id
+        sample = samples.get(uid)
+        if not sample or not _matched_moves(current[uid], sample, prior.get(uid)):
+            continue
+        dest = None if sample.goal == "NONE" else sample.goal
+        if unit.route_verified and dest != unit.queued_destination:
+            continue
+        unit.route_verified = True
+        unit.queued_destination = dest
+        if sample.ready is not None:
+            unit.ready_to_move = sample.ready and dest is None and sample.moves > 0
+            unit.moves_remaining = sample.moves
 
 
 async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:

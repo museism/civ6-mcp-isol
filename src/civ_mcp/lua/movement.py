@@ -219,6 +219,12 @@ def build_unit_position_query(
     if frame:
         turn, player = map(lua_int, frame)
         frame_guard = f"if me~={player} or Game.GetCurrentGameTurn()~={turn} then {_bail('ERR:MOVE_FRAME_CHANGED')} end"
+        frame_guard += """
+pcall(function()
+    local hp=unit:GetMaxDamage()-unit:GetDamage()
+    print(table.concat({"POS_SOURCE",Game.GetCurrentGameTurn(),me,unit:GetID(),hp},"|"))
+end)
+"""
     diag_block = ""
     if move_target_x is not None and move_target_y is not None:
         diag_block = f"""

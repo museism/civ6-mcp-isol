@@ -138,7 +138,7 @@ class CombatOrigin(CombatFrame):
         if state is None:
             return None
         x, y, hp, moves, left = state
-        pos = f"now_at:{x},{y}|HP:{hp}|moves_left:{moves:g}"
+        pos = f"now_at:{x},{y}|HP:{hp}|GameCore_moves:{moves:g} (may omit fractions, see get_units)"
         if 0 <= left < self.attacks:
             return f"ATTACK_USED|{pos}|attacks:{self.attacks}->{left}"
         if hp < self.hp:

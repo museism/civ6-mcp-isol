@@ -207,7 +207,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 | Other unit tools | |
 |--------|--------|
-| `skip_remaining_units` | Skip all units with remaining moves (useful after diplomacy) |
+| `skip_remaining_units` | Spend all remaining movement this turn. Give fortify or heal orders separately. Never use it to troubleshoot. |
 | `upgrade_unit(unit_id)` | Upgrade to next type (requires tech + resources + gold) |
 
 ## End Turn Blockers

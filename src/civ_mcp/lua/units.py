@@ -419,74 +419,55 @@ end
 
 
 def build_skip_unit_probe(turn: int) -> str:
-    """A single-unit skip has no fortify phase, but still needs the UI check."""
+    """Check the UI without changing orders, for single and batch skips."""
     return _skip_guard(turn, in_game=True) + _bail("OK:SKIP_READY")
 
 
+# FinishMoves affects this turn's movement points. Never submit a fortify,
+# heal, sleep or cancel command on the player's behalf, even in a batch.
+_FINISH_MOVES = """
+local function finish(unit)
+    if Game.GetCurrentGameTurn() ~= actual or Game.GetLocalPlayer() ~= me
+        or player:IsTurnActive() ~= true then return false end
+    local ok, result = pcall(UnitManager.FinishMoves, unit)
+    if not ok or result == false or Game.GetCurrentGameTurn() ~= actual
+        or Game.GetLocalPlayer() ~= me then return false end
+    local read, moves = pcall(unit.GetMovesRemaining, unit)
+    return read and moves == 0
+end
+"""
+
+
 def build_skip_unit(unit_index: int, turn: int) -> str:
-    """Skip a unit's turn (GameCore context — uses FinishMoves)."""
+    """Skip this turn for a single unit in GameCore."""
     return f"""
 {_skip_guard(turn)}
+{_FINISH_MOVES}
 {_lua_get_unit_gamecore(lua_int(unit_index))}
-UnitManager.FinishMoves(unit)
+if unit:GetMovesRemaining() <= 0 then {_bail("OK:NO_MOVES")} end
+if not finish(unit) then {_bail("ERR:SKIP_UNCONFIRMED")} end
 print("OK:SKIPPED")
 print("{SENTINEL}")
 """
 
 
-def build_fortify_remaining_units(turn: int) -> str:
-    """Fortify/heal combat units with remaining moves (InGame context).
-
-    Tries to fortify (or heal if damaged) combat units. Non-combat units
-    and units that can't fortify are left for skip_remaining_units to handle.
-    """
-    return (
-        _skip_guard(turn, in_game=True)
-        + """
-local fortified = 0
-local healed = 0
-local healHash = GameInfo.UnitOperations["UNITOPERATION_HEAL"] and GameInfo.UnitOperations["UNITOPERATION_HEAL"].Hash
-for _, unit in Players[me]:GetUnits():Members() do
-    local x = unit:GetX()
-    if x ~= -9999 and unit:GetMovesRemaining() > 0 then
-        local info = GameInfo.Units[unit:GetType()]
-        local isCombat = info and info.Combat > 0
-        if isCombat then
-            local healing = unit:GetDamage() > 0 and healHash
-            local op = healing or UnitOperationTypes.FORTIFY
-            if UnitManager.CanStartOperation(unit, op, nil, true) then
-                if UnitManager.RequestOperation(unit, op) == false then
-                    print("ERR:FORTIFY_UNCONFIRMED")
-                    print("{SENTINEL}"); return
-                end
-                if healing then healed = healed + 1 else fortified = fortified + 1 end
-            end
-        end
-    end
-end
-print("OK:FORTIFIED|" .. fortified .. " fortified, " .. healed .. " healing")
-print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
-    )
-
-
 def build_skip_remaining_units(turn: int) -> str:
-    """Skip all units with moves remaining (GameCore context — FinishMoves for each)."""
-    return (
-        _skip_guard(turn)
-        + """
+    """Only finish movement. Stop at the first uncertain result."""
+    return f"""
+{_skip_guard(turn)}
+{_FINISH_MOVES}
 local count = 0
-for _, unit in Players[me]:GetUnits():Members() do
-    local x = unit:GetX()
-    if x ~= -9999 and unit:GetMovesRemaining() > 0 then
-        UnitManager.FinishMoves(unit)
+for _, unit in player:GetUnits():Members() do
+    if unit:GetX() >= 0 and unit:GetMovesRemaining() > 0 then
+        if not finish(unit) then
+            {_bail_lua('"ERR:SKIP_UNCONFIRMED|confirmed=" .. count')}
+        end
         count = count + 1
     end
 end
 print("OK:SKIPPED|" .. count .. " units")
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
-    )
+"""
 
 
 def build_automate_explore(unit_index: int) -> str:

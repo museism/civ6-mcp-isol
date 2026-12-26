@@ -28,13 +28,17 @@ log = logging.getLogger(__name__)
 # may have appeared between the read-only preflight and the callback.
 _POPUP_GUARD = (
     POPUP_VISIBILITY
-    + f'if naturalWonderVisible() then print("NATURAL_WONDER_VISIBLE"); print("{lq.SENTINEL}"); return end\n'
     + "local pending = false\n"
     + "".join(
         f'if {popup_check(name)} then print("PENDING|{name}"); pending = true end\n'
         for name in PROTECTED_POPUPS
     )
     + f"""
+if not pending and naturalWonderVisible() then
+    print("NATURAL_WONDER_VISIBLE")
+    print("{lq.SENTINEL}")
+    return
+end
 if not pending and naturalDisasterVisible() then
     print("NATURAL_DISASTER_VISIBLE|" .. tostring(Game.GetCurrentGameTurn()))
     print("{lq.SENTINEL}")

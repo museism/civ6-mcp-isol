@@ -8,6 +8,8 @@ import pytest
 from civ_mcp import end_turn, game_lifecycle, narrate
 from civ_mcp import lua as lq
 from civ_mcp.game_state import GameState
+from civ_mcp.lua.popup import PROTECTED_POPUPS
+from civ_mcp.lua.turn_diplomacy import build_checked_end_turn, build_turn_probe
 from civ_mcp.lua.turn_status import build_turn_status_query, parse_turn_status
 from civ_mcp.natural_wonder import handle_natural_wonder
 
@@ -137,6 +139,82 @@ def test_arrival_after_quick_probe_is_not_reported_as_generic_processing(
     result = asyncio.run(end_turn.execute_end_turn(game))
     assert "TURN_RETURNED" in result and "张掖丹霞" in result
     assert vm.eval("submissions==1 and clicks==1 and releases==1")
+
+
+@pytest.mark.parametrize("name", list(PROTECTED_POPUPS))
+@pytest.mark.parametrize("direct", [False, True])
+def test_decision_takes_precedence_over_discovery_in_all_preflights(
+    world, name, direct
+):
+    vm, game = world
+    parent = "" if direct else PROTECTED_POPUPS[name] + "/"
+    vm.globals().overlay = f"/InGame/{parent}{name}"
+    vm.execute("visible=true")
+    status = asyncio.run(game.conn.execute_write(build_turn_status_query()))
+    assert parse_turn_status(status, 78) == "PANEL|" + name
+    guard = "DIPLOMACY_VIEW" if name == "DiplomacyActionView" else "DECISION"
+    for script in (
+        build_turn_probe(78, None),
+        build_checked_end_turn(78, None, "CLEAR"),
+    ):
+        assert asyncio.run(game.conn.execute_write(script)) == ["TURN_BLOCKED|" + guard]
+
+    notice = asyncio.run(game_lifecycle.dismiss_popup(game.conn))
+    assert ("Trade view active" if name == "DiplomacyDealView" else name) in notice
+    assert vm.eval("visible and submissions==0 and clicks==0 and releases==0")
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_t233_discovery_appears_during_extended_core_wait(world, monkeypatch, covered):
+    """Pantanal was initially absent even on the first pending-turn probe."""
+    from civ_mcp import autosave
+    from civ_mcp.turn_recovery import recover_turn
+
+    vm, game = world
+    vm.execute('turn=233; title="潘塔纳尔湿地"; late=true; advance=true')
+    game.check_game_over = AsyncMock(return_value=None)
+    game._take_snapshot.side_effect = [
+        lq.TurnSnapshot(t, {}, {}, "", "") for t in (233, 234)
+    ]
+    monkeypatch.setattr(autosave, "saves_work_on_this_platform", lambda: False)
+    monkeypatch.setattr(
+        end_turn, "_check_victory_proximity", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        end_turn, "_check_empire_warnings", AsyncMock(return_value=([], 128))
+    )
+    follow = end_turn._follow_pending
+
+    async def after_probe(gs, turn, status):
+        assert status == "UNKNOWN" and turn == 233
+        assert vm.eval("submissions==1 and not visible")
+
+        async def reveal(delay):
+            if delay and vm.eval("turn==233 and clicks==0"):
+                vm.execute("visible=true")
+                if covered:
+                    vm.globals().overlay = "/InGame/Diplomacy/DiplomacyActionView"
+
+        monkeypatch.setattr(asyncio, "sleep", reveal)
+        return await follow(gs, turn, status)
+
+    monkeypatch.setattr(end_turn, "_follow_pending", after_probe)
+    message = asyncio.run(end_turn.execute_end_turn(game))
+    assert vm.eval("submissions==1 and clicks==0 and visible")
+    assert game._pending_end_turn and game._pending_end_turn_from == 233
+    if covered:
+        assert "PANEL|DiplomacyActionView" in message
+        assert "NATURAL_WONDER" not in message
+        return
+
+    assert "NATURAL_WONDER" in message and "recover_turn" in message
+    recovery = asyncio.run(recover_turn(game))
+    assert "TURN_ADVANCED" in recovery and "潘塔纳尔湿地" in recovery
+    assert vm.eval("submissions==1 and clicks==1 and releases==1 and turn==234")
+    receipt = asyncio.run(end_turn.execute_end_turn(game))
+    assert receipt.startswith("Turn 233 -> 234")
+    assert vm.eval("submissions==1 and clicks==1 and releases==1")
+    assert game._last_snapshot.turn == 234 and not game._pending_end_turn
 
 
 @pytest.mark.parametrize(

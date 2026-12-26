@@ -598,22 +598,15 @@ tParams[CityCommandTypes.{param_key}] = item.Hash
 tParams[CityCommandTypes.PARAM_YIELD_TYPE] = yieldRow.Index
 if "{itype}" == "UNIT" then
     tParams[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE] = MilitaryFormationTypes.STANDARD_MILITARY_FORMATION
-    local cx, cy = pCity:GetX(), pCity:GetY()
-    local targetClass = item.FormationClass
-    local existing = Map.GetUnitsAt(cx, cy)
-    if existing and existing:GetCount() > 0 then
-        for u in existing:Units() do
-            if u:GetOwner() == me then
-                local uDef = GameInfo.Units[u:GetType()]
-                if uDef and uDef.FormationClass == targetClass then
-                    local uid = u:GetID()
-                    {_bail_lua(f'"ERR:STACKING_CONFLICT|Cannot purchase {item_name} — " .. uDef.UnitType .. " (unit_id=" .. uid .. ") is on the city tile. Move it with unit_action(unit_id=" .. uid .. ", action=\'move\', target_x, target_y) first, then retry the purchase."')}
-                end
-            end
-        end
-    end
 end
-local cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash, MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
+-- Let the same city command as ProductionPanel validate placement. A
+-- same-class occupant of the city center says nothing about district spawns.
+local cost
+if "{itype}" == "UNIT" then
+    cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash, MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
+else
+    cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash)
+end
 local isFaith = ("{yield_type}" == "YIELD_FAITH")
 {_PURCHASE_STATE}
 local balance = funds()
@@ -622,9 +615,14 @@ if type(cost) ~= "number" or cost < 0 or type(balance) ~= "number" then
 end
 local suffix = isFaith and "f" or "g"
 local canBuy, results = CityManager.CanStartCommand(pCity, CityCommandTypes.PURCHASE, false, tParams, true)
-if not canBuy then
+local source = isFaith and Players[me]:GetReligion() or Players[me]:GetTreasury()
+local affordable = cost <= balance
+if affordable and canBuy == true and source.CanAfford then
+    affordable = source:CanAfford(pCity:GetID(), item.Hash) == true
+end
+if canBuy ~= true or not affordable then
     local reasons = {{}}
-    if results then
+    if type(results) == "table" then
         for _,v in pairs(results) do
             if type(v) == "table" then
                 for _,msg in pairs(v) do if type(msg) == "string" then table.insert(reasons, msg) end end
@@ -635,8 +633,9 @@ if not canBuy then
     if cost > balance then
         table.insert(reasons, 1, "costs " .. math.floor(cost) .. suffix .. " but you only have " .. math.floor(balance) .. suffix)
     end
-    local reason = #reasons > 0 and table.concat(reasons, "; ") or "unknown"
-    {_bail_lua('"ERR:CANNOT_PURCHASE|" .. reason')}
+    local reason = #reasons > 0 and table.concat(reasons, "; ") or
+        (affordable and "City purchase unavailable" or "Cannot afford this purchase")
+    {_bail_lua('"ERR:CANNOT_PURCHASE|No purchase requested. " .. reason')}
 end
 local previous = itemCount(pCity,"{itype}",item.Index)
 if "{itype}" == "BUILDING" and previous ~= 0 then {_bail("ERR:ALREADY_BUILT|Check get_cities.")} end

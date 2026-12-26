@@ -189,6 +189,83 @@ def test_purchase_requires_item_and_matching_debit(match, kind, item, currency, 
 
 
 @pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("allowed", "PURCHASED|UNIT_APOSTLE|cost=100f"),
+        ("occupied", "圣地已被占用"),
+        ("short", "costs 100f"),
+        ("reserved", "Cannot afford"),
+        ("unknown", "CANNOT_PURCHASE"),
+        ("declined", "CANNOT_PURCHASE"),
+        ("lost_receipt", "PURCHASE_UNCONFIRMED"),
+    ],
+)
+def test_t238_city_builder_does_not_decide_faith_purchase(match, case, expected):
+    vm, gs = match
+    vm.globals().scenario = case
+    vm.execute("""
+        pendingId = 262147
+        if scenario=="short" then faith=99 end
+        Game.GetCurrentGameTurn=function() return 238 end
+        local city=CityManager.GetCity(0,3)
+        city.GetX=function() return 57 end
+        city.GetY=function() return 33 end
+        local builder={GetOwner=function() return 0 end, GetID=function() return 7012380 end,
+            GetX=city.GetX,GetY=city.GetY,GetType=function() return 11 end,route="59,32"}
+        local apostle={GetX=city.GetX,GetY=function() return 35 end,GetType=function() return 12 end}
+        GameInfo.Units[11]={UnitType="UNIT_BUILDER",FormationClass="FORMATION_CLASS_CIVILIAN"}
+        local info={Index=12,Hash=221,UnitType="UNIT_APOSTLE",FormationClass="FORMATION_CLASS_CIVILIAN"}
+        GameInfo.Units.UNIT_APOSTLE=info
+        GameInfo.Units[12]=info
+        Players[0]:GetUnits().Members=function()
+            return ipairs(extra and {builder,apostle} or {builder})
+        end
+        Map.GetUnitsAt=function()
+            return {GetCount=function() return 1 end,Units=function()
+                local seen=false
+                return function() if not seen then seen=true; return builder end end
+            end}
+        end
+        local religion=Players[0]:GetReligion()
+        religion.CanAfford=function(_,id,hash)
+            assert(id==pendingId and hash==221)
+            return scenario~="reserved"
+        end
+        Players[0].GetReligion=function() return religion end
+        checks = 0
+        CityManager.CanStartCommand=function(c,cmd,visible,params,details)
+            assert(c==city and cmd==CityCommandTypes.PURCHASE and not visible and details)
+            assert(params[CityCommandTypes.PARAM_UNIT_TYPE]==221)
+            assert(params[CityCommandTypes.PARAM_YIELD_TYPE]==2)
+            checks=checks+1
+            if scenario=="occupied" then return false, {reasons={"圣地已被占用"}} end
+            if scenario=="unknown" then return nil end
+            return true
+        end
+        CityManager.RequestCommand=function(c,cmd,params)
+            assert(checks==1 and c==city and cmd==CityCommandTypes.PURCHASE)
+            assert(params[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]==0)
+            requests=requests+1
+            if scenario=="declined" then return false end
+        end
+        UnitManager.RequestOperation=function() error("builder must not move") end
+        function change()
+            if scenario=="allowed" then extra=true;faith=faith-100 end
+        end
+        function unchanged() return builder.route=="59,32" and builder:GetX()==57 and builder:GetY()==33 end
+    """)
+    result = asyncio.run(
+        gs.purchase_item(262147, "UNIT", "UNIT_APOSTLE", "YIELD_FAITH")
+    )
+    assert expected in result and "Move it" not in result and "retry" not in result
+    assert vm.eval("unchanged() and checks==1")
+    assert vm.globals().requests == int(case in {"allowed", "declined", "lost_receipt"})
+    assert vm.eval("gold==500")
+    if case == "allowed":
+        assert vm.eval("faith==150 and extra and reads==2")
+
+
+@pytest.mark.parametrize(
     "change", ["extra=true", "gold=400", "extra=true;gold=375", ""]
 )
 def test_incomplete_purchase_never_reissues(match, change):

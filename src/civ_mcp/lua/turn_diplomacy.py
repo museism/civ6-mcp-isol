@@ -112,9 +112,9 @@ local function checkTurn()
     local me = Game.GetLocalPlayer()
     if Game.GetCurrentGameTurn() ~= {lua_int(turn)} then return nil, "TURN_CHANGED" end
     if gameFinished(me) then return nil,"GAME_OVER" end
-    if naturalWonderVisible() then return nil, "NATURAL_WONDER" end
     if {popup_check("DiplomacyActionView")} then return nil, "DIPLOMACY_VIEW" end
     if {PROTECTED_VISIBLE} then return nil, "DECISION" end
+    if naturalWonderVisible() then return nil, "NATURAL_WONDER" end
     if naturalDisasterVisible() then return nil, "NATURAL_DISASTER" end
     if not me or me < 0 or Players[me]:IsTurnActive() ~= true then return nil, "INACTIVE" end
     -- An active player can still have a completion request in flight.

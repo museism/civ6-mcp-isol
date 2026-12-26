@@ -307,7 +307,8 @@ async def unit_action(
 async def skip_remaining_units(ctx: Context) -> str:
     """Skip all units that still have moves remaining.
 
-    Useful after diplomacy encounters invalidate all standing orders.
+    Consumes remaining movement for every unit this turn. Does not issue
+    fortify, heal, sleep or route cancellation orders. Use only when intended.
     Never use this to recover a turn mismatch or while a report is open.
     """
     gs = _get_game(ctx)

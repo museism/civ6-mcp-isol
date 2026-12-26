@@ -68,11 +68,16 @@ end
 TURN_POPUP_PROBE = (
     POPUP_VISIBILITY
     + "local function turnPopup()\n"
-    + 'if naturalWonderVisible() then return "NATURAL_WONDER" end\n'
     + "if not ContextPtr then return nil end\n"
     + "".join(
         f'if {popup_check(name)} then return "PANEL|{name}" end\n'
-        for name in (*PROTECTED_POPUPS, *NOTICE_POPUPS)
+        for name in PROTECTED_POPUPS
+    )
+    # Don't suggest dismissing a discovery when a decision is also visible.
+    + 'if naturalWonderVisible() then return "NATURAL_WONDER" end\n'
+    + "".join(
+        f'if {popup_check(name)} then return "PANEL|{name}" end\n'
+        for name in NOTICE_POPUPS
     )
     + "end\n"
 )

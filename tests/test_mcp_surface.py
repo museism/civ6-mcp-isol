@@ -35,6 +35,12 @@ for _,p in pairs(Players) do
     rel.GetReligionsInCity=function() return {} end
     c.GetReligion=function() return rel end
   end
+  local treasury=p:GetTreasury()
+  treasury.CanAfford=function(_,cityId,hash)
+    assert(cityId and hash)
+    return true
+  end
+  p.GetTreasury=function() return treasury end
   local units=p:GetUnits()
   units.FindID=function() return nil end
   p.GetUnits=function() return units end

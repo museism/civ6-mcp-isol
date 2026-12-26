@@ -311,7 +311,6 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_builder_tasks_query,
     build_delete_unit,
     build_fog_neighbor_query,
-    build_fortify_remaining_units,
     build_improve_tile,
     build_post_move_visibility_query,
     build_remove_feature,

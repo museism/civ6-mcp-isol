@@ -542,42 +542,30 @@ class GameState:
                     return f"{_action_result(replies)} | {guidance}"
             return f"Error: SKIP_UNCONFIRMED | {guidance}"
 
-        batch = unit_index is None
-        ui = (
-            lq.build_fortify_remaining_units(turn)
-            if batch
-            else build_skip_unit_probe(turn)
-        )
         try:
             first = confirmed(
-                await self.conn.execute_write(ui),
-                r"OK:FORTIFIED\|[0-9]+ fortified, [0-9]+ healing"
-                if batch
-                else "OK:SKIP_READY",
+                await self.conn.execute_write(build_skip_unit_probe(turn)),
+                "OK:SKIP_READY",
+            )
+            if first.startswith("Error:"):
+                return first
+            if self._pending_end_turn:
+                return pending
+
+            # FinishMoves runs in GameCore. Validate the original turn again
+            # in that context before consuming any movement.
+            batch = unit_index is None
+            core = (
+                lq.build_skip_remaining_units(turn)
+                if unit_index is None
+                else lq.build_skip_unit(unit_index, turn)
+            )
+            return confirmed(
+                await self.conn.execute_read(core),
+                r"OK:SKIPPED\|[0-9]+ units" if batch else r"OK:(?:SKIPPED|NO_MOVES)",
             )
         except (LuaError, TimeoutError):
             return f"Error: SKIP_UNCONFIRMED | {guidance}"
-        if first.startswith("Error:"):
-            return first
-        if self._pending_end_turn:
-            return pending
-
-        # Fortifying the last unit may have advanced the turn. GameCore
-        # must validate the original number again before calling FinishMoves.
-        core = (
-            lq.build_skip_remaining_units(turn)
-            if unit_index is None
-            else lq.build_skip_unit(unit_index, turn)
-        )
-        result = confirmed(
-            await self.conn.execute_read(core),
-            r"OK:SKIPPED\|[0-9]+ units" if batch else "OK:SKIPPED",
-        )
-        if not batch:
-            return result
-        if result.startswith("Error:"):
-            return f"{result}\n{first}"
-        return f"{first}\n{result}"
 
     async def automate_explore(self, unit_index: int) -> str:
         lua = lq.build_automate_explore(unit_index)

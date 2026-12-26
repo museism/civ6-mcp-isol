@@ -103,10 +103,10 @@
  "test_trade_favor": [
   "CIV|1|Egypt",
   "PROPOSED_ITEMS",
-  "ITEM|US|GOLD|5|0||",
+  "ITEM|US|GOLD|10|0||",
   "ITEM|THEM|FAVOR|5|0||",
   "AI_COUNTER",
-  "ITEM|US|GOLD|5|0||",
+  "ITEM|US|GOLD|10|0||",
   "ITEM|THEM|FAVOR|5|0||"
  ],
  "governors": [
@@ -117,10 +117,10 @@
   "GOV_PROMO|GOVERNOR_THE_DEFENDER|GOVERNOR_PROMOTION_REDOUBT|Redoubt|+5 city strength|0|1"
  ],
  "appoint_governor": [
-  "OK:APPOINT_REQUESTED|Victor \u2014 verify with get_governors()"
+  "OK:APPOINT_REQUESTED|Victor"
  ],
  "assign_governor": [
-  "OK:ASSIGNED|Pingala to Ostia"
+  "OK:ASSIGN_REQUESTED|Pingala to Ostia"
  ],
  "promote_governor": [
   "OK:PROMOTED|Pingala with Researcher"
@@ -132,21 +132,22 @@
   "CHOICE|1|COMMEMORATION_CULTURAL|Pen, Brush, and Voice (normal)|Pen, Brush, and Voice (golden)|Pen, Brush, and Voice (dark)"
  ],
  "choose_dedication": [
-  "OK:DEDICATION_CHOSEN|COMMEMORATION_CULTURAL"
+  "OK:DEDICATION_REQUESTED|COMMEMORATION_CULTURAL"
  ],
  "world_congress": [
-  "WC_STATUS|true|0|45|3|0,10,30,60",
-  "WC_RES|1066|WC_RES_LUXURY|Luxury Policy|TARGET_RESOURCE|Duplicates grant amenities|The resource grants no amenities|0|-1||0:Wine~1:Silk",
-  "WC_PROP|1|Egypt|0|Rome|2|Aid request"
+  "WC_FRAME|42|0|-1|NONE|NONE|true|0|45",
+  "WC_STATUS|true|0|45|3|0,10,30",
+  "WC_RES|1066|WC_RES_LUXURY|Luxury Policy|ResourceType|Duplicates grant amenities|The resource grants no amenities|0|-1||0:Wine~1:Silk",
+  "WC_PROP|1|Egypt|0|Rome|2|Aid request|true|true"
  ],
  "congress_vote": [
-  "OK:VOTED|res:1001|option:1|target:0|votes:2"
+  "WC_UI|NEEDS_REVIEW"
  ],
  "congress_submit": [
-  "OK:CONGRESS_SUBMITTED"
+  "WC_UI|CHANGED"
  ],
  "register_wc_voter": [
-  "OK:WC_VOTER_REGISTERED"
+  "WC_UI|CHANGED"
  ],
  "empire_resources": [
   "STOCKPILE|IRON|2|50|4|1|2",

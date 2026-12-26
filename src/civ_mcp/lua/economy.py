@@ -467,9 +467,10 @@ if not UnitManager.CanStartOperation(unit, opHash, nil, tParams) then
         {_bail(f"ERR:CANNOT_START_ROUTE|CanStartOperation returned false for destination ({target_x},{target_y})")}
     end
 end
-UnitManager.RequestOperation(unit, opHash, tParams)
+local uid=unit:GetID()
+if UnitManager.RequestOperation(unit, opHash, tParams)==false then {_bail("ERR:ROUTE_REFUSED|Check get_trade_routes.")} end
 local destName = Locale.Lookup(destCity:GetName())
-print("OK:TRADE_ROUTE_STARTED|to " .. destName .. " at ({target_x},{target_y})")
+print("OK:TRADE_ROUTE_REQUESTED|" .. uid .. "|{target_x},{target_y}|" .. destName)
 print("{SENTINEL}")
 """
 
@@ -489,9 +490,10 @@ tParams[UnitOperationTypes.PARAM_X] = {target_x}
 tParams[UnitOperationTypes.PARAM_Y] = {target_y}
 local can = UnitManager.CanStartOperation(unit, opHash, nil, tParams, true)
 if not can then {_bail(f"ERR:CANNOT_TELEPORT|Cannot teleport trader to ({target_x},{target_y}). Is the trader idle (not on an active route)?")} end
-UnitManager.RequestOperation(unit, opHash, tParams)
+local uid=unit:GetID()
+if UnitManager.RequestOperation(unit, opHash, tParams)==false then {_bail("ERR:TELEPORT_REFUSED|Check get_units.")} end
 local destCity = CityManager.GetCityAt({target_x}, {target_y})
 local destName = destCity and Locale.Lookup(destCity:GetName()) or "({target_x},{target_y})"
-print("OK:TELEPORTED|to " .. destName .. " at ({target_x},{target_y})")
+print("OK:TELEPORT_REQUESTED|" .. uid .. "|{target_x},{target_y}|" .. destName)
 print("{SENTINEL}")
 """

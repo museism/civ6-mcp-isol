@@ -10,6 +10,7 @@ PROTECTED_POPUPS = {
     "DiplomacyDealView": "Diplomacy",
     "LeaderScene": "Diplomacy",
     "DeclareWarPopup": "Diplomacy",
+    "WorldCongressIntro": "Diplomacy",
     "WorldCongressPopup": "Diplomacy",
     "WorldCongressBetweenTurns": "Diplomacy",
     "WorldCrisisPopup": "AdditionalUserInterfaces",
@@ -29,7 +30,6 @@ NOTICE_POPUPS = {
     "RockBandMoviePopup": "WorldPopups",
     "HistoricMoments": "Screens",
     "GreatWorkShowcase": "Screens",
-    "WorldCongressIntro": "Diplomacy",
 }
 POPUP_VISIBILITY = (
     _LUA_WONDER_VISIBLE

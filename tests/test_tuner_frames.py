@@ -48,6 +48,11 @@ class LocalTuner:
             return
         self.reader.feed_data(reply)
 
+    extra_states = ""
+
+    def execute_command(self, code):
+        self.lua.execute(code)
+
     def write(self, data):
         size, tag = struct.unpack(wire.HEADER_FMT, data[:8])
         assert len(data) == 8 + size and data[-1] == 0
@@ -58,7 +63,10 @@ class LocalTuner:
             value = (
                 "Test"
                 if payload == "APP:"
-                else "0\0Main State\0" + "7\0GameCore_Tuner\0" + "8\0InGame"
+                else "0\0Main State\0"
+                + "7\0GameCore_Tuner\0"
+                + "8\0InGame"
+                + self.extra_states
             )
             self.reader.feed_data(frame(tag, value))
             return
@@ -69,7 +77,7 @@ class LocalTuner:
         for noise in ("CIV6_BIND_OK", "OK:STALE", "---END---"):
             self.output(noise)
         self.lua.execute("if late then late() end")
-        self.lua.execute(code)
+        self.execute_command(code)
         self.reader.feed_data(frame(3, ""))
 
     async def drain(self):

@@ -793,6 +793,12 @@ local function describeTerms(deal, me, other, sid)
         for n = 1, 6 do
             if type(fields[n]) ~= "number" or fields[n] % 1 ~= 0 then return nil end
         end
+        if item:GetType()==DealItemTypes.AGREEMENTS and item:GetSubType()
+            and (item:GetSubType()==DealAgreementTypes.JOINT_WAR or item:GetSubType()==DealAgreementTypes.THIRD_PARTY_WAR) then
+            local war=item:GetParameterValue("WarType")
+            if type(war)~="number" then return nil end
+            fields[7]=war
+        end
         terms[#terms + 1] = table.concat(fields,",")
     end
     if #terms == 0 or #terms ~= deal:GetItemCount() then return nil end
@@ -957,8 +963,17 @@ def _lua_deal_item(from_var: str, item: dict) -> str:
             f"if fi then fi:SetAmount({amount}) end end"
         )
     elif t == "AGREEMENT":
-        # "OPEN_BORDERS", "JOINT_WAR", "ALLIANCE"
         subtype = lua_ident(item["subtype"], "agreement subtype")
+        if subtype == "JOINT_WAR":
+            return f"""do
+    local ai=deal:AddItemOfType(DealItemTypes.AGREEMENTS,{from_var})
+    if ai then
+        ai:SetSubType(DealAgreementTypes.JOINT_WAR)
+        ai:SetDuration(warDuration)
+        ai:SetValueType(warTarget)
+        ai:SetParameterValue("WarType",warType)
+    end
+end"""
         return (
             f"do local ai = deal:AddItemOfType(DealItemTypes.AGREEMENTS, {from_var}) "
             f"if ai then ai:SetSubType(DealAgreementTypes.{subtype}) end end"
@@ -970,7 +985,7 @@ def _lua_deal_item(from_var: str, item: dict) -> str:
             f"if ci then ci:SetValueType({city_id}) end end"
         )
     else:
-        return f"-- unsupported deal item type: {t}"
+        raise ValueError(f"Unsupported deal item type {t}")
 
 
 def _lua_require_deal_items(*item_lists: list[dict]) -> str:
@@ -986,6 +1001,89 @@ def _lua_require_deal_items(*item_lists: list[dict]) -> str:
     return ""
 
 
+def _trade_options(items: list[dict]) -> str:
+    """Validate named items before opening a negotiation or clearing any draft."""
+    guards = []
+    for it in items:
+        kind = lua_ident(it["type"].upper(), "trade item type")
+        if kind == "RESOURCE":
+            resource = lua_ident(it["name"], "resource name")
+            guards.append(
+                f'if not GameInfo.Resources["{resource}"] then {_bail("ERR:INVALID_RESOURCE|Check get_trade_options. No negotiation opened.")} end'
+            )
+        elif kind == "AGREEMENT":
+            sub = lua_ident(it["subtype"], "agreement subtype")
+            guards.append(
+                f"if not DealAgreementTypes.{sub} then "
+                + _bail("ERR:INVALID_AGREEMENT|Check get_trade_options.")
+                + " end"
+            )
+            if sub == "JOINT_WAR":
+                pid = lua_int(it.get("target"), "joint_war_target")
+                if not 0 <= pid <= 62:
+                    raise ValueError("Invalid joint war target")
+                guards.append(f"""
+local warTarget={pid}
+local function jointWar()
+    if warTarget==me or warTarget==target or not Players[warTarget] or not Players[warTarget]:IsAlive()
+        or not pDiplo:HasMet(warTarget) or not DealManager.GetPossibleDealItems then return end
+    local draft=DealManager.GetWorkingDeal(DealDirection.OUTGOING,me,target)
+    local kind=DealAgreementTypes.JOINT_WAR
+    local duration,war
+    for _,a in ipairs(DealManager.GetPossibleDealItems(me,target,DealItemTypes.AGREEMENTS,draft) or {{}}) do
+        if a.SubType==kind then duration=a.Duration end
+    end
+    if type(duration)~="number" then return end
+    for _,entry in ipairs(DealManager.GetPossibleDealItems(me,target,DealItemTypes.AGREEMENTS,kind,draft) or {{}}) do
+        if entry.ForType==warTarget then
+            local value=entry.Parameters and entry.Parameters.WarType
+            if type(value)~="number" or (war and war~=value) then return end
+            war=value
+        end
+    end
+    return war,duration
+end
+local warType,warDuration=jointWar()
+if not warType then {_bail("ERR:WAR_OPTION_UNCONFIRMED|No unique war type for that target. No negotiation opened.")} end
+""")
+    return "\n".join(guards)
+
+
+def _draft_check(owner: str, item: dict) -> str:
+    kind = lua_ident(item["type"].upper(), "trade item type")
+    enum = {"RESOURCE": "RESOURCES", "AGREEMENT": "AGREEMENTS", "CITY": "CITIES"}.get(
+        kind, kind
+    )
+    checks = [f"v:GetFromPlayerID()=={owner}", f"v:GetType()==DealItemTypes.{enum}"]
+    if kind in {"GOLD", "FAVOR", "RESOURCE"}:
+        amount = lua_int(item.get("amount", 1 if kind == "RESOURCE" else 0), "amount")
+        if not 0 < amount < 2**31:
+            raise ValueError("Invalid trade amount")
+        checks.append(f"v:GetAmount()=={amount}")
+    if kind in {"GOLD", "RESOURCE"}:
+        duration = lua_int(
+            item.get("duration", 30 if kind == "RESOURCE" else 0), "duration"
+        )
+        checks.append(f"v:GetDuration()=={duration}")
+    if kind == "RESOURCE":
+        name = lua_ident(item["name"], "resource name")
+        checks.append(f'v:GetValueType()==GameInfo.Resources["{name}"].Index')
+    elif kind == "AGREEMENT":
+        subtype = lua_ident(item["subtype"], "agreement subtype")
+        checks.append(f"v:GetSubType()==DealAgreementTypes.{subtype}")
+        if subtype == "JOINT_WAR":
+            checks.extend(
+                (
+                    "v:GetValueType()==warTarget",
+                    'v:GetParameterValue("WarType")==warType',
+                    "v:GetDuration()==warDuration",
+                )
+            )
+    elif kind == "CITY":
+        checks.append(f"v:GetValueType()=={lua_int(item['city_id'], 'city_id')}")
+    return "function(v) return " + " and ".join(checks) + " end"
+
+
 def _lua_trade_preflight(
     other_player_id: int, offer_items: list[dict], request_items: list[dict]
 ) -> str:
@@ -994,6 +1092,7 @@ def _lua_trade_preflight(
 {_lua_require_deal_items(offer_items, request_items)}
 {_lua_diplo_preflight(other_player_id)}
 if pDiplo:IsAtWarWith(target) then {_bail("ERR:AT_WAR|Cannot trade while at war")} end
+{_trade_options(offer_items + request_items)}
 """
 
 
@@ -1021,13 +1120,34 @@ if not deal then {_bail("ERR:NO_DEAL_OBJECT|Failed to get working deal")} end
 def _lua_trade_items(offer_items: list[dict], request_items: list[dict]) -> str:
     offer_lua = " ".join(_lua_deal_item("me", item) for item in offer_items)
     request_lua = " ".join(_lua_deal_item("target", item) for item in request_items)
-    return f"{offer_lua}\n{request_lua}"
+    checks = [_draft_check("me", v) for v in offer_items] + [
+        _draft_check("target", v) for v in request_items
+    ]
+    return f"""
+local function prepareDraft()
+    if deal:GetItemCount()~=0 then return false end
+    {offer_lua}
+    {request_lua}
+    local expected={{{",".join(checks)}}}
+    if deal:GetItemCount()~=#expected then return false end
+    for item in deal:Items() do
+        local match
+        for i,check in ipairs(expected) do
+            if check(item) then match=i; break end
+        end
+        if not match then return false end
+        table.remove(expected,match)
+    end
+    return #expected==0
+end
+local built,exact=pcall(prepareDraft)
+"""
 
 
 def _lua_populate_trade(offer_items: list[dict], request_items: list[dict]) -> str:
     return f"""
 {_lua_trade_items(offer_items, request_items)}
-if deal:GetItemCount() ~= {len(offer_items) + len(request_items)} then
+if not built or not exact then
     {_bail("ERR:INCOMPLETE_TRADE|Could not prepare the exact items. No offer was sent.")}
 end
 """
@@ -1214,13 +1334,16 @@ function q.advance(emit)
         if not deal or deal:GetItemCount() ~= 0 then return active() end
         q.previous = incoming()
         {_lua_trade_items(offer_items, request_items)}
-        if deal:GetItemCount() ~= {len(offer_items) + len(request_items)} then
+        if not built or not exact then
             q.error = "ERR:INCOMPLETE_TRADE|Failed to prepare the requested items. No offer sent."
         else
             q.proposed = items(deal)
             q.phase = "PRICING"
-            DealManager.SendWorkingDeal(DealProposalAction.EQUALIZE, me, target)
-            return "PREVIEW|PRICING"
+            if DealManager.SendWorkingDeal(DealProposalAction.EQUALIZE, me, target)~=false then
+                return "PREVIEW|PRICING"
+            end
+            if busy() then return active() end
+            q.error="ERR:PREVIEW_REFUSED|No quote received. Check get_pending_trades."
         end
     else
         if not q.answered then return "PREVIEW|PRICING" end

@@ -144,6 +144,8 @@ An ordinary load uses the in-game API when available. At a confirmed main menu, 
 
 ### Keeping a game moving
 
+If you assigned a maintenance chat, its report-only procedure takes priority whenever play stalls unexpectedly. The playing agent stops immediately and leaves an `MCP_BLOCKED` report with the last known turn, exact tool call and reply, and any existing screen description or image. It takes no further action until cleared. This includes no retries, diagnostics, screenshots, keyboard or mouse input, scripts, alternate clients, loads or restarts.
+
 For a new turn, supply the five diary fields and pass `expected_turn` from the latest overview. Send orders one at a time. A concurrent mutation returns `ORDER_IN_PROGRESS` or `TURN_IN_PROGRESS` and stays out of the queue. Use the full unit or city ID, including for a capture decision.
 
 After a timeout, read `get_turn_status` first. **If processing stalls, call `recover_turn()` once.** It waits briefly, compares the UI and simulation, and can close a verified discovery, disaster report, informational popup, final farewell or idle leader overview. It never submits a turn, spends resources, responds to a choice, skips units, loads a save or restarts the game. Follow the returned status. Resolve ordinary orders and decisions in the same chat. Pause for the player on `WAITING_FOR_USER`.
@@ -194,7 +196,13 @@ Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The r
 
 **Orders and receipts.** `now_at` is the observed location after a movement request. Check `PARTIAL_MOVE` and `NO_DISPLACEMENT` before choosing the next destination. `get_units` can show units with remaining moves that are currently unavailable. `get_turn_status` identifies the native blocker. Promotion choices come from the game's available commands. A confirmed purchase requires the item or tile and the corresponding debit.
 
-**World Congress.** Queue votes for the local player with `queue_wc_votes`. For player targets supply the player ID. For other targets use the displayed index. Unspecified resolutions wait for review unless you explicitly set `allow_free_defaults=True`, which gives each unlisted resolution one free vote for option A on its first target. On `WC_NEEDS_REVIEW`, read `get_world_congress` and supply a complete ballot. Never resubmit after `WC_SUBMITTED` or `WC_SUBMISSION_UNCONFIRMED`.
+**World Congress**
+
+Use `get_world_congress` to read the native page, selected counts, agenda and costs. A countdown of zero can still show the previous meeting’s effects. Wait for the live agenda or pre-register a plan. `WC_REGISTERED` means the plan is stored. The normal end-turn path checks for the voting page. `recover_turn` never casts a vote.
+
+On an empty voting page, use `queue_wc_votes` once with all choices. Pass the resolution hash, option 1 for A or 2 for B, the displayed target and maximum votes. Player targets use player IDs. All other targets use the zero-based game index, even when the localized dropdown is sorted differently. `allow_free_defaults=True` authorizes one free A vote on the first target of each unlisted resolution. Use `proposal_votes` with sender, target, type and signed votes for eligible proposals. Positive values support the proposal and negative values oppose it.
+
+The tool checks the selected rows and targets again on the confirmation page. `WC_VOTING_EXITED` reports a page transition. Read the published results separately. An unchanged favor balance cannot verify free votes. Never repeat an uncertain submission or overwrite existing choices. `WC_LEGACY_EMPTY` identifies an old request with a blank voting page. Only with explicit authorization and a verified empty ballot can `confirm_empty_legacy=True` apply the exact free choices.
 
 **Religion.** `get_religion_spread` and `get_victory_progress` report team victory progress separately from religious majorities across living major civilizations. The distribution includes your own civilization. Use the game's victory result to confirm a win.
 

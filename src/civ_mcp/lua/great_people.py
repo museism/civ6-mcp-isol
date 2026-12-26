@@ -9,6 +9,7 @@ from civ_mcp.lua._helpers import (
     _int,
     _lua_get_unit,
     lua_ident,
+    lua_int,
 )
 from civ_mcp.lua.models import GPAdvisorCity, GPAdvisorResult, GreatPersonInfo
 
@@ -173,6 +174,7 @@ print("{SENTINEL}")
 
 def build_recruit_great_person(individual_id: int) -> str:
     """Recruit a Great Person with accumulated GP points (InGame context)."""
+    individual_id = lua_int(individual_id, "individual_id")
     return f"""
 local me = Game.GetLocalPlayer()
 local gp = Game.GetGreatPeople()
@@ -183,10 +185,10 @@ if not gp:CanRecruitPerson(me, {individual_id}) then
 end
 local kParams = {{}}
 kParams[PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = {individual_id}
-UI.RequestPlayerOperation(me, PlayerOperations.RECRUIT_GREAT_PERSON, kParams)
+if UI.RequestPlayerOperation(me, PlayerOperations.RECRUIT_GREAT_PERSON, kParams)==false then {_bail("ERR:GP_REFUSED|Check get_great_people.")} end
 local ind = GameInfo.GreatPersonIndividuals[{individual_id}]
 local name = ind and Locale.Lookup(ind.Name) or "unknown"
-print("OK:RECRUITED|" .. name)
+print("OK:RECRUIT_REQUESTED|" .. name)
 print("{SENTINEL}")
 """
 
@@ -196,30 +198,35 @@ def build_patronize_great_person(
 ) -> str:
     """Buy a Great Person with gold or faith (InGame context)."""
     lua_ident(yield_type, "yield_type")
-    yield_idx = 2 if yield_type == "YIELD_GOLD" else 5  # YieldTypes.GOLD=2, FAITH=5
+    if yield_type not in ("YIELD_GOLD", "YIELD_FAITH"):
+        return _bail("ERR:INVALID_YIELD|Use YIELD_GOLD or YIELD_FAITH for patronage.")
+    yield_idx = "YieldTypes.GOLD" if yield_type == "YIELD_GOLD" else "YieldTypes.FAITH"
+    individual_id = lua_int(individual_id, "individual_id")
     return f"""
 local me = Game.GetLocalPlayer()
 local gp = Game.GetGreatPeople()
 if not gp:CanPatronizePerson(me, {individual_id}, {yield_idx}) then
     local ind = GameInfo.GreatPersonIndividuals[{individual_id}]
     local name = ind and Locale.Lookup(ind.Name) or "unknown"
-    local cost = gp:GetPatronizeCost(me, {individual_id}, {yield_idx})
+    local cost = gp:GetPatronizeCost(me, {individual_id}, {yield_idx}) or "?"
     {_bail_lua(f'"ERR:CANNOT_PATRONIZE|Cannot buy " .. name .. " (cost: " .. cost .. " {yield_type.replace("YIELD_", "").lower()})"')}
 end
 local kParams = {{}}
 kParams[PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = {individual_id}
 kParams[PlayerOperations.PARAM_YIELD_TYPE] = {yield_idx}
-UI.RequestPlayerOperation(me, PlayerOperations.PATRONIZE_GREAT_PERSON, kParams)
 local ind = GameInfo.GreatPersonIndividuals[{individual_id}]
 local name = ind and Locale.Lookup(ind.Name) or "unknown"
 local cost = gp:GetPatronizeCost(me, {individual_id}, {yield_idx})
-print("OK:PATRONIZED|" .. name .. "|cost:" .. cost .. " {yield_type.replace("YIELD_", "").lower()}")
+if type(cost)~="number" or cost<0 then {_bail("ERR:PRICE_UNCONFIRMED|Check get_great_people.")} end
+if UI.RequestPlayerOperation(me, PlayerOperations.PATRONIZE_GREAT_PERSON, kParams)==false then {_bail("ERR:GP_REFUSED|Check get_great_people.")} end
+print("OK:PATRONIZE_REQUESTED|" .. name .. "|cost:" .. cost .. " {yield_type.replace("YIELD_", "").lower()}")
 print("{SENTINEL}")
 """
 
 
 def build_reject_great_person(individual_id: int) -> str:
     """Pass on a Great Person (costs faith). InGame context."""
+    individual_id = lua_int(individual_id, "individual_id")
     return f"""
 local me = Game.GetLocalPlayer()
 local gp = Game.GetGreatPeople()
@@ -231,10 +238,10 @@ end
 local cost = gp:GetRejectCost(me, {individual_id})
 local kParams = {{}}
 kParams[PlayerOperations.PARAM_GREAT_PERSON_INDIVIDUAL_TYPE] = {individual_id}
-UI.RequestPlayerOperation(me, PlayerOperations.REJECT_GREAT_PERSON, kParams)
+if UI.RequestPlayerOperation(me, PlayerOperations.REJECT_GREAT_PERSON, kParams)==false then {_bail("ERR:GP_REFUSED|Check get_great_people.")} end
 local ind = GameInfo.GreatPersonIndividuals[{individual_id}]
 local name = ind and Locale.Lookup(ind.Name) or "unknown"
-print("OK:REJECTED|" .. name .. "|faith_cost:" .. cost)
+print("OK:REJECT_REQUESTED|" .. name .. "|faith_cost:" .. cost)
 print("{SENTINEL}")
 """
 

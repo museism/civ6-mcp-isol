@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from civ_mcp import lua as lq
+from civ_mcp import world_congress
 from civ_mcp.binding import BindingError, current_scope
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.diary import DiaryIndex
@@ -29,8 +30,11 @@ from civ_mcp.narrate import (
 from civ_mcp.readback import (
     check_attack,
     check_charge,
+    check_effect,
+    check_great_person,
     check_move,
     check_tile_work,
+    check_trader,
     observe,
 )
 from civ_mcp.run_id import safe_filename_part
@@ -465,8 +469,8 @@ class GameState:
         lua = lq.build_fortify_unit(unit_index)
         lines = await self.conn.execute_write(lua)
         result = _action_result(lines)
-        if result.startswith("SLEEPING"):
-            return "Unit is sleeping (this unit type cannot fortify)"
+        if result.startswith("SLEEP_REQUESTED"):
+            return "SLEEP_REQUESTED|This unit cannot fortify. Verify its state in get_units."
         return result
 
     async def skip_unit(self, unit_index: int) -> str:
@@ -1181,12 +1185,32 @@ class GameState:
     async def appoint_governor(self, governor_type: str) -> str:
         lua = lq.build_appoint_governor(governor_type)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "APPOINT",
+            "APPOINTED",
+            f'return Players[me]:GetGovernors():HasGovernor(GameInfo.Governors["{governor_type}"].Hash)',
+            "get_governors",
+        )
 
     async def assign_governor(self, governor_type: str, city_id: int) -> str:
         lua = lq.build_assign_governor(governor_type, city_id)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "ASSIGN",
+            "ASSIGNED",
+            f"""
+            local g=Players[me]:GetGovernors():GetGovernor(GameInfo.Governors["{governor_type}"].Hash)
+            local dest=g and g:GetAssignedCity()
+            local city=CityManager.GetCity(me,{lq.lua_int(city_id) % 65536})
+            return city~=nil and dest~=nil and dest:GetID()==city:GetID() and
+                ({lq.lua_int(city_id)}<65536 or dest:GetID()=={lq.lua_int(city_id)})
+            """,
+            "get_governors",
+        )
 
     async def promote_governor(self, governor_type: str, promotion_type: str) -> str:
         # Both are also interpolated into the verification Lua below
@@ -1300,7 +1324,14 @@ class GameState:
     async def choose_pantheon(self, belief_type: str) -> str:
         lua = lq.build_choose_pantheon(belief_type)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "PANTHEON",
+            "PANTHEON_FOUNDED",
+            f'return Players[me]:GetReligion():GetPantheon()==GameInfo.Beliefs["{belief_type}"].Index',
+            "get_pantheon_beliefs",
+        )
 
     # ------------------------------------------------------------------
     # Religion founding methods (InGame context)
@@ -1316,7 +1347,24 @@ class GameState:
     ) -> str:
         lua = lq.build_found_religion(religion_type, follower_belief, founder_belief)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "RELIGION",
+            "RELIGION_FOUNDED",
+            f"""
+            local wanted=GameInfo.Religions["{religion_type}"].Index
+            if Players[me]:GetReligion():GetReligionTypeCreated()~=wanted then return false end
+            for _,v in pairs(Game.GetReligion():GetReligions()) do
+                if v.Religion==wanted and v.Founder==me then
+                    local have={{}}
+                    for _,b in pairs(v.Beliefs) do have[b]=true end
+                    return have[GameInfo.Beliefs["{follower_belief}"].Index] and have[GameInfo.Beliefs["{founder_belief}"].Index]
+                end
+            end
+            """,
+            "get_religion_beliefs",
+        )
 
     # ------------------------------------------------------------------
     # Unit upgrade methods (InGame context)
@@ -1344,7 +1392,18 @@ class GameState:
     async def choose_dedication(self, dedication_index: int) -> str:
         lua = lq.build_choose_dedication(dedication_index)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "DEDICATION",
+            "DEDICATION_CHOSEN",
+            f"""
+            for _,v in pairs(Game.GetEras():GetPlayerActiveCommemorations(me) or {{}}) do
+                if v=={lq.lua_int(dedication_index)} then return true end
+            end
+            """,
+            "get_dedications",
+        )
 
     # ------------------------------------------------------------------
     # District / wonder advisor (with per-turn budget)
@@ -1457,7 +1516,14 @@ class GameState:
     async def change_government(self, government_type: str) -> str:
         lua = lq.build_change_government(government_type)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_effect(
+            self.conn,
+            _action_result(lines),
+            "GOVERNMENT",
+            "GOVERNMENT_CHANGED",
+            f'return Players[me]:GetCulture():GetCurrentGovernment()==GameInfo.Governments["{government_type}"].Index',
+            "get_policies",
+        )
 
     # ------------------------------------------------------------------
     # Great People (InGame context)
@@ -1476,14 +1542,18 @@ class GameState:
     async def recruit_great_person(self, individual_id: int) -> str:
         lua = lq.build_recruit_great_person(individual_id)
         lines = await self.conn.execute_write(lua)
-        return lines[0] if lines else "No response"
+        return await check_great_person(
+            self.conn, _action_result(lines), individual_id, patronage=False
+        )
 
     async def patronize_great_person(
         self, individual_id: int, yield_type: str = "YIELD_GOLD"
     ) -> str:
         lua = lq.build_patronize_great_person(individual_id, yield_type)
         lines = await self.conn.execute_write(lua)
-        return lines[0] if lines else "No response"
+        return await check_great_person(
+            self.conn, _action_result(lines), individual_id, patronage=True
+        )
 
     async def get_religion_status(self) -> lq.ReligionStatus:
         lines = await self._victory_query(lq.build_religion_status_query())
@@ -1492,7 +1562,7 @@ class GameState:
     async def reject_great_person(self, individual_id: int) -> str:
         lua = lq.build_reject_great_person(individual_id)
         lines = await self.conn.execute_write(lua)
-        return lines[0] if lines else "No response"
+        return _action_result(lines)
 
     # ------------------------------------------------------------------
     # Trade route methods (InGame context)
@@ -1517,7 +1587,7 @@ class GameState:
     ) -> str:
         lua = lq.build_make_trade_route(unit_index, target_x, target_y)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_trader(self.conn, _action_result(lines), route=True)
 
     # ------------------------------------------------------------------
     # Great Person activation (InGame context)
@@ -1542,40 +1612,30 @@ class GameState:
     ) -> str:
         lua = lq.build_teleport_to_city(unit_index, target_x, target_y)
         lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await check_trader(self.conn, _action_result(lines), route=False)
 
     # ------------------------------------------------------------------
-    # World Congress (InGame context)
+    # World Congress
     # ------------------------------------------------------------------
 
     async def get_world_congress(self) -> lq.WorldCongressStatus:
-        lua = lq.build_world_congress_query()
-        lines = await self.conn.execute_write(lua)
-        return lq.parse_world_congress_response(lines)
-
-    async def vote_world_congress(
-        self, resolution_hash: int, option: int, target_index: int, num_votes: int
-    ) -> str:
-        lua = lq.build_congress_vote(resolution_hash, option, target_index, num_votes)
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
-
-    async def submit_congress(self) -> str:
-        lua = lq.build_congress_submit()
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        return await world_congress.query(self)
 
     async def queue_wc_votes(
-        self, votes: list[dict], *, allow_free_defaults: bool = False
+        self,
+        votes: list[dict],
+        *,
+        allow_free_defaults: bool = False,
+        proposal_votes: list[dict] | None = None,
+        confirm_empty_legacy: bool = False,
     ) -> str:
-        """Store agent voting preferences and register WC event handler."""
-        if not isinstance(votes, list) or (not votes and not allow_free_defaults):
-            return "Error: Review get_world_congress. Supply vote choices or explicitly enable allow_free_defaults."
-        lua = lq.build_register_wc_voter(
-            votes=votes, allow_free_defaults=allow_free_defaults
+        return await world_congress.queue(
+            self,
+            votes,
+            allow_free_defaults=allow_free_defaults,
+            proposal_votes=proposal_votes,
+            confirm_empty_legacy=confirm_empty_legacy,
         )
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
 
     # ------------------------------------------------------------------
     # City yield focus (InGame context)
@@ -1583,8 +1643,49 @@ class GameState:
 
     async def set_city_focus(self, city_id: int, focus: str) -> str:
         lua = lq.build_set_yield_focus(city_id, focus)
-        lines = await self.conn.execute_write(lua)
-        return _action_result(lines)
+        result = _action_result(await self.conn.execute_write(lua))
+        receipt = re.fullmatch(r"FOCUS_REQUESTED\|(\d+)\|([A-Z]+)", result)
+        if not receipt:
+            return result
+        target, key = receipt.groups()
+        query = lq.build_city_yield_focus_query(int(target))
+
+        def confirmed(rows: list[str]) -> bool:
+            seen = set()
+            for row in rows:
+                parts = row.split("|")
+                if (
+                    len(parts) != 3
+                    or parts[0] != "FOCUS"
+                    or parts[1] in seen
+                    or parts[2] not in {"neutral", "favored", "disfavored"}
+                ):
+                    return False
+                seen.add(parts[1])
+                if (parts[1] == "YIELD_" + key) != (parts[2] == "favored") or (
+                    key == "DEFAULT" and parts[2] != "neutral"
+                ):
+                    return False
+            return seen == {
+                "YIELD_FOOD",
+                "YIELD_PRODUCTION",
+                "YIELD_GOLD",
+                "YIELD_SCIENCE",
+                "YIELD_CULTURE",
+                "YIELD_FAITH",
+            }
+
+        rows = await observe(
+            lambda: self.conn.execute_write(query),
+            lambda r: not confirmed(r) and all(s.startswith("FOCUS|") for s in r),
+        )
+        if not confirmed(rows):
+            return f"FOCUS_UNCONFIRMED|city_id={target}. Review get_cities. Do not repeat the command."
+        return (
+            "FOCUS_CLEARED|All priorities cleared"
+            if key == "DEFAULT"
+            else f"FOCUS_SET|YIELD_{key}|favored"
+        )
 
     # ------------------------------------------------------------------
     # Notifications

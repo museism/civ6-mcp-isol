@@ -167,6 +167,18 @@ for i, c in Players[me]:GetCities():Members() do
         end
     end
     print(c:GetID() .. "|" .. nm .. "|" .. c:GetX() .. "," .. c:GetY() .. "|" .. c:GetPopulation() .. "|" .. string.format("%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", c:GetYield(0), c:GetYield(1), c:GetYield(2), c:GetYield(3), c:GetYield(4), c:GetYield(5)) .. "|" .. string.format("%.1f", g:GetHousing()) .. "|" .. amTotal .. "|" .. g:GetTurnsUntilGrowth() .. "|" .. producing .. "|" .. turnsLeft .. "|" .. defStr .. "|" .. garHP .. "/" .. garMax .. "|" .. wallHP .. "/" .. wallMax .. "|" .. table.concat(cityTargets, ";") .. "|" .. table.concat(pillDistricts, ";") .. "|" .. table.concat(distLocs, ";") .. "|" .. string.format("%.1f|%.1f|%.1f|%d", loy, loyMax, loyPT, loyFlip) .. "|" .. string.format("%.1f|%.1f|%d", g:GetFoodSurplus(), g:GetFood(), g:GetGrowthThreshold()) .. "|" .. table.concat(pillBuildings, ";") .. "|" .. garrisonUnit)
+    pcall(function()
+        local prefs={}
+        local citizens=c:GetCitizens()
+        for y in GameInfo.Yields() do
+            if citizens:IsFavoredYield(y.Index) then
+                prefs[#prefs+1]="+"..Locale.Lookup(y.Name)
+            elseif citizens:IsDisfavoredYield(y.Index) then
+                prefs[#prefs+1]="-"..Locale.Lookup(y.Name)
+            end
+        end
+        if #prefs>0 then print("CITYFOCUS|"..c:GetID().."|"..table.concat(prefs,", ")) end
+    end)
     if #unimproved > 0 or #pillImprov > 0 then
         print("CITYTILES|" .. c:GetID() .. "|" .. table.concat(unimproved, ",") .. "|" .. table.concat(pillImprov, ","))
     end
@@ -743,62 +755,56 @@ print("{SENTINEL}")
 
 
 def build_set_yield_focus(city_id: int, yield_type: str) -> str:
-    """Set or clear a yield focus for a city (InGame context).
-
-    Uses CityManager.RequestCommand with CityCommandTypes.SET_FOCUS.
-    yield_type="DEFAULT" clears all focus. Otherwise sets the given yield as favored.
-    PARAM_FLAGS: 1 = toggle favored, 0 = toggle disfavored.
-    """
-    if yield_type.upper() == "DEFAULT":
-        # Clear all focus by toggling off any currently favored/disfavored yields
-        return f"""
-{_lua_get_city(city_id)}
-local citz = pCity:GetCitizens()
-local cleared = false
-for yRow in GameInfo.Yields() do
-    if citz:IsFavoredYield(yRow.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 1
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
-        cleared = true
-    end
-    if citz:IsDisfavoredYield(yRow.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 0
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
-        cleared = true
-    end
-end
-if cleared then print("OK:FOCUS_CLEARED|All yield focus cleared")
-else print("OK:FOCUS_CLEARED|No focus was set") end
-print("{SENTINEL}")
-"""
-    yield_name = yield_type.upper()
-    if not yield_name.startswith("YIELD_"):
-        yield_name = f"YIELD_{yield_name}"
-    lua_ident(yield_name, "focus")
+    """Use CityPanel's explicit favored/ignored flag and on/off value."""
+    key = lua_ident(yield_type, "focus").upper().removeprefix("YIELD_")
+    if key not in {
+        "DEFAULT",
+        "FOOD",
+        "PRODUCTION",
+        "GOLD",
+        "SCIENCE",
+        "CULTURE",
+        "FAITH",
+    }:
+        return _bail(
+            "ERR:INVALID_FOCUS|Use food, production, gold, science, culture, faith or default."
+        )
     return f"""
 {_lua_get_city(city_id)}
-local yRow = GameInfo.Yields["{yield_name}"]
-if yRow == nil then {_bail(f"ERR:YIELD_NOT_FOUND|{yield_name}")} end
-local citz = pCity:GetCitizens()
--- Clear existing favored focus first
-for yr in GameInfo.Yields() do
-    if citz:IsFavoredYield(yr.Index) then
-        local tp = {{}}
-        tp[CityCommandTypes.PARAM_YIELD_TYPE] = yr.Index
-        tp[CityCommandTypes.PARAM_FLAGS] = 1
-        CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tp)
+local citz=pCity:GetCitizens()
+local name="{key}"
+local desired=GameInfo.Yields["YIELD_"..name]
+if name~="DEFAULT" and not desired then {_bail("ERR:YIELD_NOT_FOUND|Check the focus name.")} end
+local flags=CityCommandTypes.PARAM_FLAGS
+local value=CityCommandTypes.PARAM_DATA0
+local yieldKey=CityCommandTypes.PARAM_YIELD_TYPE
+local command=CityCommandTypes.SET_FOCUS
+if not flags or not value or not yieldKey or not command or not citz then
+    {_bail("ERR:FOCUS_UNAVAILABLE|Citizen focus controls unavailable.")}
+end
+local function change(id,kind,on)
+    local params={{[flags]=kind,[value]=on,[yieldKey]=id}}
+    return CityManager.RequestCommand(pCity,command,params)~=false
+end
+-- Clear only a conflicting ignore on the desired yield. Leave other
+-- ignored yields alone unless the caller explicitly asked for DEFAULT.
+if desired and citz:IsDisfavoredYield(desired.Index) then
+    if not change(desired.Index,1,0) then {_bail("ERR:FOCUS_REFUSED|Could not clear the ignored yield.")} end
+end
+if desired and not citz:IsFavoredYield(desired.Index) then
+    if not change(desired.Index,0,1) then {_bail("ERR:FOCUS_UNCONFIRMED|Could not set the priority. Check get_cities.")} end
+end
+for y in GameInfo.Yields() do
+    if not desired or y.Index~=desired.Index then
+        if citz:IsFavoredYield(y.Index) and not change(y.Index,0,0) then
+            {_bail("ERR:FOCUS_UNCONFIRMED|Some preferences may have changed. Check get_cities.")}
+        end
+        if not desired and citz:IsDisfavoredYield(y.Index) and not change(y.Index,1,0) then
+            {_bail("ERR:FOCUS_UNCONFIRMED|Some preferences may have changed. Check get_cities.")}
+        end
     end
 end
--- Set new focus
-local tParams = {{}}
-tParams[CityCommandTypes.PARAM_YIELD_TYPE] = yRow.Index
-tParams[CityCommandTypes.PARAM_FLAGS] = 1
-CityManager.RequestCommand(pCity, CityCommandTypes.SET_FOCUS, tParams)
-print("OK:FOCUS_SET|{yield_name}|favored")
+print("OK:FOCUS_REQUESTED|"..pCity:GetID().."|"..name)
 print("{SENTINEL}")
 """
 
@@ -813,6 +819,15 @@ def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:
             p = line.split("|")
             if len(p) >= 4:
                 distances.append(f"{p[1]} <-> {p[2]}: {p[3]} tiles")
+            continue
+        if line.startswith("CITYFOCUS|"):
+            fields = line.split("|", 2)
+            if (
+                len(fields) == 3
+                and fields[1].isdigit()
+                and int(fields[1]) in city_by_id
+            ):
+                city_by_id[int(fields[1])].yield_focus = fields[2]
             continue
         if line.startswith("CITYTILES|"):
             p = line.split("|")

@@ -282,6 +282,7 @@ class CityInfo:
     loyalty_per_turn: float = 0.0
     turns_to_loyalty_flip: int = 0
     garrison_unit: str = ""
+    yield_focus: str = ""
     unimproved_resources: list[str] = field(
         default_factory=list
     )  # e.g. ["HORSES@5,10"]
@@ -1199,6 +1200,8 @@ class CongressProposal:
     target_name: str
     proposal_type: int
     description: str
+    allow_for: bool = True
+    allow_against: bool = True
 
 
 @dataclass
@@ -1213,6 +1216,11 @@ class WorldCongressStatus:
     resolutions: list[CongressResolution]
     proposals: list[CongressProposal]
     vote_status: str = ""
+    stage: int = -1
+    page: str = ""
+    ballot_summary: str = ""
+    selected_votes: int | None = None
+    last_votes: list[str] = field(default_factory=list)
 
 
 # --- Scattered dataclasses (originally defined mid-file near their builders) ---

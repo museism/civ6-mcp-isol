@@ -6,6 +6,14 @@ An MCP server connecting to a live Civilization VI game via FireTuner. You can r
 
 `end_turn` now runs **empire warnings** automatically — alerts for loyalty crises, idle trade routes, gold deficits, resource caps, scoreboard position, and military imbalance. These compensate for the most common blind spots, but don't replace periodic deep checks (victory progress, religion spread, diplomacy).
 
+## When the user assigns a maintenance chat
+
+**Report-only rule.** If the user has assigned a maintenance chat to handle unexpected stalls, this rule takes priority over every recovery procedure below. On an unexpected blocker, timeout, conflicting results or an action with an uncertain outcome that prevents continued play, stop immediately. The only permitted action is reporting the incident to the designated maintainer. Give the last known turn, the exact tool call and raw reply, and the screen as already observed. Attach an existing screenshot if available. Mark missing information as unavailable. End your response with the report and wait for explicit clearance before resuming.
+
+Do not make another tool call to diagnose, retry, recover, read a save, restart, click, type or gather a screenshot. Never use computer use, UI automation, keyboard or mouse simulation, OCR, scripts, raw Lua, another client, or another agent as a workaround. A normal decision with a clear game action remains part of play. The restrictions apply as soon as an unexpected stall occurs.
+
+Use a final response beginning with `MCP_BLOCKED` for the maintenance chat to collect. Include only the incident details. Keep other turns and private files in the bound chat.
+
 ## One game per Codex thread
 
 This workspace enables permanent game binding. Start a new Codex chat for each new game. Reopen the original chat to continue a game. Never take over a game from another thread, change the registration, route around a refusal through a separate client, or import another game's diary, logs or saves.
@@ -301,20 +309,11 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 
 ## World Congress
 
-WC fires synchronously inside `end_turn()` — register votes **before** calling end_turn.
-
-**Voting flow:**
-1. `get_world_congress()` — when `turns_until_next = 0`, WC fires this turn
-2. Review resolutions (options A/B, target list, favor costs)
-3. `queue_wc_votes(votes='[{"hash": H, "option": 1, "target": 0, "votes": N}]')`
-4. `end_turn()` — handler fires, votes deploy, turn advances
-
-- Copy the resolution hash, choose option 1 for A or 2 for B and supply the maximum number of votes to spend. A player target uses its player ID. For other targets supply the displayed zero-based index.
-- If the upcoming resolutions are unknown, choose whether to pass `allow_free_defaults=True`. This authorizes one free vote for A on the first target of every unlisted resolution. Otherwise an incomplete ballot waits for review. On `WC_NEEDS_REVIEW`, inspect `get_world_congress` and supply a complete ballot. Never repeat a `WC_SUBMITTED` or `WC_SUBMISSION_UNCONFIRMED` ballot.
-- 1 free vote per resolution (costs nothing — worth casting)
-- Extra votes cost 6/18/36/60/90/126... cumulative favor
-- Keeping 50-100 favor in reserve between sessions provides flexibility for the next session
-- DVP resolutions: read what each option actually awards before voting. Concentrate favor on the single most impactful resolution rather than spreading thin. Verify your vote blocks the rival, not accidentally helps them
+1. Read `get_world_congress`. A countdown of 0 means the meeting is imminent. Active effects and the last published vote can belong to the previous session. Wait for the live agenda if necessary.
+2. On `WC_NEEDS_REVIEW` with an empty voting page, review every current resolution, target and eligible proposal. Use one `queue_wc_votes` call with a complete ballot. Use option 1 for A or 2 for B. Copy the player ID for a player target, or the displayed zero-based index for another target. Each vote count is a maximum. The tool reads the native cost table.
+3. You may register a plan before the meeting. `allow_free_defaults=True` explicitly authorizes a single free A vote on the first target of each unlisted resolution. Proposals always require explicit signed votes in `proposal_votes` with the displayed sender, target and type. Positive votes support and negative votes oppose.
+4. `WC_REGISTERED` means a plan is stored. Continue the turn normally when ready. On an open ballot, the tool selects votes and checks the native confirmation page. `WC_VOTING_EXITED` means the game left that stage. Only published results show recorded votes. Unchanged favor proves nothing about free votes.
+5. Never repeat a ballot after an uncertain submission, a lost reply or an existing selection. `WC_LEGACY_EMPTY` is specific to an older unverified request. Only with explicit clearance and a confirmed empty page, use `confirm_empty_legacy=True` with the exact free selections. `recover_turn` can close ready notices or results. It never casts votes.
 
 ## Victory Conditions
 

@@ -250,16 +250,11 @@ local gov = GameInfo.Governors["{governor_type}"]
 if gov == nil then {_bail(f"ERR:GOVERNOR_NOT_FOUND|{governor_type}")} end
 if PlayerOperations.APPOINT_GOVERNOR == nil then {_bail("ERR:API_MISSING|PlayerOperations.APPOINT_GOVERNOR is nil")} end
 if PlayerOperations.PARAM_GOVERNOR_TYPE == nil then {_bail("ERR:API_MISSING|PlayerOperations.PARAM_GOVERNOR_TYPE is nil")} end
-local prePts = pGovs:GetGovernorPointsSpent()
+if pGovs:HasGovernor(gov.Hash) then {_bail("ERR:ALREADY_APPOINTED|Check get_governors.")} end
 local params = {{}}
 params[PlayerOperations.PARAM_GOVERNOR_TYPE] = gov.Index
-UI.RequestPlayerOperation(me, PlayerOperations.APPOINT_GOVERNOR, params)
-local postPts = pGovs:GetGovernorPointsSpent()
-if postPts > prePts then
-    print("OK:APPOINTED|" .. Locale.Lookup(gov.Name) .. " (" .. Locale.Lookup(gov.Title) .. ")")
-else
-    print("OK:APPOINT_REQUESTED|" .. Locale.Lookup(gov.Name) .. " — verify with get_governors()")
-end
+if UI.RequestPlayerOperation(me, PlayerOperations.APPOINT_GOVERNOR, params)==false then {_bail("ERR:ORDER_REFUSED|Check get_governors.")} end
+print("OK:APPOINT_REQUESTED|" .. Locale.Lookup(gov.Name))
 print("{SENTINEL}")
 """
 
@@ -277,8 +272,8 @@ local params = {{}}
 params[PlayerOperations.PARAM_GOVERNOR_TYPE] = gov.Index
 params[PlayerOperations.PARAM_CITY_DEST] = pCity:GetID()
 params[PlayerOperations.PARAM_PLAYER_ONE] = me
-UI.RequestPlayerOperation(me, PlayerOperations.ASSIGN_GOVERNOR, params)
-print("OK:ASSIGNED|" .. Locale.Lookup(gov.Name) .. " to " .. Locale.Lookup(pCity:GetName()))
+if UI.RequestPlayerOperation(me, PlayerOperations.ASSIGN_GOVERNOR, params)==false then {_bail("ERR:ORDER_REFUSED|Check get_governors.")} end
+print("OK:ASSIGN_REQUESTED|" .. Locale.Lookup(gov.Name) .. " to " .. Locale.Lookup(pCity:GetName()))
 print("{SENTINEL}")
 """
 
@@ -328,7 +323,7 @@ end
 local params = {{}}
 params[PlayerOperations.PARAM_GOVERNOR_TYPE] = gov.Index
 params[PlayerOperations.PARAM_GOVERNOR_PROMOTION_TYPE] = promo.Index
-UI.RequestPlayerOperation(me, PlayerOperations.PROMOTE_GOVERNOR, params)
+if UI.RequestPlayerOperation(me, PlayerOperations.PROMOTE_GOVERNOR, params)==false then {_bail("ERR:ORDER_REFUSED|Check get_governors.")} end
 print("OK:PROMOTED|" .. Locale.Lookup(gov.Name) .. " with " .. Locale.Lookup(promo.Name))
 print("{SENTINEL}")
 """
@@ -547,8 +542,8 @@ if not canUpgrade then
     {_bail_lua('"ERR:CANNOT_UPGRADE|" .. detail')}
 end
 if upType == "" then upType = "UNKNOWN" end
-UnitManager.RequestCommand(unit, UnitCommandTypes.UPGRADE, params)
-print("OK:UPGRADED|" .. ut .. " -> " .. upType)
+if UnitManager.RequestCommand(unit, UnitCommandTypes.UPGRADE, params)==false then {_bail("ERR:UPGRADE_REFUSED|Check get_units.")} end
+print("OK:UPGRADE_REQUESTED|" .. ut .. " -> " .. upType .. "|Check get_units and get_game_overview before any further upgrade.")
 print("{SENTINEL}")
 """
 
@@ -598,18 +593,24 @@ print("{SENTINEL}")
 
 def build_choose_dedication(dedication_index: int) -> str:
     """Select a dedication/commemoration by its index."""
+    dedication_index = lua_int(dedication_index, "dedication_index")
     return f"""
 {_require_feature("dedications")}
 local me = Game.GetLocalPlayer()
 local pEras = Game.GetEras()
 local allowed = pEras:GetPlayerNumAllowedCommemorations(me)
 if allowed <= 0 then {_bail("ERR:NO_DEDICATION_NEEDED|No dedication selection required (already chosen or not available)")} end
+local selectable=false
+for _,idx in ipairs(pEras:GetPlayerCommemorateChoices(me) or {{}}) do
+    if idx=={dedication_index} then selectable=true end
+end
+if not selectable then {_bail("ERR:INVALID_INDEX|Check get_dedications for current choices.")} end
 local row = GameInfo.CommemorationTypes[{dedication_index}]
 if not row then {_bail(f"ERR:INVALID_INDEX|Dedication index {dedication_index} not found")} end
 local params = {{}}
 params[PlayerOperations.PARAM_COMMEMORATION_TYPE] = {dedication_index}
-UI.RequestPlayerOperation(me, PlayerOperations.COMMEMORATE, params)
-print("OK:DEDICATION_CHOSEN|" .. row.CommemorationType)
+if UI.RequestPlayerOperation(me, PlayerOperations.COMMEMORATE, params)==false then {_bail("ERR:ORDER_REFUSED|Check get_dedications.")} end
+print("OK:DEDICATION_REQUESTED|" .. row.CommemorationType)
 print("{SENTINEL}")
 """
 
@@ -658,8 +659,8 @@ if row == nil then {_bail(f"ERR:GOV_NOT_FOUND|{gov_type}")} end
 if not pCulture:IsGovernmentUnlocked(row.Index) then {_bail(f"ERR:GOV_LOCKED|{gov_type} is not unlocked")} end
 if row.Index == pCulture:GetCurrentGovernment() then {_bail(f"ERR:ALREADY_CURRENT|{gov_type} is already your government")} end
 pCulture:SetGovernmentChangeConsidered(true)
-pCulture:RequestChangeGovernment(row.Index)
-print("OK:GOVERNMENT_CHANGED|{gov_type}|" .. Locale.Lookup(row.Name))
+if pCulture:RequestChangeGovernment(row.Index)==false then {_bail("ERR:GOVERNMENT_REFUSED|Check get_policies.")} end
+print("OK:GOVERNMENT_REQUESTED|{gov_type}|" .. Locale.Lookup(row.Name))
 print("{SENTINEL}")
 """
 

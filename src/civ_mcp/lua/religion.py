@@ -69,10 +69,18 @@ local pReligion = Players[me]:GetReligion()
 if pReligion:GetPantheon() >= 0 then {_bail("ERR:ALREADY_HAS_PANTHEON|You already have a pantheon")} end
 local belief = GameInfo.Beliefs["{belief_type}"]
 if belief == nil then {_bail(f"ERR:BELIEF_NOT_FOUND|{belief_type}")} end
+local gameRel=Game.GetReligion()
+if belief.BeliefClassType~="BELIEF_CLASS_PANTHEON" or not pReligion:CanCreatePantheon()
+    or gameRel:IsInSomeReligion(belief.Index) or gameRel:IsInSomePantheon(belief.Index) then
+    {_bail("ERR:PANTHEON_UNAVAILABLE|Check get_pantheon_beliefs. No belief selected.")}
+end
 local params = {{}}
 params[PlayerOperations.PARAM_BELIEF_TYPE] = belief.Hash
-UI.RequestPlayerOperation(me, PlayerOperations.FOUND_PANTHEON, params)
-print("OK:PANTHEON_FOUNDED|" .. Locale.Lookup(belief.Name))
+params[PlayerOperations.PARAM_INSERT_MODE] = PlayerOperations.VALUE_EXCLUSIVE
+if UI.RequestPlayerOperation(me, PlayerOperations.FOUND_PANTHEON, params)==false then
+    {_bail("ERR:PANTHEON_REFUSED|Check get_pantheon_beliefs.")}
+end
+print("OK:PANTHEON_REQUESTED|" .. Locale.Lookup(belief.Name))
 print("{SENTINEL}")
 """
 
@@ -95,6 +103,13 @@ if relCreated >= 0 then
 end
 print("STATUS|relCreated=" .. relCreated .. "|pantheon=" .. pantheon .. "|faith=" .. string.format("%.0f", faith))
 
+-- A pantheon scan alone misses beliefs in founded religions.
+local gameReligion=Game.GetReligion and Game.GetReligion()
+local function available(b)
+    if type(gameReligion)~="table" and type(gameReligion)~="userdata" then return true end
+    return not gameReligion:IsInSomeReligion(b.Index) and not gameReligion:IsInSomePantheon(b.Index)
+        and not gameReligion:IsTooManyForReligion(b.Index,relCreated)
+end
 -- Collect taken beliefs across all players
 local takenBeliefs = {}
 for i = 0, 62 do
@@ -134,7 +149,7 @@ end
 local classes = {"BELIEF_CLASS_FOLLOWER", "BELIEF_CLASS_FOUNDER", "BELIEF_CLASS_ENHANCER", "BELIEF_CLASS_WORSHIP"}
 for _, cls in ipairs(classes) do
     for belief in GameInfo.Beliefs() do
-        if belief.BeliefClassType == cls and not takenBeliefs[belief.Index] then
+        if belief.BeliefClassType == cls and not takenBeliefs[belief.Index] and available(belief) then
             local name = Locale.Lookup(belief.Name):gsub("|", "/")
             local desc = Locale.Lookup(belief.Description):gsub("|", "/"):gsub("\\n", " ")
             print("BELIEF|" .. cls .. "|" .. belief.BeliefType .. "|" .. name .. "|" .. desc)
@@ -211,22 +226,39 @@ if not follower then {_bail(f"ERR:BELIEF_NOT_FOUND|{follower_belief}")} end
 local founder = GameInfo.Beliefs["{founder_belief}"]
 if not founder then {_bail(f"ERR:BELIEF_NOT_FOUND|{founder_belief}")} end
 
--- Step 1: Found religion with chosen type
-local params = {{}}
-params[PlayerOperations.PARAM_RELIGION_TYPE] = relRow.Hash
-UI.RequestPlayerOperation(me, PlayerOperations.FOUND_RELIGION, params)
-
--- Step 2: Add follower belief
-local p2 = {{}}
-p2[PlayerOperations.PARAM_BELIEF_TYPE] = follower.Hash
-UI.RequestPlayerOperation(me, PlayerOperations.ADD_BELIEF, p2)
-
--- Step 3: Add founder belief
-local p3 = {{}}
-p3[PlayerOperations.PARAM_BELIEF_TYPE] = founder.Hash
-UI.RequestPlayerOperation(me, PlayerOperations.ADD_BELIEF, p3)
-
-print("OK:RELIGION_FOUNDED|" .. Locale.Lookup(relRow.Name) .. "|" .. Locale.Lookup(follower.Name) .. "|" .. Locale.Lookup(founder.Name))
+local gameRel=Game.GetReligion()
+if relRow.Pantheon or relRow.RequiresCustomName or gameRel:HasBeenFounded(relRow.Index)
+    or pRel:GetNumBeliefsEarned()<2 then
+    {_bail("ERR:RELIGION_UNAVAILABLE|Check get_religion_beliefs and Great Prophet activation.")}
+end
+if follower.BeliefClassType~="BELIEF_CLASS_FOLLOWER" or
+    (founder.BeliefClassType~="BELIEF_CLASS_FOUNDER" and founder.BeliefClassType~="BELIEF_CLASS_ENHANCER"
+     and founder.BeliefClassType~="BELIEF_CLASS_WORSHIP") then
+    {_bail("ERR:BELIEF_CLASS|Choose a follower and a different belief class.")}
+end
+for _,b in ipairs({{follower,founder}}) do
+    if gameRel:IsInSomeReligion(b.Index) or gameRel:IsInSomePantheon(b.Index)
+        or gameRel:IsTooManyForReligion(b.Index,pRel:GetReligionTypeCreated()) then
+        {_bail("ERR:BELIEF_UNAVAILABLE|Check get_religion_beliefs. Nothing sent.")}
+    end
+end
+local ops=PlayerOperations
+if not ops.ADD_BELIEF or not ops.PARAM_BELIEF_TYPE or not ops.PARAM_INSERT_MODE
+    or not ops.VALUE_EXCLUSIVE or not ops.FOUND_RELIGION or not ops.PARAM_RELIGION_TYPE then
+    {_bail("ERR:RELIGION_API_UNAVAILABLE|Nothing sent.")}
+end
+local function send(op,key,value)
+    return UI.RequestPlayerOperation(me,op,{{[key]=value,[ops.PARAM_INSERT_MODE]=ops.VALUE_EXCLUSIVE}})~=false
+end
+if not send(ops.FOUND_RELIGION,ops.PARAM_RELIGION_TYPE,relRow.Hash) then
+    {_bail("ERR:RELIGION_REFUSED|Check get_religion_beliefs. No beliefs sent.")}
+end
+for _,b in ipairs({{follower,founder}}) do
+    if not send(ops.ADD_BELIEF,ops.PARAM_BELIEF_TYPE,b.Hash) then
+        {_bail("ERR:RELIGION_UNCONFIRMED|Religion or beliefs may be partially applied. Do not repeat.")}
+    end
+end
+print("OK:RELIGION_REQUESTED|" .. Locale.Lookup(relRow.Name) .. "|" .. Locale.Lookup(follower.Name) .. "|" .. Locale.Lookup(founder.Name))
 print("{SENTINEL}")
 """
 

@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from civ_mcp import lua as lq
+from civ_mcp import world_congress as congress
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
@@ -18,6 +19,7 @@ from civ_mcp.end_turn import (
     panel_guidance,
 )
 from civ_mcp.game_lifecycle import dismiss_popup
+from civ_mcp.lua.congress_ui import CONGRESS_PANELS
 from civ_mcp.lua.popup import NOTICE_POPUPS
 from civ_mcp.settings import simplified_chinese
 
@@ -124,6 +126,12 @@ async def _recover(gs: GameState, history: list[str]) -> str:
                     if not result.verified:
                         return result.message
                     history.append(result.kind + "_CLOSED | " + result.message)
+            elif name in CONGRESS_PANELS:
+                message = await congress.handle_panel(gs, ui, name, recover=True)
+                if not message.startswith("WC_NOTICE_CLOSED"):
+                    return f"{status} | {reading.details} | {message}"
+                attempted.add(key)
+                history.append(message)
             elif name in _LEADER:
                 message, requested = await _leader(gs, ui, name)
                 if not requested:

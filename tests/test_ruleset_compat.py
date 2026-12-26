@@ -187,8 +187,6 @@ def test_reason_names_the_expansion_that_adds_the_system() -> None:
         "choose_dedication",
         "form_alliance",
         "city_capture_reject",
-        "congress_vote",
-        "congress_submit",
         "propose_trade_favor",
     ],
 )
@@ -203,6 +201,15 @@ def test_trade_without_favor_is_never_gated(profile_name: str) -> None:
     lines, calls = run_case("propose_trade_gold", PROFILES[profile_name])
     assert lines == ["OK:PROPOSED|Trade proposed with Egypt"]
     assert calls.get("REQUEST")
+
+
+@pytest.mark.parametrize(
+    "name", ["congress_vote", "congress_submit", "register_wc_voter"]
+)
+def test_congress_never_sends_raw_votes_from_ingame(name: str) -> None:
+    lines, calls = run_case(name, GATHERING_STORM)
+    assert not calls.get("REQUEST")
+    assert lines in (["WC_UI|NEEDS_REVIEW"], ["WC_UI|CHANGED"])
 
 
 def test_other_error_lines_are_left_to_the_parser() -> None:

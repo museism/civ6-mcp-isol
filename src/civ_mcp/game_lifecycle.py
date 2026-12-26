@@ -174,7 +174,6 @@ print("{lq.SENTINEL}")
             "TechCivicCompletedPopup": "TryClose or Close or OnClose",
             "BoostUnlockedPopup": "OnClose",
             "GreatWorkShowcase": "OnHideScreen",
-            "WorldCongressIntro": "OnClose",
         }.get(name, "OnClose or Close")
         # The gallery and timeline also open on explicit player request.
         # Only their original localized discovery titles authorize closing.

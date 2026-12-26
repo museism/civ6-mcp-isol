@@ -43,11 +43,13 @@ from civ_mcp.lua.cities import (  # noqa: F401
     parse_city_production_response,
 )
 from civ_mcp.lua.congress import (  # noqa: F401
-    build_congress_submit,
-    build_congress_vote,
-    build_register_wc_voter,
     build_world_congress_query,
     parse_world_congress_response,
+)
+from civ_mcp.lua.congress_ui import (  # noqa: F401
+    build_congress_confirm,
+    build_congress_prepare,
+    build_register_wc_voter,
 )
 from civ_mcp.lua.diplomacy import (  # noqa: F401
     build_check_diplomacy_session_state,

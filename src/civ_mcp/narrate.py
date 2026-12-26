@@ -432,6 +432,8 @@ def narrate_cities(
         if building != "nothing" and c.production_turns_left > 0:
             prod_str += f" ({c.production_turns_left} turns)"
         defense = ""
+        if c.yield_focus:
+            prod_str += f" | Focus {c.yield_focus}"
         if c.wall_max_hp > 0:
             defense = (
                 f" | Walls {c.wall_hp}/{c.wall_max_hp}"
@@ -1769,113 +1771,141 @@ def narrate_trade_destinations(dests: list[lq.TradeDestination]) -> str:
     return "\n".join(lines)
 
 
-def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
+def narrate_world_congress(status: lq.WorldCongressStatus, *, zh: bool = False) -> str:
+    """Keep agenda, visible ballot and the last published votes distinct."""
     lines = []
-    imminent = not status.is_in_session and status.turns_until_next == 0
-    if status.vote_status:
-        lines.append("WC_" + status.vote_status)
-        if status.vote_status == "NEEDS_REVIEW":
-            lines.append(
-                "No vote sent. Review the live targets and supply a complete ballot with queue_wc_votes."
+    decision = status.vote_status
+    active = status.is_in_session
+    if decision:
+        lines.append("WC_" + decision)
+    if status.page:
+        detail = f"stage={status.stage} page={status.page}"
+        if status.selected_votes is not None:
+            detail += f" selected_votes={status.selected_votes}"
+        if status.ballot_summary:
+            detail += (
+                " | "
+                + ("决议编号:A票,B票" if zh else "hash:A,B")
+                + " "
+                + status.ballot_summary
             )
-        elif status.vote_status in {"SUBMITTED", "SUBMISSION_UNCONFIRMED"}:
-            lines.append("Check get_turn_status. Do not resend the ballot.")
-
-    if status.is_in_session or imminent:
-        if status.is_in_session:
-            lines.append("World Congress in session")
-        else:
-            lines.append(
-                "World Congress: FIRES THIS TURN — use queue_wc_votes() before end_turn()!"
-            )
-        # Build clear cost table: "N votes = X favor total"
-        costs = status.favor_costs
-        if costs and len(costs) > 1:
-            cost_entries = []
-            for i, c in enumerate(costs):
-                n = i + 1  # 1-indexed vote count
-                if n == 1:
-                    cost_entries.append("1 vote=free")
-                else:
-                    cost_entries.append(f"{n}={c}")
-                if c > status.favor:
-                    break  # stop showing costs we can't afford
-            costs_str = ", ".join(cost_entries)
-        else:
-            costs_str = "1 vote=free, 2=10, 3=30, 4=60, 5=100, 6=150, 7=210, 8=280, 9=360, 10=450, 11=550"
-        lines.append(f"Favor: {status.favor} | Vote costs (cumulative): {costs_str}")
+        lines.append(detail)
+    if decision == "LEGACY_EMPTY":
+        lines.append(
+            "旧版曾报告提交，但当前投票页为零票。核对后仅可用 confirm_empty_legacy=True 明确指定每项一张免费票。"
+            if zh
+            else "Old attempt, empty native ballot. Verify zero choices before explicitly providing one free vote per resolution with confirm_empty_legacy=True."
+        )
+    elif decision in {
+        "SUBMISSION_UNCONFIRMED",
+        "SENDING",
+        "REQUESTED",
+        "SUBMITTED",
+        "EDITING",
+        "EXISTING_BALLOT",
+        "PREVIEW",
+    }:
+        lines.append(
+            "保留现场，勿重复投票。请查 get_turn_status。"
+            if zh
+            else "Leave existing choices intact. Check get_turn_status. Do not resend."
+        )
+    elif decision == "REGISTERED":
+        lines.append(
+            "已登记投票计划，尚未投票。准备好后继续 end_turn。"
+            if zh
+            else "Plan stored. No votes cast. Resume end_turn when ready."
+        )
+    elif decision in {"NEEDS_REVIEW", "LEGACY_ARMED"} or (
+        status.page == "INTRO" and not decision
+    ):
+        lines.append(
+            "核对本期全部决议和提案后，用 queue_wc_votes 一次性提供完整选票。"
+            if zh
+            else "Review all live items and provide a complete ballot with queue_wc_votes."
+        )
+    elif status.page in {"RESULTS", "WAITING"}:
+        lines.append(
+            "用 recover_turn 核对并处理已就绪的提示，勿再次投票。"
+            if zh
+            else "Use recover_turn to check ready notices. Do not vote again."
+        )
+    elif decision in {"UNCONFIRMED", "CONTEXT_UNAVAILABLE"} or status.page in {
+        "TRANSITION",
+        "OVERLAY",
+        "EMERGENCY",
+        "REVIEW",
+    }:
+        lines.append(
+            "当前无法安全投票。请核实画面和 get_turn_status。"
+            if zh
+            else "Voting unavailable. Check the screen and get_turn_status."
+        )
+    if active:
+        lines.append("世界议会进行中" if zh else "World Congress in session")
+    elif status.turns_until_next == 0:
+        lines.append(
+            "本回合将召开世界议会。下方生效中的决议来自上次会议。可等待投票页再作选择。"
+            if zh
+            else "World Congress fires this turn. Active effects are from the previous session. You can wait for the voting page."
+        )
+    elif status.turns_until_next > 0:
+        lines.append(
+            f"距离下次议会还有 {status.turns_until_next} 回合"
+            if zh
+            else f"Next session in {status.turns_until_next} turns"
+        )
     else:
-        if status.turns_until_next >= 0:
+        lines.append("世界议会尚未召开" if zh else "World Congress has not convened")
+    lines.append(("外交支持 " if zh else "Favor ") + str(status.favor))
+    if active or status.turns_until_next == 0:
+        costs = []
+        for n, c in enumerate(status.favor_costs, 1):
+            costs.append(f"{n}={c}")
+            if c > status.favor or n >= 12:
+                break
+        if costs:
             lines.append(
-                f"World Congress: Next session in {status.turns_until_next} turns"
+                ("票数=累计消耗 " if zh else "Votes=total cost ") + ", ".join(costs)
             )
+    if status.resolutions and active:
+        lines.append(
+            "选项 1=A，2=B。target 使用下列编号。玩家填玩家 ID，其他填列出的索引。"
+            if zh
+            else "Use option 1 for A or 2 for B. Copy the target ID for a player or the displayed index for other targets."
+        )
+    for r in status.resolutions:
+        if active and not r.is_passed:
+            lines.extend(
+                [
+                    f"{r.name} [hash={r.resolution_hash}, {r.target_kind}]",
+                    f"  A  {r.effect_a}",
+                    f"  B  {r.effect_b}",
+                ]
+            )
+            labels = []
+            for t in r.possible_targets:
+                tid, _, name = t.partition(":")
+                labels.append(f"[target={tid}] {name}")
+            if labels:
+                lines.append("  " + ", ".join(labels))
         else:
-            lines.append("World Congress: Not yet convened")
-        lines.append(f"Favor: {status.favor}")
-
-    if status.resolutions:
-        lines.append("")
-        for i, r in enumerate(status.resolutions, 1):
-            if status.is_in_session:
-                # Active session — show full voting details
-                lines.append(f"Resolution #{i}: {r.name} (hash: {r.resolution_hash})")
-                lines.append(f"  Target type: {r.target_kind}")
-                if r.effect_a:
-                    lines.append(f"  Option A: {r.effect_a}")
-                if r.effect_b:
-                    lines.append(f"  Option B: {r.effect_b}")
-                if r.possible_targets:
-                    tgt_strs = []
-                    for t in r.possible_targets:
-                        if ":" in t:
-                            tid, tname = t.split(":", 1)
-                            tgt_strs.append(f"[target={tid}] {tname}")
-                        else:
-                            tgt_strs.append(t)
-                    lines.append(f"  Targets: {', '.join(tgt_strs)}")
-                lines.append(
-                    f'  -> queue_wc_votes(votes=\'[{{"hash": {r.resolution_hash}, "option": 1or2, "target": 0, "votes": 1}}]\')'
-                )
-            elif imminent:
-                # Imminent but not yet in session — resolutions are LAST SESSION's passed outcomes
-                # Show as active effects, not as upcoming votes
-                outcome = "A" if r.winner == 0 else "B" if r.winner == 1 else "?"
-                effect = (
-                    r.effect_a if r.winner == 0 else r.effect_b if r.winner == 1 else ""
-                )
-                chosen = f" ({r.chosen_thing})" if r.chosen_thing else ""
-                lines.append(f"  {r.name} — Outcome {outcome}{chosen}: {effect}")
-            else:
-                outcome = "A" if r.winner == 0 else "B" if r.winner == 1 else "?"
-                effect = (
-                    r.effect_a if r.winner == 0 else r.effect_b if r.winner == 1 else ""
-                )
-                chosen = f" ({r.chosen_thing})" if r.chosen_thing else ""
-                lines.append(f"  {r.name} — Outcome {outcome}{chosen}: {effect}")
-
-        if imminent:
-            lines.append("")
-            lines.append(
-                "NOTE: Above are ACTIVE EFFECTS from last session. Upcoming resolutions will be different."
-            )
-            lines.append(
-                "Player targets use player IDs. For other targets use the displayed index. "
-                "To authorize one free option A vote for the first target of each unlisted resolution, pass allow_free_defaults=True."
-            )
-            lines.append("")
-            lines.append(
-                'To vote: queue_wc_votes(votes=\'[{"hash": <hash>, "option": 1or2, "target": <player_id>, "votes": N}, ...]\')'
-            )
-            lines.append(
-                "Common hashes: Diplomatic Victory = 334823573. Use get_diplomacy for player IDs."
-            )
-            lines.append("Then call end_turn() — handler fires during WC processing.")
-
+            effect = {0: "A " + r.effect_a, 1: "B " + r.effect_b}.get(r.winner, "?")
+            lines.append(f"{r.name} — {effect} {r.chosen_thing}".rstrip())
     if status.proposals:
-        lines.append("\nProposals:")
+        lines.append(
+            "proposal_votes 正数支持，负数反对，跳过不可投票的提案。"
+            if zh
+            else "proposal_votes uses positive for, negative against. Omit ineligible proposals."
+        )
         for p in status.proposals:
-            lines.append(f"  {p.sender_name} -> {p.target_name}: {p.description}")
-
+            allowed = ("+" if p.allow_for else "") + ("-" if p.allow_against else "")
+            lines.append(
+                f"  {p.sender_name} → {p.target_name} {p.description} [sender={p.sender_id}, target={p.target_id}, type={p.proposal_type}, votes={allowed or 'N/A'}]"
+            )
+    if status.last_votes:
+        lines.append("上次已公布的本方投票记录" if zh else "Last published local votes")
+        lines.extend(status.last_votes)
     return "\n".join(lines)
 
 

@@ -228,3 +228,92 @@ async def check_charge(conn: GameConnection, result: str) -> str:
         "GREAT_PERSON": "get_game_overview",
     }[kind]
     return f"CHARGE_UNCONFIRMED|{kind} {label} id={uid}. Check get_units and {review} for the effect. Do not repeat blindly."
+
+
+async def check_effect(
+    conn: GameConnection,
+    receipt: str,
+    requested: str,
+    complete: str,
+    probe: str,
+    review: str,
+) -> str:
+    """Only return a completion verb for an independently observed effect."""
+    code, _, detail = receipt.partition("|")
+    if code != requested + "_REQUESTED":
+        return receipt
+    query = f"""
+local me=Game.GetLocalPlayer()
+local function checkEffect()
+    {probe}
+end
+local valid,observed=pcall(checkEffect)
+if valid then print(observed==true and "EFFECT|YES" or "EFFECT|PENDING")
+else print("EFFECT|UNKNOWN") end
+print("{lq.SENTINEL}")
+"""
+    rows = await observe(
+        lambda: conn.execute_write(query), lambda r: r == ["EFFECT|PENDING"]
+    )
+    if rows == ["EFFECT|YES"]:
+        return f"{complete}|{detail}"
+    return (
+        f"{requested}_UNCONFIRMED|{detail}. Review {review}. Do not repeat the order."
+    )
+
+
+async def check_great_person(
+    conn: GameConnection, receipt: str, individual_id: int, *, patronage: bool = False
+) -> str:
+    individual_id = lq.lua_int(individual_id, "individual_id")
+    return await check_effect(
+        conn,
+        receipt,
+        "PATRONIZE" if patronage else "RECRUIT",
+        "PATRONIZED" if patronage else "RECRUITED",
+        f"""
+        local gp=Game.GetGreatPeople()
+        for _,list in ipairs({{gp:GetTimeline(),gp:GetPastTimeline()}}) do
+            for _,v in pairs(list) do
+                if v.Individual=={individual_id} and v.Claimant==me then return true end
+            end
+        end
+        """,
+        "get_great_people and get_units",
+    )
+
+
+async def check_trader(conn: GameConnection, receipt: str, *, route: bool) -> str:
+    request = "TRADE_ROUTE" if route else "TELEPORT"
+    if not receipt.startswith(request + "_REQUESTED|"):
+        return receipt
+    match = re.fullmatch(r"[A-Z_]+\|(\d+)\|(\d+),(\d+)\|(.+)", receipt)
+    if not match:
+        return (
+            f"{request}_UNCONFIRMED|Check get_trade_routes and get_units before acting."
+        )
+    uid, x, y, name = match.groups()
+    if route:
+        probe = f"""
+        local dest=CityManager.GetCityAt({x},{y})
+        if not dest then return false end
+        for _,city in Players[me]:GetCities():Members() do
+            for _,r in pairs(city:GetTrade():GetOutgoingRoutes() or {{}}) do
+                if r.TraderUnitID=={uid} and r.DestinationCityPlayer==dest:GetOwner()
+                    and r.DestinationCityID==dest:GetID() then return true end
+            end
+        end
+        """
+    else:
+        probe = f"""
+        local unit=UnitManager.GetUnit(me,{int(uid) % 65536})
+        return unit~=nil and unit:GetID()=={uid} and unit:GetX()=={x} and unit:GetY()=={y}
+        """
+    return await check_effect(
+        conn,
+        f"{request}_REQUESTED|to {name} at ({x},{y})",
+        request,
+        "TRADE_ROUTE_STARTED" if route else "TELEPORTED",
+        probe,
+        "get_trade_routes and get_units",
+    )

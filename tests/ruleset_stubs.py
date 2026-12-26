@@ -637,13 +637,13 @@ local congress = mk{
     GetMeetingStatus = function() return {TurnsLeft = 0} end,
     GetVotesandFavorCost = function() return {MaxVotes = 3, [0] = 0, [1] = 10, [2] = 30, [3] = 60} end,
     GetResolutions = function() return {{
-        Type = GameInfo.Resolutions["WC_RES_LUXURY"].Hash,
+        Type = GameInfo.Resolutions["WC_RES_LUXURY"].Index,
         TargetType = "ResourceType",
         PossibleTargets = {"Wine", "Silk"},
     }} end,
-    GetProposals = function() return {{
-        SenderID = 1, TargetID = 0, Type = 2, Description = "Aid request",
-    }} end,
+    GetProposals = function() return {Proposals={[2]={ProposalsOfType={{
+        Sender = 1, Target = 0, Type = 2, Description = "Aid request",
+    }}}}} end,
 }
 -- Rise and Fall: era manager.
 local eras = mk{
@@ -677,16 +677,16 @@ Locale = mk{Lookup = function(value) return tostring(value) end}
 
 -- Managers: accept and ignore -------------------------------------------------
 local function dealItem(itemType, owner)
-    local sub, value
+    local sub, value,amount,duration=nil,nil,0,0
     return mk{
         GetType = function() return itemType end,
         GetFromPlayerID = function() return owner end,
-        GetAmount = function() return 5 end,
-        GetDuration = function() return 0 end,
+        GetAmount = function() return amount end,
+        GetDuration = function() return duration end,
         GetValueTypeID = function() return "" end,
         GetSubTypeID = function() return "" end,
-        SetAmount = function() end,
-        SetDuration = function() end,
+        SetAmount = function(_,v) amount=v end,
+        SetDuration = function(_,v) duration=v end,
         SetSubType = function(_, v) sub = v end,
         SetValueType = function(_, v) value = v end,
         GetValueType = function() return value end,
@@ -890,8 +890,8 @@ CASES = [
     _case(
         "world_congress", lq.build_world_congress_query, "GetWorldCongress", "GetFavor"
     ),
-    _case("congress_vote", lambda: lq.build_congress_vote(1001, 1, 0, 2)),
-    _case("congress_submit", lq.build_congress_submit),
+    _case("congress_vote", lambda: lq.build_congress_prepare(1, 0, 1, "test")),
+    _case("congress_submit", lambda: lq.build_congress_confirm(1, 0, 1, "test")),
     _case(
         "register_wc_voter",
         lambda: (

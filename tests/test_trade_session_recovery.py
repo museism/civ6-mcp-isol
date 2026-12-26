@@ -454,3 +454,87 @@ def test_preview_returns_terms_using_the_poll_requests_own_frame(
             await conn.disconnect()
 
     asyncio.run(simulate())
+
+
+@pytest.mark.parametrize("mode", ["test", "send"])
+@pytest.mark.parametrize("change", ["amount", "duration", "owner"])
+def test_reject_silent_deal_coercion_even_when_count_matches(game, mode, change):
+    lua, run = game
+    lua.execute("""
+        local original=draft
+        function draft()
+            local d=original()
+            local add=d.AddItemOfType
+            function d:AddItemOfType(kind,who)
+                local row=add(self,kind,who)
+                if changed=="amount" then row.GetAmount=function() return 333 end end
+                if changed=="duration" then row.GetDuration=function() return 60 end end
+                if changed=="owner" then row.GetFromPlayerID=function() return 6 end end
+                return row
+            end
+            return d
+        end
+    """)
+    lua.globals().changed = change
+    if mode == "test":
+        result = run(lq.build_test_trade(6, OFFER, [], token="safe"))
+        for _ in range(4):
+            if not result[0].startswith("PREVIEW|"):
+                break
+            result = run(lq.build_trade_preview_poll("safe"))
+    else:
+        result = run(lq.build_propose_trade(6, OFFER, []))
+    assert result[0].startswith("ERR:INCOMPLETE_TRADE")
+    assert lua.eval("#sent==0")
+
+
+@pytest.mark.parametrize(
+    "case", ["invalid_resource", "missing_target", "no_war", "ambiguous", "unique"]
+)
+def test_joint_war_only_for_exact_target_and_native_legal_type(game, case):
+    lua, run = game
+    lua.execute("""
+        GameInfo={Resources={}}
+        Players[3]=Players[6]
+        DealAgreementTypes.JOINT_WAR=45
+        options={{ForType=3,Parameters={WarType=12}},{ForType=2,Parameters={WarType=11}}}
+        function DealManager.GetPossibleDealItems(from,to,kind,sub,deal)
+            assert(from==0 and to==6 and kind==DealItemTypes.AGREEMENTS)
+            if deal==nil then return {{SubType=45,Duration=0}} end
+            assert(sub==45 and deal==outgoing)
+            return options
+        end
+        local original=draft
+        function draft()
+            local d=original()
+            local add=d.AddItemOfType
+            function d:AddItemOfType(kind,who)
+                local row=add(self,kind,who)
+                function row:SetValueType(v) self.v=v end
+                function row:GetValueType() return self.v end
+                function row:SetParameterValue(k,v) self[k]=v end
+                function row:GetParameterValue(k) return self[k] end
+                return row
+            end
+            return d
+        end
+    """)
+    item = {"type": "AGREEMENT", "subtype": "JOINT_WAR", "target": 3}
+    if case == "invalid_resource":
+        item = {"type": "RESOURCE", "name": "RESOURCE_FAKE"}
+    elif case == "missing_target":
+        item["target"] = 5
+    elif case == "no_war":
+        lua.execute("options[1].Parameters={}")
+    elif case == "ambiguous":
+        lua.execute("options[2].ForType=3")
+    result = run(lq.build_propose_trade(6, [item], []))
+    if case != "unique":
+        assert result[0].startswith("ERR:")
+        assert lua.eval("sid==nil and clears==0 and #sent==0")
+    else:
+        assert result[0].startswith("OK:PROPOSED")
+        assert lua.eval("outgoing:GetItemCount()==1 and #sent==1")
+        assert lua.eval(
+            'outgoing:Items()():GetValueType()==3 and outgoing:Items()():GetParameterValue("WarType")==12'
+        )

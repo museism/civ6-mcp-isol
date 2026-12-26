@@ -723,6 +723,12 @@ mcp = MCPServer(
         "Call get_game_overview first to orient yourself. "
         "Use native tile coordinates: +Y is north (up), -Y is south (down), "
         "+X is east. Odd rows are offset half a tile east. "
+        "If the user assigned a maintenance chat, unexpected stalls are report-only. "
+        "Stop immediately and output MCP_BLOCKED, the last known turn, raw tool reply and already known screen. "
+        "No further calls, troubleshooting, retries, loads, restarts, computer use or other workarounds. "
+        "Wait for the maintainer. This takes priority over the recovery guidance. "
+        "For World Congress use get_world_congress. A registered plan or unchanged favor never confirms a vote. "
+        "Do not resend after an uncertain submission. "
         "On TURN_CHANGED, stop issuing orders and check get_game_overview. "
         "DIPLOMACY_OVERVIEW is a leader information screen. Use dismiss_popup once, "
         "then check get_turn_status. Never resend a deal to leave the screen. "
@@ -762,10 +768,10 @@ async def get_session_binding(ctx: Context) -> str:
     """Check permanent binding and recovery support without claiming or opening a game."""
     scope = ctx.request_context.lifespan_context.scope
     if not scope:
-        return "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。支持 recover_turn。"
+        return "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。支持 recover_turn 和议会原生投票页核验。"
     return (
         f"本会话已绑定 {scope.game.civ}，游戏种子 {scope.game_seed}，"
-        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。支持 recover_turn。"
+        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。支持 recover_turn 和议会原生投票页核验。"
     )
 
 
@@ -1924,7 +1930,7 @@ async def propose_trade(
         request_resources: Comma-separated resource types to request
         request_favor: Diplomatic favor to request from them
         request_open_borders: True to request their open borders
-        joint_war_target: Player ID of a third civ to declare joint war against
+        joint_war_target: Positive ID of a third civ. Zero omits war. Requires a unique native war option.
         mode: "send" to submit once, "test" to preview AI's counter-offer without committing
 
     PROPOSED or PENDING means the trade is unconfirmed. Check get_pending_trades
@@ -1935,6 +1941,32 @@ async def propose_trade(
     """
     gs = _get_game(ctx)
 
+    if mode not in {"test", "send"}:
+        return "Error: mode must be 'test' or 'send'. No negotiation opened."
+    amounts = (
+        offer_gold,
+        offer_gold_per_turn,
+        offer_favor,
+        request_gold,
+        request_gold_per_turn,
+        request_favor,
+    )
+    if any(type(n) is not int or not 0 <= n < 2**31 for n in amounts):
+        return "Error: invalid trade amount. No negotiation opened."
+    if not 0 <= joint_war_target <= 62 or (
+        joint_war_target and joint_war_target == other_player_id
+    ):
+        return "Error: invalid joint war target. No negotiation opened."
+
+    def resources(raw: str) -> list[str]:
+        return [name.strip() for name in raw.split(",")] if raw else []
+
+    offered, requested = resources(offer_resources), resources(request_resources)
+    names = offered + requested
+    if len(names) != len(set(names)) or any(
+        not re.fullmatch(r"RESOURCE_[A-Z0-9_]+", name) for name in names
+    ):
+        return "Error: use distinct RESOURCE_ names separated by commas. No negotiation opened."
     offer_items: list[dict] = []
     request_items: list[dict] = []
     if offer_gold > 0:
@@ -1943,7 +1975,7 @@ async def propose_trade(
         offer_items.append(
             {"type": "GOLD", "amount": offer_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in offer_resources.split(",") if r.strip()):
+    for res in offered:
         offer_items.append(
             {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
         )
@@ -1957,7 +1989,7 @@ async def propose_trade(
         request_items.append(
             {"type": "GOLD", "amount": request_gold_per_turn, "duration": 30}
         )
-    for res in (r.strip() for r in request_resources.split(",") if r.strip()):
+    for res in requested:
         request_items.append(
             {"type": "RESOURCE", "name": res, "amount": 1, "duration": 30}
         )
@@ -1966,9 +1998,10 @@ async def propose_trade(
     if request_open_borders:
         request_items.append({"type": "AGREEMENT", "subtype": "OPEN_BORDERS"})
     if joint_war_target > 0:
-        # Joint war is mutual — both sides commit
-        offer_items.append({"type": "AGREEMENT", "subtype": "JOINT_WAR"})
-        request_items.append({"type": "AGREEMENT", "subtype": "JOINT_WAR"})
+        # The agreement picker adds one parameterized item. The game handles the other side.
+        offer_items.append(
+            {"type": "AGREEMENT", "subtype": "JOINT_WAR", "target": joint_war_target}
+        )
 
     if not offer_items and not request_items:
         return "Error: must specify at least one offer or request item"
@@ -3241,61 +3274,80 @@ async def reject_great_person(ctx: Context, individual_id: int) -> str:
 
 @mcp.tool(annotations=READ_ONLY)
 async def get_world_congress(ctx: Context) -> str:
-    """Get World Congress status, active resolutions, and voting options.
+    """Read Congress stage, native page, selected counts, costs, targets and last published votes.
 
-    Shows whether congress is in session, resolutions to vote on (with options A/B
-    and possible targets), turns until next session, and your diplomatic favor.
-    When in session, use queue_wc_votes to register votes before end_turn.
+    Check the actual selected count. Unchanged favor cannot verify free votes.
+    Never repeat a ballot after a submission attempt or an uncertain reply.
     """
     gs = _get_game(ctx)
 
     async def _run():
         status = await gs.get_world_congress()
-        return nr.narrate_world_congress(status)
+        return nr.narrate_world_congress(status, zh=simplified_chinese())
 
     return await _logged(ctx, "get_world_congress", {}, _run)
 
 
 @mcp.tool()
 async def queue_wc_votes(
-    ctx: Context, votes: str, allow_free_defaults: bool = False
+    ctx: Context,
+    votes: str,
+    allow_free_defaults: bool = False,
+    proposal_votes: str = "[]",
+    confirm_empty_legacy: bool = False,
 ) -> str:
-    """Pre-configure World Congress votes for the upcoming session.
+    """Select and confirm a complete ballot on the live voting page, or register before Congress.
 
     Args:
-        votes: JSON array of vote objects, e.g.
-            '[{"hash": -513644209, "option": 1, "target": 2, "votes": 5}]'
-            hash = resolution type hash (from get_world_congress)
-            option = 1 for A, 2 for B
-            target = player ID for PlayerType resolutions (from get_world_congress
-                     target list, e.g. [target=2] Portugal), or the displayed
-                     zero-based index for other kinds of target.
-            votes = max votes to allocate (will use as many as favor allows)
-        allow_free_defaults: Explicitly authorize one free vote for option A on the first
-            target of each unlisted resolution. Otherwise incomplete ballots wait for review.
+        votes: JSON array, e.g. '[{"hash":-513644209,"option":1,"target":2,"votes":1}]'.
+            Copy the hash and target from get_world_congress. Use 1 for A or 2 for B.
+            Player targets use player IDs. Other targets use the displayed zero-based index.
+            Votes is a maximum per resolution. One vote is free.
+        allow_free_defaults: Explicitly allow one free A vote on the first target
+            of each unlisted resolution. Never applies to proposals.
+        proposal_votes: JSON array with sender, target, type and signed votes
+            for each eligible proposal. Positive supports, negative opposes.
+        confirm_empty_legacy: Only after WC_LEGACY_EMPTY and verification of an
+            empty native voting page. Requires one explicit free vote per resolution.
 
-    Call this BEFORE end_turn when get_world_congress shows 0 turns until next
-    session. Registers an event handler that fires during WC processing and
-    casts your votes with the specified preferences.
-
-    On NEEDS_REVIEW check get_world_congress and supply a complete ballot.
-    Do not repeat a SUBMITTED or SUBMISSION_UNCONFIRMED ballot.
+    WC_REGISTERED only stores intent. Resume end_turn when ready. WC_VOTING_EXITED
+    verifies the page transition. Review results separately. On an uncertain
+    submission or an existing selection, stop. Never send a second ballot.
     """
     gs = _get_game(ctx)
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate keys in vote entry")
+        return obj
+
+    invalid = "Error: votes and proposal_votes must be JSON arrays with unique keys. No vote submitted."
     try:
-        vote_list = json.loads(votes)
-    except (ValueError, TypeError):
-        return "Error: votes must be a JSON array. Check get_world_congress. No vote submitted."
+        vote_list = json.loads(votes, object_pairs_hook=unique)
+        proposals = json.loads(proposal_votes, object_pairs_hook=unique)
+    except (ValueError, TypeError, RecursionError):
+        return invalid
+    if not isinstance(vote_list, list) or not isinstance(proposals, list):
+        return invalid
 
     async def _run():
         return await gs.queue_wc_votes(
-            vote_list, allow_free_defaults=allow_free_defaults
+            vote_list,
+            allow_free_defaults=allow_free_defaults,
+            proposal_votes=proposals,
+            confirm_empty_legacy=confirm_empty_legacy,
         )
 
     return await _logged(
         ctx,
         "queue_wc_votes",
-        {"votes": vote_list, "allow_free_defaults": allow_free_defaults},
+        {
+            "votes": vote_list,
+            "allow_free_defaults": allow_free_defaults,
+            "proposal_votes": proposals,
+            "confirm_empty_legacy": confirm_empty_legacy,
+        },
         _run,
     )
 

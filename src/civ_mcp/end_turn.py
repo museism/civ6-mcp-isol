@@ -10,10 +10,12 @@ from typing import TYPE_CHECKING
 
 import civ_mcp.narrate as nr
 from civ_mcp import lua as lq
+from civ_mcp import world_congress as congress
 from civ_mcp.binding import strict_mode
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
+from civ_mcp.lua.congress_ui import CONGRESS_PANELS
 from civ_mcp.lua.turn_diplomacy import (
     background_candidate,
     build_checked_end_turn,
@@ -172,6 +174,14 @@ async def _turn_guard_message(
     )
     if reason == "TURN_CHANGED" and turn is not None:
         return await _turn_changed(gs, turn, await gs.get_core_turn())
+    if reason == "DECISION" and turn is not None:
+        current, screen = await _turn_screen(gs)
+        name = screen.removeprefix("PANEL|")
+        if current == turn and name in CONGRESS_PANELS:
+            return (
+                f"Turn paused — decision screen {screen} | "
+                + await congress.handle_panel(gs, turn, name)
+            )
     if reason == "DIPLOMACY_VIEW" and turn is not None:
         outcome = await diplomacy_overview(gs.conn, close=True, expected_turn=turn)
         if outcome:
@@ -653,6 +663,10 @@ async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str |
             return status, message
     if status.startswith("PANEL|"):
         name = status.split("|", 1)[1]
+        if name in CONGRESS_PANELS and turn is not None:
+            return status, f"Turn paused — {status} | " + await congress.handle_panel(
+                gs, turn, name
+            )
         if name == "DiplomacyActionView" and turn is not None:
             outcome = await diplomacy_overview(gs.conn, close=True, expected_turn=turn)
             if outcome:
@@ -748,7 +762,13 @@ def panel_guidance(status: str) -> str:
             if zh
             else "Review get_pending_diplomacy and get_pending_trades. Answer only visible choices."
         )
-    if name in {"WorldCongressPopup", "WorldCongressBetweenTurns", "WorldCrisisPopup"}:
+    if name in CONGRESS_PANELS:
+        return (
+            "先查 get_world_congress 的页面和实际票数。仅在投票页为空且需要审阅时用 queue_wc_votes。等待页或结果页用 recover_turn，勿重复投票。"
+            if zh
+            else "Check the page and actual counts in get_world_congress. Use queue_wc_votes for an empty ballot needing review. Use recover_turn for waiting or results. Never repeat a vote."
+        )
+    if name == "WorldCrisisPopup":
         return (
             "先用 get_world_congress 核对决议。"
             if zh
@@ -908,35 +928,23 @@ async def _resolve_local_blockers(
                 "Turn paused — pre-turn popup state unavailable. No action submitted."
             )
 
-    # 2b. World Congress gate — if WC fires this turn and no handler is
-    #     registered, block end_turn and tell the agent to vote first.
-    #     The WC session opens+closes within ACTION_ENDTURN synchronously,
-    #     so we MUST register a handler BEFORE sending ACTION_ENDTURN.
+    # A future agenda can still contain last session's results. Never force
+    # defaults in order to enter Congress. Once visible the native page
+    # either consumes a registered ballot or pauses for the agent's choices.
     try:
         wc_status = await gs.get_world_congress()
-        if wc_status.turns_until_next == 0 or wc_status.is_in_session:
-            n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
-            # Skip gate when WC fires with 0 resolutions — nothing to vote on
-            if n_res == 0 and not wc_status.is_in_session:
-                log.info("WC fires this turn with 0 resolutions — auto-proceeding")
-            else:
-                handler_lines = await gs.conn.execute_write(
-                    "local p=__civmcp_wc_plan; "
-                    'print(__civmcp_wc_handler and p and p.status=="REGISTERED" and '
-                    "p.player==Game.GetLocalPlayer() and p.turn==Game.GetCurrentGameTurn() "
-                    'and "HANDLER_SET" or "NO_HANDLER"); '
-                    f'print("{lq.SENTINEL}")'
-                )
-                handler_set = any("HANDLER_SET" in l for l in handler_lines)
-                if not handler_set:
-                    return (
-                        f"World Congress fires this turn ({n_res} resolution(s), {wc_status.favor} favor). "
-                        f"Use get_world_congress() to review resolutions and targets, "
-                        f"then queue_wc_votes() to register your votes, "
-                        f"then call end_turn() again."
-                    )
-    except Exception:
-        log.debug("WC imminence check failed", exc_info=True)
+        if getattr(wc_status, "vote_status", "") == "LEGACY_ARMED":
+            return (
+                "Turn paused — WC_LEGACY_ARMED | Review get_world_congress and replace "
+                "the old handler with queue_wc_votes before submitting."
+            )
+        if wc_status.is_in_session:
+            return (
+                "Turn paused — WC_IN_SESSION | Check get_world_congress and get_turn_status. "
+                "No ordinary turn submitted."
+            )
+    except ValueError:
+        log.debug("World Congress unavailable for this ruleset", exc_info=True)
 
     # 3. Check ALL EndTurnBlocking notifications at once, auto-resolve soft
     #    blockers, and report remaining hard blockers in a single message.
@@ -1717,6 +1725,8 @@ async def _finish_turn(
                 if not popup.verified:
                     return "Turn paused — " + popup.message
                 note = "\n" + popup.message
+        if ui_turn == turn_after and panel.removeprefix("PANEL|") in CONGRESS_PANELS:
+            note += "\n" + panel + " | " + panel_guidance(panel)
         if ui_turn != turn_after:
             await asyncio.sleep(0.5)
             ui_turn, panel = await _turn_screen(gs)

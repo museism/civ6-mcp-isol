@@ -194,3 +194,37 @@ def test_coast_move_only_reports_the_matching_native_destination(
     result, _ = asyncio.run(check_move(conn, receipt, 1572873, 34, 27))
     assert "MOVE_FRAME_CHANGED" in result and "ROUTE_QUEUED" not in result
     conn.execute_write.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "x,turns,marker",
+    [
+        (39, -1, "NO_PATH"),
+        (31, 0, "Reachable this turn"),
+        (27, -3, "PATH_UNCONFIRMED"),
+        (20, 2, "NO_STEP_THIS_TURN"),
+    ],
+)
+def test_preview_always_identifies_the_exact_unit_and_target(
+    monkeypatch, x, turns, marker
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from civ_mcp.tools import map as maps
+
+    fake = AsyncMock()
+    fake.get_pathing_estimate.return_value = lq.PathingEstimate(
+        turns, 3, 3 if turns == 0 else 0, native=True
+    )
+
+    async def passthrough(ctx, name, params, fn):
+        return await fn()
+
+    monkeypatch.setattr(maps, "_get_game", lambda _: fake)
+    monkeypatch.setattr(maps, "_logged", passthrough)
+    result = asyncio.run(maps.get_pathing_estimate(None, 1572873, x, 32))
+    assert f"unit_id=1572873 target=({x},32)" in result and marker in result
+    assert ("NO_PATH" in result) == (turns == -1)
+    fake.get_pathing_estimate.assert_awaited_once_with(1572873, x, 32)
+    fake.move_unit.assert_not_awaited()

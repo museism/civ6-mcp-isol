@@ -71,7 +71,14 @@ async def get_pathing_estimate(
 
     async def _run():
         est = await gs.get_pathing_estimate(unit_id, target_x, target_y)
-        return nr.narrate_pathing_estimate(est)
+        # A planner may compare several destinations. Keep each observation
+        # attached to its unit and exact target even if the line is quoted.
+        target = f"unit_id={unit_id} target=({target_x},{target_y})"
+        report = nr.narrate_pathing_estimate(est)
+        code, sep, details = report.partition(" | ")
+        if sep and code.isupper():
+            return f"{code} | {target} | {details}"
+        return f"{target} | {report}"
 
     return await _logged(
         ctx,

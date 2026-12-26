@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from civ_mcp.lua._helpers import GAME_FINISHED, SENTINEL
-from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, TURN_POPUP_PROBE
+from civ_mcp.lua.popup import (
+    POPUP_VISIBILITY,
+    PROTECTED_POPUPS,
+    PROTECTED_VISIBLE,
+    TURN_POPUP_PROBE,
+    popup_check,
+)
 from civ_mcp.settings import simplified_chinese
 from civ_mcp.turn_panels import panel_guidance
 
@@ -82,6 +88,7 @@ class OrderWindow:
     player: int
     interrupted: str | None = None
     diplomatic_ui: bool = False
+    choosing_artifact: bool = False
 
 
 _window: ContextVar[OrderWindow | None] = ContextVar("civ6_order", default=None)
@@ -111,7 +118,7 @@ local function check()
     if not p or not ContextPtr or not UI then return end
     if gameFinished(me) then return "FINISHED" end
     local panel = turnPopup()
-    if panel then return panel .. "|" .. turn .. "|" .. me end
+    if panel and not (selectArtifact and panel=="PANEL|ChooseArtifact") then return panel .. "|" .. turn .. "|" .. me end
     if p:IsTurnActive() ~= true or UI.HasSentTurnComplete() ~= false
         or (p.CanUnreadyTurn and p:CanUnreadyTurn() ~= false) then return "INACTIVE" end
     if (UI.IsProcessingMessages and UI.IsProcessingMessages() ~= false)
@@ -126,7 +133,14 @@ print("{SENTINEL}")
 )
 
 
-async def authorize_order(gs: GameState) -> OrderWindow:
+_ARTIFACT_PROTECTION = " or ".join(
+    popup_check(n) for n in PROTECTED_POPUPS if n != "ChooseArtifact"
+)
+
+
+async def authorize_order(
+    gs: GameState, *, choosing_artifact: bool = False
+) -> OrderWindow:
     if gs._last_game_over is not None:
         raise OrderPaused("GAME OVER | No further orders.")
     if gs._unreported_advance is not None:
@@ -147,10 +161,11 @@ async def authorize_order(gs: GameState) -> OrderWindow:
     # A previous native command may still be settling. Wait only before
     # dispatch and only while the same active player is processing messages.
     busy_player = None
+    control = "local selectArtifact=" + str(choosing_artifact).lower() + "\n" + _CONTROL
     for delay in (0.0, 0.08, 0.22, 0.45):
         if delay:
             await asyncio.sleep(delay)
-        lines = await gs.conn.execute_write(_CONTROL)
+        lines = await gs.conn.execute_write(control)
         rows = [
             line.removeprefix("ORDER_CONTROL|")
             for line in lines
@@ -179,7 +194,7 @@ async def authorize_order(gs: GameState) -> OrderWindow:
             raise OrderPaused(
                 f"TURN_CHANGED | GameCore={turn}, InGame={match[1]}. Check get_game_overview."
             )
-        return OrderWindow(turn, int(match[2]))
+        return OrderWindow(turn, int(match[2]), choosing_artifact=choosing_artifact)
     panel = re.fullmatch(
         r"(PANEL\|[a-zA-Z_]+|NATURAL_WONDER)\|([0-9]{1,10})\|([0-9]{1,2})", result
     )
@@ -204,7 +219,7 @@ def guard_order(order: OrderWindow, code: str, *, ingame: bool) -> str:
     check_panels = ingame and not order.diplomatic_ui
     panel = (
         f"""
-    if naturalWonderVisible() or naturalDisasterVisible() or {PROTECTED_VISIBLE} then
+    if naturalWonderVisible() or naturalDisasterVisible() or {_ARTIFACT_PROTECTION if order.choosing_artifact else PROTECTED_VISIBLE} then
         print("CIV6_ORDER_PANEL")
         print("{SENTINEL}")
         return

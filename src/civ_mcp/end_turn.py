@@ -202,6 +202,8 @@ async def _turn_guard_message(
     if reason == "DECISION" and turn is not None:
         current, screen = await _turn_screen(gs)
         name = screen.removeprefix("PANEL|")
+        if current == turn and name == "ChooseArtifact":
+            return f"Turn paused — {screen} | " + panel_guidance(screen)
         if current == turn and name in CONGRESS_PANELS:
             return (
                 f"Turn paused — decision screen {screen} | "

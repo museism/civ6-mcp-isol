@@ -152,6 +152,7 @@ def parse_end_turn_blocking(lines: list[str]) -> list[tuple[str, str]]:
 
 
 NOTIFICATION_TOOL_MAP: dict[str, str] = {
+    "NOTIFICATION_CHOOSE_ARTIFACT_PLAYER": "get_units then unit_action(action='choose_artifact')",
     "NOTIFICATION_CHOOSE_TECH": "set_research(tech_or_civic=..., category='tech')",
     "NOTIFICATION_CHOOSE_CIVIC": "set_research(tech_or_civic=..., category='civic')",
     "NOTIFICATION_CHOOSE_CITY_PRODUCTION": "set_city_production(city_id=..., item_type=..., item_name=...)",
@@ -201,7 +202,7 @@ BLOCKING_TOOL_MAP: dict[str, str] = {
     "ENDTURN_BLOCKING_RELIGION": "Review get_religion_beliefs() before found_religion()",
     "ENDTURN_BLOCKING_BELIEF": "Review get_religion_beliefs() for a required belief",
     "ENDTURN_BLOCKING_EMERGENCY_NEEDS_ATTENTION": "Check get_world_congress() for the current emergency",
-    "ENDTURN_BLOCKING_ARTIFACT": "An artifact needs a choice. No selection submitted.",
+    "ENDTURN_BLOCKING_ARTIFACT": "Use get_units to review ARTIFACT_CHOICE before unit_action(action='choose_artifact')",
     "ENDTURN_BLOCKING_SPY_CHOOSE_DRAGNET_PRIORITY": "Check get_spies() for a dragnet decision. No priority selected.",
     "ENDTURN_BLOCKING_UNIT_PROMOTION": "Use get_unit_promotions(unit_id=...) then promote_unit()",
     "ENDTURN_BLOCKING_FILL_CIVIC_SLOT": "Use get_policies() then set_policies()",

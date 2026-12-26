@@ -116,6 +116,7 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         unit.queued_destination = None
         unit.stationary_actions = None
         unit.embarked = False
+        unit.can_excavate = False
         unit.can_upgrade = unit.needs_promotion = False
         unit.valid_improvements.clear()
         unit.nearby_goody_huts.clear()

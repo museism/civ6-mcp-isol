@@ -313,6 +313,8 @@ def narrate_units(
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
+        if u.can_excavate:
+            status += " [可发掘 excavate]" if zh else " [can excavate]"
         if u.embarked:
             status += " [已登船]" if zh else " [embarked]"
         if u.stationary_actions is not None and not u.queued_destination:
@@ -1640,22 +1642,44 @@ def narrate_gp_advisor(result: lq.GPAdvisorResult) -> str:
     class_short = (
         result.gp_class.replace("GREAT_PERSON_CLASS_", "").replace("_", " ").title()
     )
+    unit = f" id={result.unit_id}" if result.unit_id is not None else ""
     lines = [
-        f"Best activation cities for {result.gp_name} ({class_short} -> {district_short}):"
+        f"{result.gp_name} ({class_short}){unit} at ({result.gp_x},{result.gp_y}) | {district_short}"
     ]
-    if result.charges > 0:
-        lines[0] += f" [{result.charges} charge(s)]"
-    if not result.cities:
-        lines.append("  No cities with a completed matching district found.")
-        return "\n".join(lines)
-    # Sort: can_activate first, then by city_yield descending
-    ranked = sorted(result.cities, key=lambda c: (not c.can_activate, -c.city_yield))
+    if result.charges >= 0:
+        lines[0] += f" | charges={result.charges}"
+    if result.can_activate_here is True:
+        lines.append("CAN ACTIVATE HERE | Current action is enabled by the game.")
+    elif result.can_activate_here is False:
+        lines.append("NOT AVAILABLE HERE | The game currently disables this action.")
+    else:
+        lines.append("Activation availability at this location is unconfirmed.")
+    lines.extend(f"  {hint}" for hint in result.hints[:8])
+    if result.highlights:
+        lines.append(
+            "Game-highlighted tiles: "
+            + ", ".join(f"({x},{y})" for x, y in result.highlights[:30])
+        )
+    ranked = sorted(
+        result.cities,
+        key=lambda c: (
+            not c.can_activate,
+            (c.district_x, c.district_y) not in result.highlights,
+            c.distance,
+            -c.city_yield,
+        ),
+    )
     for i, c in enumerate(ranked, 1):
-        status = "CAN ACTIVATE" if c.can_activate else f"needs move (dist {c.distance})"
+        if c.can_activate:
+            status = "current position, command enabled"
+        elif (c.district_x, c.district_y) in result.highlights:
+            status = f"game-highlighted, distance {c.distance}"
+        else:
+            status = f"candidate, distance {c.distance}, verify conditions"
         yield_str = f", yield {c.city_yield}" if c.city_yield > 0 else ""
         slots_str = ""
         if c.slots_free >= 0:
-            slots_str = f", {c.slots_free}/{c.slots_total} great work slots free"
+            slots_str = f", {c.slots_free}/{c.slots_total} great work slots free across all types"
         lines.append(
             f"  {i}. {c.city_name} ({c.district_x},{c.district_y}) — {status}{yield_str}{slots_str}"
         )

@@ -10,6 +10,8 @@ This edition builds on [lmwilki/civ6-mcp](https://github.com/lmwilki/civ6-mcp). 
 
 The default server exposes 78 tools. Bound mode replaces `run_lua` with `get_session_binding`.
 
+In a bound chat, `get_session_binding` compares the Python sources at startup with the current files. `SOURCE_CHANGED` means the files changed after startup. Reconnect just that chat's MCP when idle to load the changes. The check does not claim a map.
+
 | Area | Examples |
 | --- | --- |
 | Exploration and combat | Inspect terrain and resources, locate tribal villages, move and upgrade units, estimate combat, and fight. |
@@ -183,6 +185,8 @@ The read-only `get_turn_status` compares the simulation and UI turns, reports na
 In bound mode on Windows, the server can use `Lua.log` to identify a completed load while the map is unavailable. It can also recognize the English and Simplified Chinese menu buttons. A manual prompt pauses automation without another load or restart.
 
 ## Playing tips
+
+**Great People and artifacts.** Pass the full unit ID to `get_gp_advisor(unit_index=...)` to check the individual's activation rule. The game can highlight destinations before activation is possible. Archaeologists use `unit_action` with `excavate` when available. Review `ARTIFACT_CHOICE` in `get_units` and supply exactly one `artifact_choice` with `choose_artifact`. Excavating never picks the owner.
 
 **Coordinates and exploration.** Higher Y is north and higher X is east. Odd rows are offset half a tile east. From `(9,24)` to `(9,26)` is two hexes north. Pass the original tile coordinates to movement and attack tools.
 

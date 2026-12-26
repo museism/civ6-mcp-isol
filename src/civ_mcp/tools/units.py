@@ -5,6 +5,7 @@ from typing import Any
 
 from mcp.server.mcpserver import Context
 
+from civ_mcp import archaeology
 from civ_mcp import narrate as nr
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import LuaError
@@ -42,7 +43,12 @@ async def get_units(ctx: Context) -> str:
                 raise
             except Exception:
                 log.debug("Trade routes unavailable for unit overview", exc_info=True)
-        return nr.narrate_units(units, threats, trade_status, zh=simplified_chinese())
+        result = nr.narrate_units(units, threats, trade_status, zh=simplified_chinese())
+        if any(unit.unit_type == "UNIT_ARCHAEOLOGIST" for unit in units):
+            choice = await archaeology.read_choice(gs.conn, gs.artifact_review)
+            if choice:
+                return choice + "\n" + result
+        return result
 
     return await _logged(ctx, "get_units", {}, _run, tiles=unit_tiles)
 
@@ -171,18 +177,21 @@ async def unit_action(
     target_x: int | None = None,
     target_y: int | None = None,
     improvement: str | None = None,
+    artifact_choice: str | None = None,
 ) -> str:
     """Issue a command to a unit.
 
     Args:
         unit_id: The unit's composite ID (from get_units output)
-        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion
+        action: One of: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion, excavate, choose_artifact
         target_x: Target X coordinate (required for move/attack/trade_route/teleport)
         target_y: Native tile Y, increasing northward (required for move/attack/trade_route/teleport)
         improvement: Improvement type for builders (required for improve), e.g.
             IMPROVEMENT_FARM, IMPROVEMENT_MINE, IMPROVEMENT_QUARRY,
             IMPROVEMENT_PLANTATION, IMPROVEMENT_CAMP, IMPROVEMENT_PASTURE,
             IMPROVEMENT_FISHING_BOATS, IMPROVEMENT_LUMBER_MILL
+        artifact_choice: Exact value from get_units for choose_artifact. An archaeologist
+            can use excavate on a valid site. Review the resulting choice separately.
 
     For move/attack: provide target_x and target_y.
     For trade_route: provide target_x and target_y of destination city.
@@ -190,7 +199,7 @@ async def unit_action(
     For improve: provide improvement name. Builder must be on the tile.
     For repair: repairs a pillaged improvement on the builder's current tile. No improvement name needed.
     For remove_improvement: demolishes an intact improvement on the builder's current tile (e.g. to replace a farm with a mine). Costs one charge.
-    For activate: activates a Great Person on their matching district.
+    For activate, verify the individual and the current tile with get_gp_advisor.
     For sacrifice_charges: Royal Society builder sacrifice — spends ALL builder charges to boost a district project (2% of cost per charge). Builder must be on the district tile.
     For spread_religion: spreads religion at current tile. Missionaries/Apostles only.
     For build_route: builds road/railroad on current tile. Military Engineers only. No charges used; costs 1 Iron + 1 Coal per railroad tile.
@@ -209,7 +218,15 @@ async def unit_action(
         params["improvement"] = improvement
 
     async def _run():
+        if artifact_choice is not None and action != "choose_artifact":
+            return "Error: artifact_choice is only valid for choose_artifact."
         match action.lower():
+            case "excavate":
+                return await archaeology.excavate(gs.conn, unit_id, gs.artifact_review)
+            case "choose_artifact":
+                return await archaeology.choose(
+                    gs.conn, unit_id, artifact_choice or "", gs.artifact_review
+                )
             case "move":
                 if target_x is None or target_y is None:
                     return "Error: move requires target_x and target_y"
@@ -261,7 +278,7 @@ async def unit_action(
                     return "Error: teleport requires target_x and target_y of the destination city"
                 return await gs.teleport_to_city(unit_id, target_x, target_y)
             case _:
-                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion"
+                return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion, excavate, choose_artifact"
 
     result = await _logged(ctx, "unit_action", params, _run)
     if (

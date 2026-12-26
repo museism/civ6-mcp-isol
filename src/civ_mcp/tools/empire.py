@@ -150,18 +150,17 @@ async def get_gp_advisor(ctx: Context, unit_index: int) -> str:
     """Show best cities to activate a Great Person, ranked by suitability.
 
     Args:
-        unit_index: The Great Person unit's index (from get_units output).
+        unit_index: Full unit ID from get_units. The original short index also works.
 
-    Lists all cities with the matching district (e.g., campuses for Great Scientists),
-    showing which ones the GP can activate on, distance, city yield, and great work
-    slot availability for cultural GPs.
+    Reads the individual's own requirements and the current native action.
+    Suggested tiles can have additional conditions. Verify after moving.
     """
     gs = _get_game(ctx)
 
     async def _run():
         result = await gs.get_gp_advisor(unit_index)
         if result is None:
-            return "Could not get GP advisor info. Is this a Great Person unit?"
+            return "GP_UNCONFIRMED | No individual data returned. Review the full unit ID in get_units."
         return nr.narrate_gp_advisor(result)
 
     return await _logged(ctx, "get_gp_advisor", {"unit": unit_index}, _run)

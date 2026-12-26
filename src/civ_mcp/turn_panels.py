@@ -12,6 +12,12 @@ def panel_guidance(status: str, *, zh: bool | None = None) -> str:
     if zh is None:
         zh = simplified_chinese()
     name = status.split("|")[-1]
+    if name == "ChooseArtifact":
+        return (
+            "查看 get_units 中的 ARTIFACT_CHOICE，用 unit_action 的 choose_artifact 明确选择一项。"
+            if zh
+            else "Review ARTIFACT_CHOICE in get_units. Submit one choice with unit_action(action='choose_artifact')."
+        )
     if name in LEADER_PANELS:
         return (
             "核对 get_pending_diplomacy 和 get_pending_trades，仅回答当前显示的选项。"

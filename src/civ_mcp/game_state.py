@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from civ_mcp import lua as lq
 from civ_mcp import world_congress
+from civ_mcp.archaeology import ArtifactReview
 from civ_mcp.binding import BindingError, current_scope
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.diary import DiaryIndex
@@ -78,6 +79,7 @@ class GameState:
         self.spatial: SpatialTracker | None = None
         self._last_snapshot: lq.TurnSnapshot | None = None
         self._crisis_preview: Crisis | None = None
+        self.artifact_review = ArtifactReview()
         self._reviewed_offers: dict[int, str] = {}
         self._attempted_replies: dict[int, str] = {}
         self._observed_turn: int | None = None  # last turn reported to the player
@@ -142,6 +144,7 @@ class GameState:
                     self._last_snapshot = None
                     self._observed_turn = None
                     self._crisis_preview = None
+                    self.artifact_review.clear()
                     self._reviewed_offers.clear()
                     self._attempted_replies.clear()
                     self._unreported_advance = None
@@ -2101,6 +2104,7 @@ class GameState:
         # Neither a named nor an indexed load may inherit a diplomacy wait.
         self._observed_turn = None
         self._crisis_preview = None
+        self.artifact_review.clear()
         self._reviewed_offers.clear()
         self._attempted_replies.clear()
         self._unreported_advance = None

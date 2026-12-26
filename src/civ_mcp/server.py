@@ -153,7 +153,7 @@ from civ_mcp.tools.units import (
     unit_action,
     upgrade_unit,
 )
-from civ_mcp.version import VERSION
+from civ_mcp.version import VERSION, describe_source, source_id
 from civ_mcp.web_api import (
     DISABLE_WEB_ENV,
     ENABLE_WEB_ENV,
@@ -167,6 +167,7 @@ _load_failed = runtime._load_failed
 _hang_help = runtime._hang_help
 
 log = logging.getLogger(__name__)
+_START_SOURCE = source_id()
 
 # Covers setup, diary capture, dispatch, waiting and reporting together.
 _INTERACTIVE_TURN_SECONDS = 30.0
@@ -760,7 +761,16 @@ async def _session_middleware(
         if not is_order:
             return await call_next(authorized)
         try:
-            window = await authorize_order(authorized.lifespan_context.game)
+            if (
+                name == "unit_action"
+                and isinstance(arguments, dict)
+                and arguments.get("action") == "choose_artifact"
+            ):
+                window = await authorize_order(
+                    authorized.lifespan_context.game, choosing_artifact=True
+                )
+            else:
+                window = await authorize_order(authorized.lifespan_context.game)
         except PanelBeforeOrder as exc:
             preview = await _preview_interruption(authorized.lifespan_context.game, exc)
             if not preview:
@@ -876,13 +886,18 @@ DESTRUCTIVE = ToolAnnotations(destructive_hint=True)
 
 
 async def get_session_binding(ctx: Context) -> str:
-    """Check permanent binding and recovery support without claiming or opening a game."""
+    """Check binding and compare startup and current source without accessing FireTuner."""
+    build = describe_source(_START_SOURCE, source_id())
     scope = ctx.request_context.lifespan_context.scope
     if not scope:
-        return "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。支持 recover_turn 和议会原生投票页核验。"
+        return (
+            "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。支持 recover_turn 和议会原生投票页核验。\n"
+            + build
+        )
     return (
         f"本会话已绑定 {scope.game.civ}，游戏种子 {scope.game_seed}，"
-        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。支持 recover_turn 和议会原生投票页核验。"
+        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。支持 recover_turn 和议会原生投票页核验。\n"
+        + build
     )
 
 

@@ -326,7 +326,8 @@ if not can then
     local classStr = ""
     local classHint = ""
     pcall(function()
-        local gpClass = uInfo and uInfo.GreatPersonClass or nil
+        local individual=gp and GameInfo.GreatPersonIndividuals[gp:GetIndividual()]
+        local gpClass=individual and individual.GreatPersonClassType
         if gpClass then
             classStr = " class=" .. gpClass
             if gpClass == "GREAT_PERSON_CLASS_WRITER" or gpClass == "GREAT_PERSON_CLASS_ARTIST" or gpClass == "GREAT_PERSON_CLASS_MUSICIAN" then
@@ -390,110 +391,155 @@ def parse_great_people_response(lines: list[str]) -> list[GreatPersonInfo]:
 
 
 def build_gp_advisor_query(unit_index: int) -> str:
-    """InGame context: list candidate cities for a Great Person activation.
-
-    Reports each city that has the matching district, with activation
-    eligibility, distance from GP, city yield, and great work slot info.
-    """
-    sentinel = SENTINEL
-    return f"""
-{_lua_get_unit(unit_index)}
-local uInfo = GameInfo.Units[unit:GetType()]
-if not uInfo then {_bail("ERR:UNIT_INFO_NOT_FOUND")} end
-local gpClass = ""
-pcall(function() gpClass = uInfo.GreatPersonClass end)
-if gpClass == "" then {_bail("ERR:NOT_A_GREAT_PERSON")} end
-local classToDistrict = {{
-    GREAT_PERSON_CLASS_SCIENTIST = "DISTRICT_CAMPUS",
-    GREAT_PERSON_CLASS_ENGINEER = "DISTRICT_INDUSTRIAL_ZONE",
-    GREAT_PERSON_CLASS_MERCHANT = "DISTRICT_COMMERCIAL_HUB",
-    GREAT_PERSON_CLASS_WRITER = "DISTRICT_THEATER",
-    GREAT_PERSON_CLASS_ARTIST = "DISTRICT_THEATER",
-    GREAT_PERSON_CLASS_MUSICIAN = "DISTRICT_THEATER",
-    GREAT_PERSON_CLASS_PROPHET = "DISTRICT_HOLY_SITE",
-    GREAT_PERSON_CLASS_GENERAL = "DISTRICT_ENCAMPMENT",
-    GREAT_PERSON_CLASS_ADMIRAL = "DISTRICT_HARBOR",
-}}
-local classToYield = {{
-    GREAT_PERSON_CLASS_SCIENTIST = "YIELD_SCIENCE",
-    GREAT_PERSON_CLASS_ENGINEER = "YIELD_PRODUCTION",
-    GREAT_PERSON_CLASS_MERCHANT = "YIELD_GOLD",
-    GREAT_PERSON_CLASS_WRITER = "YIELD_CULTURE",
-    GREAT_PERSON_CLASS_ARTIST = "YIELD_CULTURE",
-    GREAT_PERSON_CLASS_MUSICIAN = "YIELD_CULTURE",
-    GREAT_PERSON_CLASS_PROPHET = "YIELD_FAITH",
-    GREAT_PERSON_CLASS_GENERAL = "YIELD_PRODUCTION",
-    GREAT_PERSON_CLASS_ADMIRAL = "YIELD_GOLD",
-}}
-local targetDist = classToDistrict[gpClass]
-if not targetDist then {_bail("ERR:UNKNOWN_GP_CLASS")} end
-local charges = -1
-local gp = unit:GetGreatPerson()
-if gp then pcall(function() charges = gp:GetActionCharges() end) end
-print("GP_INFO|" .. Locale.Lookup(unit:GetName()) .. "|" .. gpClass .. "|" .. targetDist .. "|" .. unit:GetX() .. "|" .. unit:GetY() .. "|" .. charges)
-local validPlotSet = {{}}
-if gp then
+    """Resolve the exact individual first. Class districts only earn points."""
+    index = lua_int(unit_index)
+    if not 0 <= index <= 0xFFFFFFFF:
+        raise ValueError("Invalid Great Person unit ID")
+    # The original diagnostic took a low index. Support it on builds where
+    # the manager wants a full ID, but never downgrade a full ID to a slot.
+    lookup = (
+        _lua_get_unit(index)
+        if index >= 65536
+        else f"""
+local me=Game.GetLocalPlayer()
+local unit=nil
+for _,candidate in Players[me]:GetUnits():Members() do
+    if candidate:GetID()%65536=={index} then
+        if unit then {_bail("ERR:AMBIGUOUS_UNIT|Use the full ID from get_units.")} end
+        unit=candidate
+    end
+end
+if not unit then {_bail("ERR:UNIT_NOT_FOUND|Check get_units for the current ID.")} end
+"""
+    )
+    return (
+        lookup
+        + """
+local info=GameInfo.Units[unit:GetType()]
+local gp=unit:GetGreatPerson()
+local person=nil
+pcall(function()
+    if gp and (not gp.IsGreatPerson or gp:IsGreatPerson()) then
+        person=GameInfo.GreatPersonIndividuals[gp:GetIndividual()]
+    end
+end)
+local class=person and person.GreatPersonClassType
+if not class and info then
     pcall(function()
-        local plots = gp:GetActivationHighlightPlots()
-        if plots then
-            for _, pIdx in ipairs(plots) do validPlotSet[pIdx] = true end
+        for row in GameInfo.GreatPersonClasses() do
+            if row.UnitType==info.UnitType then class=row.GreatPersonClassType; break end
         end
     end)
+    if not class then
+        local suffix=string.match(info.UnitType,"^UNIT_GREAT_(%u+)$")
+        if suffix then class="GREAT_PERSON_CLASS_"..suffix end
+    end
 end
-local yieldType = classToYield[gpClass]
-local yieldIdx = -1
-if yieldType then pcall(function() yieldIdx = GameInfo.Yields[yieldType].Index end) end
-local isCultural = gpClass == "GREAT_PERSON_CLASS_WRITER" or gpClass == "GREAT_PERSON_CLASS_ARTIST" or gpClass == "GREAT_PERSON_CLASS_MUSICIAN"
-local targetDistInfo = GameInfo.Districts[targetDist]
-if not targetDistInfo then {_bail("ERR:DISTRICT_NOT_FOUND")} end
-for i, city in Players[me]:GetCities():Members() do
-    pcall(function()
-        local districts = city:GetDistricts()
-        if districts:HasDistrict(targetDistInfo.Index, true) then
-            local dObj = districts:GetDistrict(targetDistInfo.Index)
-            if dObj then
-                local dx, dy = dObj:GetX(), dObj:GetY()
-                local pPlot = Map.GetPlot(dx, dy)
-                local plotIdx = pPlot:GetIndex()
-                local canAct = validPlotSet[plotIdx] == true
-                local dist = Map.GetPlotDistance(unit:GetX(), unit:GetY(), dx, dy)
-                local cityYield = 0
-                if yieldIdx >= 0 then
-                    pcall(function() cityYield = city:GetYield(yieldIdx) end)
+if not class or class=="" then
+    print("ERR:NOT_A_GREAT_PERSON|No Great Person class matched this unit.")
+    print("{SENTINEL}");return
+end
+local function clean(value)
+    return tostring(value or ""):gsub("[|%c]"," ")
+end
+local x,y=unit:GetX(),unit:GetY()
+local charges=-1
+pcall(function() charges=gp:GetActionCharges() or -1 end)
+local district=person and person.ActionRequiresCompletedDistrictType
+local wonder=person and (person.ActionRequiresIncompleteWonder==true or person.ActionRequiresIncompleteWonder==1)
+local target=wonder and "INCOMPLETE_WONDER" or district or "INDIVIDUAL_RULES"
+local name=clean(Locale.Lookup(unit:GetName()))
+print(table.concat({"GP_INFO",name,class,target,x,y,charges,unit:GetID()},"|"))
+local canHere=false
+pcall(function()
+    local ok,reasons
+    if class=="GREAT_PERSON_CLASS_PROPHET" then
+        local params={[UnitOperationTypes.PARAM_X]=x,[UnitOperationTypes.PARAM_Y]=y}
+        ok,reasons=UnitManager.CanStartOperation(unit,GameInfo.UnitOperations["UNITOPERATION_FOUND_RELIGION"].Hash,nil,params,true)
+    else
+        local command=GameInfo.UnitCommands["UNITCOMMAND_ACTIVATE_GREAT_PERSON"]
+        ok,reasons=UnitManager.CanStartCommand(unit,command.Hash,nil,true)
+    end
+    if type(ok)=="boolean" then
+        canHere=ok
+        print("GP_CURRENT|"..tostring(ok))
+    end
+    if not ok and type(reasons)=="table" then
+        for _,group in pairs(reasons) do
+            if type(group)=="table" then
+                for _,reason in pairs(group) do
+                    if type(reason)=="string" and reason~="" then print("GP_HINT|"..clean(reason)) end
                 end
-                local slotsFree = -1
-                local slotsTotal = -1
-                if isCultural then
-                    pcall(function()
-                        local bldgs = city:GetBuildings()
-                        local free = 0
-                        local total = 0
-                        for bld in GameInfo.Buildings() do
-                            if bldgs:HasBuilding(bld.Index) then
-                                for s = 0, 5 do
-                                    local ok2, gwType = pcall(function() return bldgs:GetGreatWorkSlotType(bld.Index, s) end)
-                                    if ok2 and gwType and gwType >= 0 then
-                                        total = total + 1
-                                        local ok3, gw = pcall(function() return bldgs:GetGreatWorkInSlot(bld.Index, s) end)
-                                        if not ok3 or not gw or gw < 0 then
-                                            free = free + 1
-                                        end
-                                    end
-                                end
-                            end
+            end
+        end
+    end
+end)
+if person and person.ActionEffectTextOverride and person.ActionEffectTextOverride~="" then
+    pcall(function() print("GP_HINT|"..clean(Locale.Lookup(person.ActionEffectTextOverride))) end)
+end
+local highlighted={}
+pcall(function()
+    local vis=PlayersVisibility[me]
+    for _,id in ipairs(gp:GetActivationHighlightPlots() or {}) do
+        if vis:IsRevealed(id) and not highlighted[id] then
+            local plot=Map.GetPlotByIndex(id)
+            if plot then
+                highlighted[id]=true
+                print("GP_PLOT|"..plot:GetX().."|"..plot:GetY())
+            end
+        end
+    end
+end)
+local yields={SCIENTIST="SCIENCE",ENGINEER="PRODUCTION",MERCHANT="GOLD",WRITER="CULTURE",
+    ARTIST="CULTURE",MUSICIAN="CULTURE",PROPHET="FAITH",GENERAL="PRODUCTION",ADMIRAL="GOLD"}
+local metric=yields[class:gsub("^GREAT_PERSON_CLASS_","")]
+local cultural=metric=="CULTURE"
+for _,city in Players[me]:GetCities():Members() do
+    local function report(dx,dy)
+        local d=Map.GetPlotDistance(x,y,dx,dy)
+        local yield=0
+        if metric then
+            pcall(function() yield=city:GetYield(GameInfo.Yields["YIELD_"..metric].Index) or 0 end)
+        end
+        local available,total=-1,-1
+        if cultural then
+            pcall(function()
+                local b=city:GetBuildings()
+                local used,count=0,0
+                for row in GameInfo.Buildings() do
+                    if b:HasBuilding(row.Index) then
+                        for slot=0,b:GetNumGreatWorkSlots(row.Index)-1 do
+                            count=count+1
+                            local work=b:GetGreatWorkInSlot(row.Index,slot)
+                            if work and work>=0 then used=used+1 end
                         end
-                        slotsFree = free
-                        slotsTotal = total
-                    end)
+                    end
                 end
-                local cn = (Locale.Lookup(city:GetName()):gsub("|", "/"))
-                print("GP_CITY|" .. cn .. "|" .. city:GetID() .. "|" .. dx .. "|" .. dy .. "|" .. tostring(canAct) .. "|" .. dist .. "|" .. cityYield .. "|" .. slotsFree .. "|" .. slotsTotal)
+                available,total=count-used,count
+            end)
+        end
+        local active=dx==x and dy==y and canHere
+        print(table.concat({"GP_CITY",clean(Locale.Lookup(city:GetName())),city:GetID(),
+            dx,dy,tostring(active),d,yield,available,total},"|"))
+    end
+    pcall(function()
+        if not wonder and (district=="DISTRICT_CITY_CENTER" or (not district and cultural)) then
+            report(city:GetX(),city:GetY())
+        elseif district and not wonder then
+            for _,obj in city:GetDistricts():Members() do
+                local row=GameInfo.Districts[obj:GetType()]
+                local plot=Map.GetPlot(obj:GetX(),obj:GetY())
+                if row and (row.DistrictType==district or (plot and highlighted[plot:GetIndex()]))
+                   and (not obj.IsComplete or obj:IsComplete()) and not obj:IsPillaged() then
+                    report(obj:GetX(),obj:GetY())
+                end
             end
         end
     end)
 end
-print("{sentinel}")
-"""
+print("{SENTINEL}")
+""".replace("{SENTINEL}", SENTINEL)
+    )
 
 
 def parse_gp_advisor_response(lines: list[str]) -> GPAdvisorResult | None:
@@ -505,8 +551,13 @@ def parse_gp_advisor_response(lines: list[str]) -> GPAdvisorResult | None:
     gp_y = 0
     charges = -1
     cities: list[GPAdvisorCity] = []
-
+    uid = None
+    current = None
+    hints = []
+    highlights = []
     for line in lines:
+        if line.startswith("ERR:"):
+            raise ValueError(line[4:])
         if line.startswith("GP_INFO|"):
             parts = line.split("|")
             if len(parts) >= 7:
@@ -516,6 +567,17 @@ def parse_gp_advisor_response(lines: list[str]) -> GPAdvisorResult | None:
                 gp_x = int(parts[4])
                 gp_y = int(parts[5])
                 charges = int(parts[6])
+                if len(parts) > 7:
+                    uid = int(parts[7])
+        elif line in {"GP_CURRENT|true", "GP_CURRENT|false"}:
+            current = line == "GP_CURRENT|true"
+        elif line.startswith("GP_PLOT|"):
+            _, x, y = line.split("|")
+            highlights.append((int(x), int(y)))
+        elif line.startswith("GP_HINT|"):
+            hint = line.split("|", 1)[1]
+            if hint and hint not in hints:
+                hints.append(hint)
         elif line.startswith("GP_CITY|"):
             parts = line.split("|")
             if len(parts) >= 10:
@@ -546,4 +608,8 @@ def parse_gp_advisor_response(lines: list[str]) -> GPAdvisorResult | None:
         gp_y=gp_y,
         charges=charges,
         cities=cities,
+        unit_id=uid,
+        can_activate_here=current,
+        hints=hints,
+        highlights=highlights,
     )

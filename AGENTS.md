@@ -190,7 +190,9 @@ Read the current in-place options in `get_units`. Embarked units can have differ
 | `build_route` | Build road/railroad | Military Engineers only; on current tile; no charges used |
 | `trade_route` | Start route | Traders; target_x/y of destination city |
 | `teleport` | Move idle trader | Traders only; target_x/y of city |
-| `activate` | Use Great Person | Must be on completed matching district |
+| `activate` | Use Great Person | Verify the individual and current location with `get_gp_advisor` |
+| `excavate` | Excavate with an archaeologist | Requires the current tile to offer `excavate` |
+| `choose_artifact` | Select the player associated with the artifact | Use the exact `artifact_choice` from `get_units` once |
 | `spread_religion` | Spread religion | Missionaries/Apostles |
 
 Common improvements: `IMPROVEMENT_FARM`, `IMPROVEMENT_MINE`, `IMPROVEMENT_QUARRY`, `IMPROVEMENT_PLANTATION`, `IMPROVEMENT_PASTURE`, `IMPROVEMENT_CAMP`, `IMPROVEMENT_FISHING_BOATS`, `IMPROVEMENT_LUMBER_MILL`
@@ -310,7 +312,7 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 - `patronize_great_person(individual_id)` — buy instantly with gold or faith
 - `reject_great_person(individual_id)` — pass, advance to next candidate in that class
 - Rivals will recruit what you pass on — recruiting quickly tends to be worth it
-- Once recruited, move the GP to its matching completed district; `unit_action(action='activate')`
+- Once recruited, use `get_gp_advisor(unit_index=...)` with the full unit ID. Check the individual's conditions and the native command. A district earning points for a class can differ from the required tile. A highlighted destination is a candidate. Use `unit_action(action='activate')` only when the current tile permits it.
 - If activation fails, the error message includes the requirements (district type, buildings needed)
 - Don't delete GPs — they show 0 builder charges but that's a different system; they're not consumed until activated
 

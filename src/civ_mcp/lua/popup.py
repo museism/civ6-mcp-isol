@@ -18,6 +18,7 @@ PROTECTED_POPUPS = {
     "GenericPopup": "FakePopups",
     "PopupDialog": "FakePopups",
     "qd_dealpopup": "Screens",
+    "ChooseArtifact": "FakePopups",
 }
 NOTICE_POPUPS = {
     "TechCivicCompletedPopup": "WorldPopups",

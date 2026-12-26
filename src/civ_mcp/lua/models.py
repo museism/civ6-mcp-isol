@@ -232,6 +232,7 @@ class UnitInfo:
     queued_destination: str | None = None
     stationary_actions: list[str] | None = None
     embarked: bool = False
+    can_excavate: bool = False
 
 
 @dataclass
@@ -1129,6 +1130,10 @@ class GPAdvisorResult:
     gp_y: int
     charges: int
     cities: list[GPAdvisorCity]
+    unit_id: int | None = None
+    can_activate_here: bool | None = None
+    hints: list[str] = field(default_factory=list)
+    highlights: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass

@@ -225,7 +225,14 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #meList > 0 then validImps = table.concat(meList, ";") end
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u))
+        local excavate=""
+        if ut=="UNIT_ARCHAEOLOGIST" then
+            pcall(function()
+                local op=GameInfo.UnitOperations["UNITOPERATION_EXCAVATE"]
+                if op and UnitManager.CanStartOperation(u,op.Hash,nil,false,false)==true then excavate="EXCAVATE" end
+            end)
+        end
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate)
     end
 end
 if Game.GetCurrentGameTurn then
@@ -956,6 +963,7 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 if len(parts) > 20
                 else None,
                 embarked=len(parts) > 21 and parts[21] == "EMBARKED",
+                can_excavate=len(parts) > 22 and parts[22] == "EXCAVATE",
                 queued_destination=parts[19]
                 if len(parts) > 19 and re.fullmatch(r"\d+,\d+", parts[19])
                 else None,

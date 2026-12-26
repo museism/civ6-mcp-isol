@@ -501,3 +501,61 @@ def test_agenda_review_is_single_use_and_requires_readback(unit_turn, slow):
     else:
         assert result is None
     assert vm.eval("viewed==1 and submissions==0")
+
+
+@pytest.mark.parametrize(
+    "change,expected,signal",
+    [
+        ("canEnd=false;first=0", "TURN_PROCESSING", "canEnd=false"),
+        ("first=101;dismissed=true", "TURN_PROCESSING", "probe=STALE_BLOCKER"),
+        ("first=101;ready=nil", "TURN_PROCESSING", "blocker=BLOCKED"),
+        (
+            "first=0;Players[0].CanUnreadyTurn=function()return true end",
+            "TURN_PROCESSING",
+            "unready=true",
+        ),
+        (
+            "first=0;NotificationManager.GetFirstEndTurnBlocking=nil",
+            "TURN_PROCESSING",
+            "probe=BLOCKER_INDEX",
+        ),
+        ("first=0;sent=true", "TURN_PROCESSING", "IN_FLIGHT"),
+        ("first=0", "TURN_RECHECK", "canEnd=true"),
+        ("first=101", "TURN_RECHECK", "ready_unit_id=11"),
+        (
+            'ContextPtr.LookUpControl=function(_,p)if p=="/InGame/DiplomacyActionView" then return {IsHidden=function()return false end}end end',
+            "PANEL|DiplomacyActionView",
+            "get_pending_diplomacy",
+        ),
+    ],
+)
+def test_t233_uncertain_receipt_preserves_orders_and_reports_flags(
+    unit_turn, change, expected, signal
+):
+    vm, run = unit_turn
+    vm.execute("turn=233;" + change)
+    game = GameState(AsyncMock())
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 233
+    game._turn_acknowledged = True
+    game.get_core_turn = AsyncMock(return_value=233)
+    game.conn.execute_write.side_effect = run
+    game.dismiss_popup = AsyncMock()
+    msg = asyncio.run(end_turn._follow_pending(game, 233, "UNKNOWN"))
+    assert expected in msg and signal in msg and "LUA_REPLIED(233)" in msg, msg
+    assert game._pending_end_turn and game._pending_end_turn_from == 233
+    assert "dismiss_popup" not in msg
+    assert vm.eval("submissions==0 and commands==0")
+    game.dismiss_popup.assert_not_awaited()
+    game.conn.execute_write.assert_awaited_once()
+
+
+def test_late_advance_does_not_need_a_second_ui_probe(unit_turn):
+    vm, _ = unit_turn
+    game = GameState(AsyncMock())
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 233
+    game.get_core_turn = AsyncMock(side_effect=[233, None, 233, 234])
+    assert asyncio.run(end_turn._follow_pending(game, 233, "UNKNOWN")) == 234
+    assert game._pending_end_turn and vm.eval("submissions==0 and commands==0")
+    game.conn.execute_write.assert_not_awaited()

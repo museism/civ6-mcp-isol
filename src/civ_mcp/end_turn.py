@@ -325,11 +325,9 @@ def _processing_message(status: str) -> str:
     )
     if status == "UNKNOWN":
         prompt = (
-            "无法确认行动权。请核对 get_game_overview 并检查一次 dismiss_popup。"
-            "仍不明确时请用户确认画面，不要循环提交。"
+            "请用 get_turn_status 核对原结算。勿清空移动队列、重发或关闭未经确认的弹窗。"
             if simplified_chinese()
-            else "Control is unconfirmed. Check get_game_overview and dismiss_popup once. "
-            "If still unclear, ask the player what is visible. Do not loop."
+            else "Check get_turn_status. Preserve existing orders. No resubmission or unverified dismissal."
         )
     return f"Turn paused — TURN_PROCESSING | {status} | {prompt}"
 
@@ -459,12 +457,10 @@ async def _preflight(gs: GameState, turn_at_entry: int) -> _Preflight | str:
         if decision:
             return decision
         if not auto_recover_enabled():
-            current = await gs.get_core_turn()
-            if current is not None and current > turn_at_entry:
-                return await _finish_turn(
-                    gs, turn_at_entry, current, gs._last_snapshot, []
-                )
-            return _processing_message(status)
+            current = await _follow_pending(gs, turn_at_entry, status)
+            if isinstance(current, str):
+                return current
+            return await _finish_turn(gs, turn_at_entry, current, gs._last_snapshot, [])
     else:
         # After a server restart the in-memory pending flag is gone. Verify
         # control before resolving any units, policies or popups, too.
@@ -538,6 +534,36 @@ async def _submit_once(
     return "TURN_CHECK_REQUIRED | Ambiguous submission receipt. Check get_turn_status. Do not resubmit."
 
 
+async def _follow_pending(gs: GameState, turn: int, status: str) -> int | str:
+    """Give late AI processing time without driving the UI or changing orders."""
+    delays = (0.0, 0.4, 0.8, 1.2, 1.6) if status == "UNKNOWN" else (0.0,)
+    for delay in delays:
+        if delay:
+            await asyncio.sleep(delay)
+        current = await gs.get_core_turn()
+        if current is not None and current > turn:
+            return current
+        if current is not None and current < turn:
+            break
+    if status != "UNKNOWN" and (current is None or current == turn):
+        return _processing_message(status)
+    # Only one final InGame sample, paired with a fresh simulation turn.
+    # A single local sample never clears a request or authorizes a resend.
+    try:
+        reading = await inspect_turn(gs)
+    except (OSError, EOFError, LuaError):
+        return f"{_processing_message(status)} | GameCore={current}, InGame=unavailable, MCP={request_state(gs)}"
+    if reading.core is not None and reading.core > turn:
+        return reading.core
+    if (
+        reading.native == "UNKNOWN"
+        and reading.core == turn
+        and reading.ui in (None, turn)
+    ):
+        return f"{_processing_message(status)} | {reading.details}"
+    return await describe_turn_status(gs, reading)
+
+
 async def _wait_for_result(gs: GameState, turn: int) -> int | str:
     """Only poll GameCore during initial AI processing. Never issue an action."""
     for _ in range(8):
@@ -564,12 +590,7 @@ async def _wait_for_result(gs: GameState, turn: int) -> int | str:
     status, decision = await _pending_decision(gs, current)
     if decision:
         return decision
-    observed = await gs.get_core_turn()
-    return (
-        observed
-        if observed is not None and observed > turn
-        else _processing_message(status)
-    )
+    return await _follow_pending(gs, turn, status)
 
 
 # Preserve the upstream batch runner's backoff. Interactive clients exit

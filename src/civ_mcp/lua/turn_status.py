@@ -59,29 +59,40 @@ def build_turn_status_query() -> str:
         + CHECK_UNIT_ORDERS
         + NATIVE_BLOCKER
         + """
+local observedTurn,stage,flags="?","IDENTITY",""
+local function flag(v)
+    if v==true then return "true" elseif v==false then return "false" end
+    return "?"
+end
 local function snapshot()
     local turn, me = Game.GetCurrentGameTurn(), Game.GetLocalPlayer()
     if type(turn) ~= "number" or type(me) ~= "number" or me < 0 then return end
+    observedTurn=tostring(turn)
+    stage="SCREEN"
     local panel = turnPopup()
     if panel then return tostring(turn) .. "|" .. panel end
     local player = Players[me]
     if not player then return end
+    stage="CONTROL_FLAGS"
     local active = player:IsTurnActive()
     local sent = UI.HasSentTurnComplete()
     local unready = player:CanUnreadyTurn()
     local processing = UI.IsProcessingMessages()
     local busy = UI.IsGameCoreBusy()
     local canEnd = UI.CanEndTurn()
+    flags="|"..table.concat({flag(active),flag(sent),flag(unready),flag(processing),flag(busy),flag(canEnd)},"|")
     if type(active) ~= "boolean" or type(sent) ~= "boolean"
         or type(unready) ~= "boolean" or type(processing) ~= "boolean"
         or type(busy) ~= "boolean" or type(canEnd) ~= "boolean" then return end
 
+    stage="BLOCKER_INDEX"
     local first = NotificationManager.GetFirstEndTurnBlocking(me)
     local none = EndTurnBlockingTypes.NO_ENDTURN_BLOCKING
     if type(first) ~= "number" or type(none) ~= "number" then return end
     local blocker = "NONE"
     if first ~= none then
         -- A stale blocker ID alone does not establish a local decision.
+        stage="STALE_BLOCKER"
         local note = NotificationManager.FindEndTurnBlocking(first, me)
         if not note or note:IsDismissed() ~= false
             or note:GetEndTurnBlocking() ~= first then return end
@@ -101,12 +112,13 @@ local function snapshot()
             end)
         end
     end
+    stage="FRAME_CHANGED"
     if Game.GetCurrentGameTurn() ~= turn or Game.GetLocalPlayer() ~= me then return end
     return table.concat({turn, tostring(active), tostring(sent), tostring(unready),
         tostring(processing), tostring(busy), tostring(canEnd), blocker}, "|")
 end
 local ok, row = pcall(snapshot)
-print("TURN_STATUS|" .. (ok and row or "UNKNOWN"))
+print("TURN_STATUS|" .. (ok and row or (observedTurn.."|UNCERTAIN|"..stage..flags)))
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
     )

@@ -66,8 +66,24 @@ async def inspect_turn(gs: GameState) -> TurnReading:
         else "UNKNOWN"
     )
     details = f"GameCore={core}, InGame={ui}, MCP={request_state(gs)}"
-    if len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
-        details += f", active={row[2]}, sent={row[3]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
+    if (
+        len(row) in (4, 10)
+        and row[2] == "UNCERTAIN"
+        and row[3]
+        in {
+            "IDENTITY",
+            "SCREEN",
+            "CONTROL_FLAGS",
+            "BLOCKER_INDEX",
+            "STALE_BLOCKER",
+            "FRAME_CHANGED",
+        }
+    ):
+        details += f", probe={row[3]}"
+        if len(row) == 10 and all(v in {"true", "false", "?"} for v in row[4:]):
+            details += f", active={row[4]}, sent={row[5]}, unready={row[6]}, processing={row[7]}, busy={row[8]}, canEnd={row[9]}"
+    elif len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
+        details += f", active={row[2]}, sent={row[3]}, unready={row[4]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
         if row[-1] in {"NONE", "BLOCKED", "UNITS"}:
             details += f", blocker={row[-1]}"
     if ui == core and status == "UNITS":
@@ -180,9 +196,9 @@ async def describe_turn_status(
     else:
         code = "TURN_UNCONFIRMED"
         hint = (
-            "先检查 get_game_overview 和 dismiss_popup。仍不明确时请用户确认画面，不要循环提交。"
+            "状态未确认。保留原请求和单位路线。没有已确认的弹窗，不要关闭窗口或再次提交。"
             if zh
-            else "Check get_game_overview and dismiss_popup once. If unclear, ask the player. Do not loop."
+            else "Control remains uncertain. Preserve the pending request and unit orders. Do not dismiss a screen or submit again."
         )
     if code in {"LOCAL_CONTROL", "UNITS_NEED_ORDERS"} and reading.blocker:
         if reading.blocker == "ENDTURN_BLOCKING_PRODUCTION":

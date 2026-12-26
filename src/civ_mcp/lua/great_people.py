@@ -291,7 +291,7 @@ if not can then
                 for _, s in pairs(v) do
                     if type(s) == "string" and s ~= "" then
                         -- Strip icon codes like [ICON_GreatWork_Artifact]
-                        local clean = s:gsub("%[ICON_[^%]]*%]", ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+                        local clean = s:gsub("%[ICON_[^%]]*%]", ""):gsub("[ \\t\\n\\r]+", " "):match("^ *(.-) *$")
                         if clean and clean ~= "" then
                             table.insert(requirements, clean)
                         end

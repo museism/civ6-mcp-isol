@@ -122,3 +122,41 @@ def test_incomplete_buttons_are_not_a_notice(game):
     game.script("choice=true;mixed=true")
     assert "UNCONFIRMED" in asyncio.run(crisis.inspect_crisis(game.gs))
     game.check("handled==0")
+
+
+def test_t187_localized_titles_never_flow_back_into_lua(game):
+    game.script(
+        'title="进行中的竞赛|汉谟拉比强迫伊斯坦布尔改信拜火教。\\n目标城市：伊斯坦布尔"'
+    )
+    native = game.execute_in_state
+    calls = []
+
+    async def transport(idx, code, **kw):
+        calls.append(code)
+        rows = await native(idx, code, **kw)
+        return [s.replace("伊斯坦布尔", "伊斯� �布尔") for s in rows]
+
+    game.execute_in_state = transport
+    t = inspect(game)
+    assert "WORLD_CRISIS_CLOSED" in asyncio.run(
+        crisis.respond(game.gs, t, "acknowledge")
+    )
+    assert not any(
+        "伊斯" in s or "汉谟拉比" in s or "�" in s or "%c" in s for s in calls
+    )
+    game.check("handled==1 and not env.WorldCrisisPopup.__civmcp_crisis_review")
+
+
+def test_raw_labels_not_lossy_sanitized_keys(game):
+    game.script('title="巴比伦|伊斯坦布尔"')
+    t = inspect(game)
+    game.script('title="巴比伦 伊斯坦布尔"')
+    assert "CONTENT_CHANGED" in asyncio.run(crisis.respond(game.gs, t, "acknowledge"))
+    game.check("handled==0")
+
+
+def test_new_native_context_cannot_answer_with_old_receipt(game):
+    t = inspect(game)
+    game.script("env.WorldCrisisPopup.__civmcp_crisis_review=nil")
+    assert "EXPIRED" in asyncio.run(crisis.respond(game.gs, t, "acknowledge"))
+    game.check("handled==0")

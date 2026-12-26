@@ -488,7 +488,7 @@ if not canUpgrade then
             if type(v) == "table" then
                 for _, reason in pairs(v) do
                     if type(reason) == "string" then
-                        local clean = reason:gsub("%[ICON_[^%]]*%]", ""):gsub("%s+", " ")
+                        local clean = reason:gsub("%[ICON_[^%]]*%]", ""):gsub("[ \\t\\n\\r]+", " ")
                         reasons = reasons .. (reasons ~= "" and "; " or "") .. clean
                     end
                 end
@@ -532,7 +532,7 @@ if not canUpgrade then
             if type(v) == "table" then
                 for _, reason in pairs(v) do
                     if type(reason) == "string" then
-                        local clean = reason:gsub("%[ICON_[^%]]*%]", ""):gsub("%s+", " ")
+                        local clean = reason:gsub("%[ICON_[^%]]*%]", ""):gsub("[ \\t\\n\\r]+", " ")
                         detail = detail .. " | " .. clean
                     end
                 end

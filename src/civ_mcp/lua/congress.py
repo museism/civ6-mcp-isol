@@ -33,7 +33,7 @@ for i = 0, math.min(maxVotes,1000)-1 do
 end
 print(table.concat({"WC_STATUS",tostring(inSession),turnsLeft,favor,maxVotes,table.concat(costList,",")},"|"))
 local function clean(s)
-    return (tostring(s or ""):gsub("[|~%c]", " "))
+    return (tostring(s or ""):gsub("[|~%z\\001-\\031]", " "))
 end
 local function label(s)
     if s==nil then return "" end

@@ -39,15 +39,23 @@ class Crisis:
     ticket: str
     turn: int
     index: int
-    key: str
     mode: str
 
 
-def _script(turn: int, preview: Crisis | None = None, action: str = "") -> str:
+def _script(
+    turn: int, ticket: str, preview: Crisis | None = None, action: str = ""
+) -> str:
     """Re-read the visible controls in the same frame as the callback."""
-    body = """
+    body = f"""
     if __civmcp_crisis_done==key then return "ALREADY_SENT" end
-    return "PAGE|"..key
+    -- Keep the exact raw fields here, never compare their display encoding
+    -- after transport. Only the single-use ASCII ticket crosses back.
+    __civmcp_crisis_review={{ticket={lua_str(ticket)},key=key}}
+    local shown={{turn,me,mode}}
+    for _,field in ipairs(fields) do
+        shown[#shown+1]=(field:gsub("[|%z\\001-\\031]"," "))
+    end
+    return "PAGE|"..table.concat(shown,"|")
 """
     if preview is not None:
         mode, button, handler = {
@@ -56,7 +64,10 @@ def _script(turn: int, preview: Crisis | None = None, action: str = "") -> str:
             "reject": ("CHOICE", "RejectButton", "OnRejectClicked"),
         }[action]
         body = f"""
-    if key~={lua_str(preview.key)} or mode~="{mode}" then return "CHANGED" end
+    local seen=__civmcp_crisis_review
+    if not seen or seen.ticket~={lua_str(preview.ticket)} then return "EXPIRED" end
+    __civmcp_crisis_review=nil
+    if key~=seen.key or mode~="{mode}" then return "CONTENT_CHANGED" end
     if __civmcp_crisis_done==key then return "ALREADY_SENT" end
     if not GameConfiguration or GameConfiguration.IsPaused()~=false
         or GameConfiguration.IsNetworkMultiplayer()~=false or GameConfiguration.IsHotseat()~=false
@@ -73,7 +84,7 @@ local function describe(control)
     if not control or control:IsHidden() then return "" end
     local text=control:GetText()
     if type(text)~="string" then return "" end
-    return (text:gsub("[|%c]"," "):gsub("%s+"," "))
+    return text
 end
 local function inspectCrisis()
     local turn,me=Game.GetCurrentGameTurn(),Game.GetLocalPlayer()
@@ -93,7 +104,10 @@ local function inspectCrisis()
     local duration,goal=describe(Controls.CrisisDuration),describe(Controls.CrisisTrinketTitle)
     if title=="" and summary=="" then return "CHANGED" end
     if mode=="CHOICE" and summary=="" and target=="" and city=="" then return "CHANGED" end
-    local key=table.concat({{turn,me,mode,title,summary,target,city,duration,goal}},"|")
+    local fields={{title,summary,target,city,duration,goal}}
+    local parts={{turn,me,mode}}
+    for _,field in ipairs(fields) do parts[#parts+1]=#field..":"..field end
+    local key=table.concat(parts,"|")
     if Game.GetLocalPlayer()~=me or Game.GetCurrentGameTurn()~=turn then return "CHANGED" end
     {body}
 end
@@ -133,7 +147,8 @@ async def inspect_crisis(gs: GameState) -> str:
     index = _index(gs)
     if index is None or await gs.get_core_turn() != turn:
         return CHANGED
-    result = await _call(gs, index, _script(turn))
+    ticket = uuid4().hex
+    result = await _call(gs, index, _script(turn, ticket))
     if result in {"CLOSING", "ALREADY_SENT"}:
         return HOLD
     key = result.removeprefix("PAGE|")
@@ -147,7 +162,7 @@ async def inspect_crisis(gs: GameState) -> str:
     ):
         return f"CRISIS_UNCONFIRMED | Turn {turn}, page={result.split('|')[0]}. No response issued."
     mode = fields[2]
-    preview = Crisis(uuid4().hex, turn, index, key, mode)
+    preview = Crisis(ticket, turn, index, mode)
     gs._crisis_preview = preview
     hint = (
         "Only the native OK button is available. Use crisis_action=acknowledge to mark this incident seen."
@@ -164,7 +179,7 @@ async def inspect_crisis(gs: GameState) -> str:
 async def respond(gs: GameState, ticket: str, action: str) -> str:
     p = gs._crisis_preview
     if p is None or p.ticket != ticket:
-        return CHANGED
+        return CHANGED + " reason=TICKET"
     permitted = {"NOTICE": {"acknowledge"}, "CHOICE": {"join", "reject"}}
     if action not in permitted[p.mode]:
         return "Error: This action is unavailable on the reviewed crisis screen. No response issued."
@@ -175,10 +190,10 @@ async def respond(gs: GameState, ticket: str, action: str) -> str:
         or await _page(gs) != (p.turn, PANEL)
         or _index(gs) != p.index
     ):
-        return CHANGED
-    reply = await _call(gs, p.index, _script(p.turn, p, action))
-    if reply in {"CHANGED", "NOT_READY"}:
-        return CHANGED
+        return CHANGED + " reason=PAGE_OR_TURN"
+    reply = await _call(gs, p.index, _script(p.turn, p.ticket, p, action))
+    if reply in {"CHANGED", "NOT_READY", "EXPIRED", "CONTENT_CHANGED"}:
+        return CHANGED + f" reason={reply}"
     if reply != "REQUESTED":
         return HOLD
     for delay in (0.1, 0.25, 0.55, 1.0, 1.5):

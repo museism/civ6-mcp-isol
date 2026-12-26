@@ -3,7 +3,7 @@
 Wraps tuner_client.py into a stateful connection manager with:
 - Lua state index discovery (GameCore_Tuner, InGame)
 - asyncio lock for serializing commands
-- Sentinel-based multi-line response collection
+- Request-tagged, sentinel-terminated replies without fixed drain sleeps
 - Output prefix parsing (O\x00<context>: <value>)
 - Reconnection on connection loss
 """
@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from civ_mcp import binding, load_screen, tuner_client
 from civ_mcp.binding import BindingError, GameKey, SaveScope
 from civ_mcp.lua._helpers import SENTINEL, lua_str
+from civ_mcp.orders import OrderPaused, current_order, guard_order
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +48,19 @@ print("{SENTINEL}")
 """
 _ALLOWED = "CIV6_BIND_OK"
 _DENIED = "CIV6_BIND_DENIED"
+
+
+def _tagged_lua(code: str, marker: str) -> str:
+    """Tag only this chunk's prints, including the binding guard and early exits.
+
+    Do not replace strings in the caller's code or override the VM's global
+    print. A game callback can print on the same channel, even on a later turn.
+    """
+    return (
+        "local __civmcp_emit = print\n"
+        f'local function print(value, ...) __civmcp_emit("{marker}" .. tostring(value), ...) end\n'
+        + code
+    )
 
 
 def _guarded_lua(game: GameKey, code: str) -> str:
@@ -268,9 +283,9 @@ class GameConnection:
         lua_code: str,
         timeout: float = 5.0,
         *,
-        retry_on_disconnect: bool = True,
+        retry_on_disconnect: bool = False,
     ) -> list[str]:
-        """Execute Lua in an arbitrary state index. Returns parsed output lines."""
+        """Execute in a specific VM. Only opt into retries for read-only probes."""
         return await self._execute_and_collect(
             state_index, lua_code, timeout, retry_on_disconnect=retry_on_disconnect
         )
@@ -281,7 +296,7 @@ class GameConnection:
         lua_code: str,
         timeout: float,
         *,
-        retry_on_disconnect: bool = True,
+        retry_on_disconnect: bool = False,
     ) -> list[str]:
         """Serialize state discovery, identity checks and the actual command."""
         async with self._request_lock():
@@ -292,7 +307,15 @@ class GameConnection:
             scope = self.bound_scope
             if scope is None and binding.strict_mode():
                 raise BindingError("尚未绑定对局，请先调用 get_game_overview。")
-            require_sentinel = scope is not None and SENTINEL in lua_code
+            if SENTINEL not in lua_code:
+                # Legacy raw snippets (including an early return) sometimes
+                # omit the terminator. Add it before the binding prelude.
+                lua_code = f'(function()\n{lua_code}\nend)()\nprint("{SENTINEL}")'
+            order = current_order()
+            if order is not None:
+                lua_code = guard_order(
+                    order, lua_code, ingame=state == tuner_client.INGAME_STATE
+                )
             if scope is not None:
                 # Even tasks without a request context use the pinned scope.
                 caller = binding.current_scope(required=False)
@@ -313,35 +336,49 @@ class GameConnection:
                         else self.ingame_index
                     )
                     assert index is not None
-                if scope is None:
-                    return await self._locked_execute(index, lua_code, timeout)
                 lines = await self._locked_execute(
-                    index, lua_code, timeout, require_sentinel=require_sentinel
+                    index, lua_code, timeout, require_sentinel=scope is not None
                 )
-                if _DENIED in lines or lines.count(_ALLOWED) != 1:
-                    raise BindingError("当前对局已切换或身份无法确认，已暂停访问。")
-                return lines[lines.index(_ALLOWED) + 1 :]
+                if scope is not None:
+                    if _DENIED in lines or lines.count(_ALLOWED) != 1:
+                        raise BindingError("当前对局已切换或身份无法确认，已暂停访问。")
+                    lines = lines[lines.index(_ALLOWED) + 1 :]
+                if order is not None:
+                    if "CIV6_ORDER_INTERRUPTED" in lines:
+                        order.interrupted = "TURN_CHANGED | Control changed during the request. Check get_game_overview. Do not repeat the order."
+                    elif "CIV6_ORDER_PANEL" in lines:
+                        order.interrupted = "ORDER_PAUSED | A panel appeared. Use recover_turn and verify the last order before continuing."
+                    if order.interrupted:
+                        raise OrderPaused(order.interrupted)
+                return lines
             except BindingError:
                 await self._suspend_binding()
                 raise
             except (OSError, asyncio.IncompleteReadError) as exc:
+                if index is None:
+                    # Discovery failed before dispatch. Preserve the original
+                    # diagnostic rather than implying a command was sent.
+                    raise
                 if (
                     scope is not None
+                    or order is not None
                     or not retry_on_disconnect
-                    or "ActionTypes.ACTION_ENDTURN" in lua_code
+                    or not isinstance(state, int)
                 ):
-                    # There is no way to know whether the engine applied a
-                    # command before a disconnect. Never replay it on reload.
+                    # "read" and "write" select Lua VMs, not side-effect
+                    # guarantees. Both can issue irreversible commands.
                     await self._suspend_binding()
                     raise ConnectionError(
-                        "连接已中断，未重发操作。请先检查对局。"
+                        "ACTION_UNCONFIRMED | 回执不完整或连接已中断，未重发。请先核对游戏状态。"
                     ) from exc
-                if index is None:
-                    # Legacy discovery failures were never command retries.
-                    raise
-                # Dead socket — reconnect once and retry (still holding lock)
-                log.info("Connection lost, reconnecting...")
+                # Explicit opt-in from a legacy read-only VM probe. Never
+                # reuse an index if discovery mapped it to another context.
+                name = self.lua_states.get(index)
                 await self.reconnect()
+                if name is None or self.lua_states.get(index) != name:
+                    raise ConnectionError(
+                        "Lua state changed during reconnect."
+                    ) from exc
                 return await self._locked_execute(index, lua_code, timeout)
 
     async def _locked_execute(
@@ -357,25 +394,24 @@ class GameConnection:
         assert reader is not None
         assert writer is not None
 
-        # Drain any stale messages
-        await tuner_client.drain_messages(reader, timeout=0.1)
-
-        await tuner_client.send_message(
-            writer, tuner_client.TAG_COMMAND, f"CMD:{state_index}:{lua_code}"
-        )
+        marker = f"~c6{secrets.token_hex(6)}|"
+        deadline = asyncio.get_running_loop().time() + timeout
+        async with asyncio.timeout_at(deadline):
+            await tuner_client.send_message(
+                writer,
+                tuner_client.TAG_COMMAND,
+                f"CMD:{state_index}:{_tagged_lua(lua_code, marker)}",
+            )
 
         lines: list[str] = []
         complete = False
-        deadline = asyncio.get_running_loop().time() + timeout
 
         while True:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 break
 
-            msg = await tuner_client.recv_message_timeout(
-                reader, timeout=min(remaining, 2.0)
-            )
+            msg = await tuner_client.recv_message_timeout(reader, timeout=remaining)
             if msg is None:
                 break
 
@@ -386,30 +422,34 @@ class GameConnection:
                     raise BindingError("无法确认 Lua 状态所属的对局，已暂停访问。")
                 raise LuaError(msg.payload)
 
-            text = _parse_output(msg.payload)
-            if text is not None:
+            text = _parse_output(msg.payload, marker)
+            if text is not None and text.startswith(marker):
+                text = text[len(marker) :]
                 if text.strip() == SENTINEL:
                     complete = True
                     break
                 lines.append(text)
             # Ignore non-output messages (e.g. tag=3 empty ack)
 
-        if require_sentinel and not complete:
-            raise BindingError("游戏响应不完整，已暂停访问。请先检查对局，勿重复操作。")
-        # LeaveGame can tear down the socket immediately after the load
-        # acknowledgement. An EOF during this optional drain must not turn
-        # an already completed command into a retry. A probe, conversely,
-        # must not authorize gameplay over a known-dead connection.
-        try:
-            await tuner_client.drain_messages(reader, timeout=0.2)
-        except (OSError, asyncio.IncompleteReadError):
-            if not complete or lua_code == _KEY_PROBE:
-                raise
+        if not complete:
+            # A timeout can leave a partially consumed frame. Never parse the
+            # next payload as a header, or accept partial results as success.
+            if require_sentinel:
+                raise BindingError(
+                    "游戏响应不完整，已暂停访问。请先检查对局，勿重复操作。"
+                )
+            raise ConnectionError("Missing tuner response terminator.")
+        # Give the event loop a chance to observe EOF without waiting for
+        # another frame. An empty trailing ACK is ignored by the next reader.
+        await asyncio.sleep(0)
+        if writer.is_closing() or reader.at_eof():
+            if lua_code == _KEY_PROBE:
+                raise ConnectionError("Connection closed during game identification.")
             await self._suspend_binding(completed=True)
         return lines
 
 
-def _parse_output(payload: str) -> str | None:
+def _parse_output(payload: str, marker: str = "") -> str | None:
     """Extract value from a print() output message.
 
     Format: O\\x00<context_name>: <value>
@@ -417,6 +457,10 @@ def _parse_output(payload: str) -> str | None:
     """
     if not payload.startswith("O"):
         return None
+
+    # Main State has no context label. Colons inside the value are data.
+    if marker and payload.startswith("O\x00" + marker):
+        return payload[2:]
 
     # Find the ': ' separator after the context name
     sep = payload.find(": ", 2)

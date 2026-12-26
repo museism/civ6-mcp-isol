@@ -17,6 +17,9 @@ from dataclasses import dataclass
 # Wire format constants
 HEADER_FMT = "<Ii"  # little-endian: unsigned 32-bit length, signed 32-bit tag
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
+# A frame is a single print, error or state list. Reject a damaged header
+# before it can leave us buffering a multi-gigabyte payload indefinitely.
+MAX_FRAME_SIZE = 16 * 1024 * 1024
 
 # Tag values
 TAG_HANDSHAKE = 4
@@ -46,6 +49,8 @@ async def recv_message(reader: asyncio.StreamReader) -> Message:
     """Read a single framed message from the game."""
     header = await reader.readexactly(HEADER_SIZE)
     length, tag = struct.unpack(HEADER_FMT, header)
+    if length > MAX_FRAME_SIZE:
+        raise ConnectionError(f"Invalid tuner frame length: {length}")
     data = await reader.readexactly(length)
     # Strip trailing null bytes and decode
     payload = data.rstrip(b"\x00").decode("utf-8", errors="replace")
@@ -57,8 +62,9 @@ async def recv_message_timeout(
 ) -> Message | None:
     """Read a message with a timeout. Returns None on timeout."""
     try:
-        return await asyncio.wait_for(recv_message(reader), timeout=timeout)
-    except asyncio.TimeoutError:
+        async with asyncio.timeout(timeout):
+            return await recv_message(reader)
+    except TimeoutError:
         return None
 
 
@@ -86,24 +92,28 @@ async def handshake(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter
 ) -> tuple[str, list[str]]:
     """Perform the FireTuner handshake. Returns (app_identity, lua_states)."""
-    # Drain any unsolicited messages first
-    await drain_messages(reader, timeout=0.3)
 
-    # APP: — get game identity
-    await send_message(writer, TAG_HANDSHAKE, "APP:")
-    app_msg = await recv_message_timeout(reader, timeout=5.0)
-    app_identity = app_msg.payload if app_msg else "<no response>"
+    async def exchange(request: str) -> str:
+        # Unsolicited log lines and empty command acknowledgements can arrive
+        # during either exchange. Only the handshake tag answers APP/LSQ.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 5.0
+        async with asyncio.timeout_at(deadline):
+            await send_message(writer, TAG_HANDSHAKE, request)
+            while True:
+                # A StreamReader full of unsolicited records may never yield.
+                if loop.time() >= deadline:
+                    raise TimeoutError("Handshake response not received")
+                reply = await recv_message(reader)
+                if reply.tag == TAG_HANDSHAKE:
+                    return reply.payload
 
-    # LSQ: — list Lua states
-    await send_message(writer, TAG_HANDSHAKE, "LSQ:")
-    lsq_msg = await recv_message_timeout(reader, timeout=5.0)
-    lua_states = []
-    if lsq_msg:
-        # States come as null-separated or newline-separated entries
-        raw = lsq_msg.payload
-        lua_states = [s.strip() for s in raw.split("\x00") if s.strip()]
-        if len(lua_states) <= 1 and "\n" in raw:
-            lua_states = [s.strip() for s in raw.split("\n") if s.strip()]
+    app_identity = await exchange("APP:")
+    raw = await exchange("LSQ:")
+    # States come as null-separated or newline-separated entries
+    lua_states = [s.strip() for s in raw.split("\x00") if s.strip()]
+    if len(lua_states) <= 1 and "\n" in raw:
+        lua_states = [s.strip() for s in raw.split("\n") if s.strip()]
 
     return app_identity, lua_states
 

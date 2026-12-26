@@ -159,8 +159,16 @@ class LocalSink:
             log.warning("LocalSink: unknown event type %s", event_type)
             return
 
-        with open(path, "a") as f:
-            f.write(json.dumps(data, separators=(",", ":")) + "\n")
+        if path.is_symlink():
+            raise OSError("Refusing a redirected telemetry file")
+        # A previous process might have stopped mid-record. Keep its bytes
+        # intact, but never concatenate the next valid JSON object onto them.
+        with open(path, "a+b") as f:
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")
+            f.write(json.dumps(data, separators=(",", ":")).encode("utf-8") + b"\n")
 
     def _path(self, file_type: str) -> Path:
         """Build the file path for a given type."""

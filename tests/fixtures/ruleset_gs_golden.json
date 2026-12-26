@@ -92,7 +92,7 @@
   "AGENDA|3|HIDDEN|???|Requires Secret diplomatic visibility (spy or alliance)"
  ],
  "form_alliance": [
-  "OK:FAILED|Alliance proposal sent but status unclear (state=1)"
+  "OK:PROPOSED|6|Greece"
  ],
  "propose_trade_gold": [
   "OK:PROPOSED|Trade proposed with Egypt"
@@ -104,10 +104,10 @@
   "CIV|1|Egypt",
   "PROPOSED_ITEMS",
   "ITEM|US|GOLD|5|0||",
-  "ITEM|US|FAVOR|5|0||",
+  "ITEM|THEM|FAVOR|5|0||",
   "AI_COUNTER",
   "ITEM|US|GOLD|5|0||",
-  "ITEM|US|FAVOR|5|0||"
+  "ITEM|THEM|FAVOR|5|0||"
  ],
  "governors": [
   "STATUS|3|2|1",

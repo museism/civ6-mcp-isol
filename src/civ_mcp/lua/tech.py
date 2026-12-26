@@ -215,7 +215,9 @@ if Players[id]:{player_method}():{has_method}(idx) then
 end
 local params = {{}}
 params[PlayerOperations.{param}] = idx
-UI.RequestPlayerOperation(id, PlayerOperations.{operation}, params)
+if UI.RequestPlayerOperation(id, PlayerOperations.{operation}, params) == false then
+    {_bail(f"ERR:RESEARCH_FAILED|{name} was rejected")}
+end
 local list = NotificationManager.GetList(id)
 if list then
     for _, nid in ipairs(list) do
@@ -264,23 +266,27 @@ def _build_set_gamecore(
     type_field: str,
     player_method: str,
     setter: str,
-    getter: str | None,
+    getter: str,
     ok_prefix: str,
+    previous: int | None,
 ) -> str:
     """Shared builder for set_research / set_civic via GameCore fallback."""
     lua_ident(name, "tech_or_civic")
     err_label = "TECH" if "Tech" in gi_table else "CIVIC"
-    verify = ""
-    if getter:
-        verify = f"""
+    guard = ""
+    if previous is not None:
+        guard = f"""
+local current = Players[id]:{player_method}():{getter}()
+if current == idx then {_bail(f"{ok_prefix}|{name}")} end
+if current ~= {int(previous)} then {_bail("ERR:RESEARCH_CHANGED|Review get_game_overview. No fallback submitted.")} end
+"""
+    verify = f"""
 local now = Players[id]:{player_method}():{getter}()
 if now == idx then
     print("{ok_prefix}|{name}")
 else
     {_bail(f"ERR:RESEARCH_FAILED|GameCore also failed to set {name}")}
 end"""
-    else:
-        verify = f'\nprint("{ok_prefix}|{name}")'
     has_method = "HasTech" if "Tech" in gi_table else "HasCivic"
     completed_method = "GetTechs" if "Tech" in gi_table else "GetCulture"
     return f"""
@@ -293,12 +299,13 @@ if idx == nil then {_bail(f"ERR:{err_label}_NOT_FOUND|{name}")} end
 if Players[id]:{completed_method}():{has_method}(idx) then
     {_bail(f"ERR:ALREADY_COMPLETED|{name} is already researched")}
 end
+{guard}
 Players[id]:{player_method}():{setter}(idx){verify}
 print("{SENTINEL}")
 """
 
 
-def build_set_research_gamecore(tech_name: str) -> str:
+def build_set_research_gamecore(tech_name: str, previous: int | None = None) -> str:
     """Set tech via GameCore — fallback when InGame RequestPlayerOperation silently fails."""
     return _build_set_gamecore(
         tech_name,
@@ -308,10 +315,11 @@ def build_set_research_gamecore(tech_name: str) -> str:
         "SetResearchingTech",
         "GetResearchingTech",
         "OK:RESEARCHING_GAMECORE",
+        previous,
     )
 
 
-def build_set_civic_gamecore(civic_name: str) -> str:
+def build_set_civic_gamecore(civic_name: str, previous: int | None = None) -> str:
     """Set civic via GameCore — fallback when InGame RequestPlayerOperation silently fails."""
     return _build_set_gamecore(
         civic_name,
@@ -319,8 +327,9 @@ def build_set_civic_gamecore(civic_name: str) -> str:
         "CivicType",
         "GetCulture",
         "SetProgressingCivic",
-        None,
+        "GetProgressingCivic",
         "OK:PROGRESSING_GC",
+        previous,
     )
 
 

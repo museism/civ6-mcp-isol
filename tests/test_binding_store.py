@@ -258,3 +258,55 @@ def test_file_ownership_checks_prefix_extension_and_every_header_field(store, tm
     ):
         path.write_bytes(_save(header))
         assert not scope.owns_file(path)
+
+
+def test_one_pending_request_per_game_is_durable_and_compare_and_delete(store):
+    a, b = store.claim(FIRST, GAME), store.claim(SECOND, OTHER)
+    request = store.reserve_turn(a, 28)
+    assert BindingStore(store.path).pending_turn(a) == request
+    assert store.pending_turn(b) is None
+    with pytest.raises(BindingError, match="TURN_PENDING"):
+        store.reserve_turn(a, 29)
+    store.finish_turn(b, request)
+    assert store.pending_turn(a) == request
+    store.finish_turn(a, request)
+    replacement = store.reserve_turn(a, 28)
+    assert replacement != request
+    store.finish_turn(a, request)
+    assert store.pending_turn(a) == replacement
+    store.finish_turn(a, replacement)
+    assert store.pending_turn(a) is None
+
+
+def test_concurrent_reservations_have_one_winner(store):
+    scope = store.claim(FIRST, GAME)
+    barrier = Barrier(4)
+
+    def submit(_):
+        client = BindingStore(store.path)
+        barrier.wait()
+        try:
+            return client.reserve_turn(scope, 28)
+        except BindingError as exc:
+            assert "TURN_PENDING" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        requests = list(pool.map(submit, range(4)))
+    assert [r for r in requests if r] == [store.pending_turn(scope)]
+
+
+def test_mismatched_scope_cannot_read_or_release_a_turn(store):
+    from dataclasses import replace
+
+    scope = store.claim(FIRST, GAME)
+    receipt = store.reserve_turn(scope, 78)
+    wrong = replace(scope, game=OTHER)
+    for operation in (
+        lambda: store.pending_turn(wrong),
+        lambda: store.reserve_turn(wrong, 78),
+        lambda: store.finish_turn(wrong, receipt),
+    ):
+        with pytest.raises(BindingError):
+            operation()
+    assert store.pending_turn(scope) == receipt

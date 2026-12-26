@@ -257,9 +257,11 @@ local canStart = UnitManager.CanStartOperation(unit, opRow.Hash, nil, params, tr
 if not canStart then
     {_bail_lua('"ERR:CANNOT_SPREAD|Cannot spread religion here (" .. ux .. "," .. uy .. "). Must be in or adjacent to a city with a different majority religion."')}
 end
-UnitManager.RequestOperation(unit, opRow.Hash, params)
-local newCharges = unit:GetSpreadCharges()
-print("OK:RELIGION_SPREAD|" .. Locale.Lookup(unit:GetName()) .. " spread religion at " .. ux .. "," .. uy .. " (charges remaining: " .. newCharges .. ")")
+local uid = unit:GetID()
+if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+    {_bail("ERR:CANNOT_SPREAD|Check get_units and get_religion_spread.")}
+end
+print("OK:CHARGE_REQUESTED|SPREAD|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")")
 print("{SENTINEL}")
 """
 

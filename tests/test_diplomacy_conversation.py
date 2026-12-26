@@ -251,3 +251,17 @@ def test_session_closed_by_engine_leaves_next_leader_visible(encounter):
     assert "SESSION_CLOSED" in asyncio.run(game.diplomacy_respond(6, "POSITIVE"))
     assert lua.globals().replies == 1
     assert lua.globals().closes == lua.globals().resets == 0
+
+
+def test_changed_choices_within_one_session_are_not_answered(encounter):
+    lua, game = encounter
+    run = game.conn.execute_write.side_effect
+
+    def changed(script):
+        if "DiplomacyManager.AddResponse(" in script:
+            lua.execute('choices={button("你愿意为此付费吗？"),button("拒绝")}')
+        return run(script)
+
+    game.conn.execute_write.side_effect = changed
+    assert "CHOICES_CHANGED" in asyncio.run(game.diplomacy_respond(6, "POSITIVE"))
+    assert lua.eval("replies==0 and closes==0")

@@ -46,12 +46,12 @@ class TestSetCityProductionVerification:
         """Lua returns OK but verify reads NOT_SET → SILENT_FAILURE error."""
         gs = _gs(
             write_lines=[["OK:PRODUCING|UNIT_TRADER|1 turns"]],
-            read_lines=[["NOT_SET|current=nil|expected=UNIT_TRADER"]],
+            read_lines=[["NOT_SET|current=nil|expected=UNIT_TRADER"]] * 4,
         )
         result = asyncio.run(gs.set_city_production(262145, "UNIT", "UNIT_TRADER"))
         assert "SILENT_FAILURE" in result
         assert "UNIT_TRADER" in result
-        assert "purchase_item" in result
+        assert "get_cities" in result and "purchase_item" not in result
 
     def test_cannot_produce_bypasses_verify(self):
         """Hard error from CanProduce check never reaches the verify path."""
@@ -69,8 +69,8 @@ class TestSetCityProductionVerification:
         )
         assert "CANNOT_PRODUCE" in result
 
-    def test_verify_failure_falls_through(self):
-        """If verify itself throws, return the original OK optimistically."""
+    def test_verify_failure_is_not_success(self):
+        """A lost readback cannot confirm an async purchase or build."""
 
         class _ThrowingConn:
             async def execute_write(self, lua):
@@ -82,4 +82,4 @@ class TestSetCityProductionVerification:
         gs = GameState.__new__(GameState)
         gs.conn = _ThrowingConn()
         result = asyncio.run(gs.set_city_production(65536, "UNIT", "UNIT_WARRIOR"))
-        assert result == "PRODUCING|UNIT_WARRIOR|2 turns"
+        assert "PRODUCTION_UNCONFIRMED" in result and "get_cities" in result

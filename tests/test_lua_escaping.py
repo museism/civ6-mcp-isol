@@ -296,6 +296,7 @@ _BENIGN_BY_PARAM = {
     "yield_type": "YIELD_GOLD",
     "response": "POSITIVE",
     "action": "keep",
+    "action_name": "DIPLOMATIC_DELEGATION",
     "mission_type": "COUNTERSPY",
     "alliance_type": "MILITARY",
 }

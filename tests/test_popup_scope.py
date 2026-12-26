@@ -156,3 +156,34 @@ def test_missing_state_probe_has_small_budget(popups):
     assert "Dismissed:" not in asyncio.run(game_lifecycle.dismiss_popup(conn))
     assert conn.execute_in_state.await_count <= 4
     assert vm.globals().calls == 0
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_recovery_targets_one_notice_on_the_original_turn(popups, monkeypatch, changed):
+    vm, conn = popups
+    vm.execute("""
+        turn=74
+        Game.GetCurrentGameTurn=function() return turn end
+        function Close() calls=calls+1 end
+    """)
+    if changed:
+        vm.globals().before = "turn=75"
+
+    async def delayed_frame(*_):
+        vm.execute("if calls==1 then visible.TechCivicCompletedPopup=false end")
+
+    monkeypatch.setattr(asyncio, "sleep", delayed_frame)
+    result = asyncio.run(game_lifecycle.dismiss_popup(conn, expected_notice=(74, TECH)))
+    assert ("Dismissed:" in result) != changed
+    assert vm.globals().calls == (0 if changed else 1)
+    assert vm.eval("visible.InvitePopup")
+
+
+def test_recovery_never_closes_a_different_notice(popups):
+    vm, conn = popups
+    vm.execute("Game.GetCurrentGameTurn=function() return 74 end")
+    result = asyncio.run(
+        game_lifecycle.dismiss_popup(conn, expected_notice=(74, "BoostUnlockedPopup"))
+    )
+    assert "NOTICE_CHANGED" in result
+    assert vm.globals().calls == 0

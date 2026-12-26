@@ -69,6 +69,14 @@ local function snapshot()
         if not note or note:IsDismissed() ~= false
             or note:GetEndTurnBlocking() ~= first then return end
         blocker = "BLOCKED"
+        pcall(function()
+            for key, value in pairs(EndTurnBlockingTypes) do
+                if value == first and type(key) == "string" and key:match("^ENDTURN_BLOCKING_[A-Z_]+$") then
+                    print("NATIVE_BLOCKER|" .. turn .. "|" .. key)
+                    break
+                end
+            end
+        end)
         local ok, ready, unit = pcall(unitOrdersPending, me)
         if ok and ready == true then
             blocker = "UNITS"

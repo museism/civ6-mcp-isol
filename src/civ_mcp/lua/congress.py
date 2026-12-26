@@ -24,7 +24,7 @@ local inSession = wc:IsInSession()
 local meeting = wc:GetMeetingStatus()
 local turnsLeft = meeting and meeting.TurnsLeft or -1
 local favor = Players[me]:GetFavor()
-local costs = wc:GetVotesandFavorCost()
+local costs = wc:GetVotesandFavorCost(me)
 local maxVotes = costs.MaxVotes or 5
 local costStr = ""
 for i = 0, maxVotes do
@@ -32,6 +32,8 @@ for i = 0, maxVotes do
     costStr = costStr .. tostring(costs[i] or 0)
 end
 print("WC_STATUS|" .. tostring(inSession) .. "|" .. turnsLeft .. "|" .. favor .. "|" .. maxVotes .. "|" .. costStr)
+local plan = __civmcp_wc_plan
+if plan and plan.player == me and plan.turn == Game.GetCurrentGameTurn() then print("WC_PLAN|" .. plan.status) end
 local ress = wc:GetResolutions()
 if ress then
     for _, res in ipairs(ress) do
@@ -138,6 +140,8 @@ def parse_world_congress_response(lines: list[str]) -> WorldCongressStatus:
             status.max_votes = int(parts[4])
             if len(parts) > 5 and parts[5]:
                 status.favor_costs = [int(x) for x in parts[5].split(",")]
+        elif line.startswith("WC_PLAN|"):
+            status.vote_status = line.partition("|")[2]
         elif line.startswith("WC_RES|"):
             parts = line.split("|")
             targets = parts[10].split("~") if len(parts) > 10 and parts[10] else []
@@ -213,136 +217,146 @@ print("{SENTINEL}")
 """
 
 
-def build_register_wc_voter(votes: list[dict] | None = None) -> str:
-    """Register a one-shot Events.WorldCongressStage1 handler (InGame context).
+def build_register_wc_voter(
+    votes: list[dict] | None = None,
+    *,
+    allow_free_defaults: bool = False,
+) -> str:
+    """Queue a one-shot ballot for the local player's regular congress.
 
-    The handler fires during WC turn-segment processing (inside ACTION_ENDTURN),
-    casts votes using the player's diplomatic favor, and submits.
-
-    Args:
-        votes: Optional list of agent preferences, each dict with keys:
-            hash (int) — resolution type hash
-            option (int) — 1 for A, 2 for B
-            target (int) — player ID for PlayerType resolutions, or raw value
-                           for non-player targets. The handler resolves this
-                           to the correct 0-based index at runtime.
-            votes (int) — max votes to allocate
-            If None, handler uses default strategy: spread favor evenly,
-            option A, target 0.
+    Resolve player IDs at voting time. For other kinds use the zero-based
+    target printed by get_world_congress. Validate the whole ballot first.
     """
-    # Build the Lua table literal for agent vote preferences
-    if votes:
-        entries = []
-        if not isinstance(votes, list):
-            raise ValueError("votes must be a JSON list of objects")
-        for v in votes:
-            if not isinstance(v, dict):
-                raise ValueError(f"Invalid vote entry {v!r}: expected an object")
-            # These come from agent-supplied JSON, so the tool schema has not
-            # checked their types — coerce before they reach Lua.
-            h = lua_int(v.get("hash", v.get("resolution_hash", 0)), "hash")
-            o = lua_int(v.get("option", 1), "option")
-            t = lua_int(v.get("target", v.get("target_index", 0)), "target")
-            n = lua_int(v.get("votes", v.get("num_votes", 5)), "votes")
-            entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
-        prefs_lua = "{" + ", ".join(entries) + "}"
-    else:
-        prefs_lua = "nil"
-
+    if votes is not None and not isinstance(votes, list):
+        raise ValueError("votes must be a JSON list of objects")
+    entries = []
+    seen = set()
+    for v in votes or []:
+        if not isinstance(v, dict):
+            raise ValueError(f"Invalid vote entry {v!r}: expected an object")
+        h = lua_int(v.get("hash", v.get("resolution_hash")), "hash")
+        o = lua_int(v.get("option"), "option")
+        t = lua_int(v.get("target", v.get("target_index", 0)), "target")
+        n = lua_int(v.get("votes", v.get("num_votes", 1)), "votes")
+        if (
+            h in seen
+            or o not in (1, 2)
+            or t < 0
+            or n < 1
+            or n > 2**31 - 1
+            or not -(2**31) <= h <= 2**32 - 1
+        ):
+            raise ValueError(
+                "Check get_world_congress. Use each hash once, option 1 or 2, a valid target and at least one vote."
+            )
+        seen.add(h)
+        entries.append(f'["{h}"] = {{o={o}, t={t}, v={n}}}')
+    prefs_lua = "{" + ", ".join(entries) + "}"
     return f"""
 {_require_feature("world_congress")}
--- Clean up any stale handler
+local prefs = {prefs_lua}
+local defaults = {str(allow_free_defaults).lower()}
+local me, turn = Game.GetLocalPlayer(), Game.GetCurrentGameTurn()
+local function identity()
+    local game = GameConfiguration.GetValue("GAME_SYNC_RANDOM_SEED")
+    local world = MapConfiguration and MapConfiguration.GetValue("RANDOM_SEED")
+    if game == nil or world == nil then return nil end
+    return tostring(game) .. "/" .. tostring(world)
+end
+local game = identity()
+local old = __civmcp_wc_plan
+local wc = Game.GetWorldCongress()
+if not wc then {_bail("ERR:NO_WORLD_CONGRESS|Check get_world_congress.")} end
+if not game then {_bail("ERR:WC_UNCONFIRMED|Unable to pin the current game. Check get_game_overview.")} end
+local same = old and old.player == me and old.turn == turn and old.game == game
+if same and (old.status == "SUBMISSION_UNCONFIRMED" or old.status == "SUBMITTED") then
+    {_bail("ERR:WC_ALREADY_ATTEMPTED|Do not resend. Check get_world_congress and get_turn_status.")}
+end
+local reviewing = same and old.status == "NEEDS_REVIEW"
+if wc:IsInSession() and not reviewing then
+    {_bail("ERR:WC_STAGE_UNCONFIRMED|No new vote submitted. Check get_world_congress and the active voting stage.")}
+end
 if __civmcp_wc_handler then
     pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
     __civmcp_wc_handler = nil
 end
-
-__civmcp_wc_votes = {prefs_lua}
-
-local function handler()
-    local me = Game.GetLocalPlayer()
-    local wc = Game.GetWorldCongress()
-    if not wc or not wc:IsInSession() then return end
-
-    local favor = Players[me]:GetFavor()
-    local costs = wc:GetVotesandFavorCost()
-    local maxV = costs.MaxVotes or 5
-    local ress = wc:GetResolutions()
-    if not ress or #ress == 0 then
-        UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
-        __civmcp_wc_votes = nil
-        pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
-        __civmcp_wc_handler = nil
+local plan = {{player=me,turn=turn,game=game,status="REGISTERED"}}
+__civmcp_wc_plan = plan
+local function cast()
+    if not game or identity() ~= game or Game.GetLocalPlayer() ~= me
+        or Game.GetCurrentGameTurn() ~= turn or __civmcp_wc_plan ~= plan then
+        plan.status = "CHANGED"
         return
     end
-
-    local prefs = __civmcp_wc_votes
-    local nRes = #ress
-
-    for ri, res in ipairs(ress) do
-        local rHash = res.Type
-        local pref = prefs and prefs[tostring(rHash)]
-        local option = pref and pref.o or 1
-        local maxWanted = pref and pref.v or maxV
-
-        -- Resolve target: pref.t is a player ID (for PlayerType) or raw value
-        -- Find the matching 0-based index in PossibleTargets
-        local targetIdx = 0
-        if pref and pref.t and res.PossibleTargets then
-            local isPlayerType = (res.TargetType == "PlayerType")
-            for ti, tgt in ipairs(res.PossibleTargets) do
-                if isPlayerType then
-                    if tonumber(tgt) == pref.t then targetIdx = ti - 1 end
-                else
-                    if tostring(tgt) == tostring(pref.t) then targetIdx = ti - 1 end
-                end
-            end
+    local congress = Game.GetWorldCongress()
+    if not congress or not congress:IsInSession() then plan.status="CHANGED"; return end
+    plan.status = "NEEDS_REVIEW"
+    local favor = Players[me]:GetFavor()
+    local costs = congress:GetVotesandFavorCost(me)
+    local maxV = costs.MaxVotes or 1
+    local resolutions = congress:GetResolutions()
+    if not resolutions or #resolutions == 0 then return end
+    local ballot = {{}}
+    local matched = {{}}
+    for _,res in ipairs(resolutions) do
+        if not res.Type or matched[res.Type] then return end
+        matched[res.Type] = true
+        local pref = prefs[tostring(res.Type)]
+        if not pref then
+            if not defaults then return end
+            pref = {{o=1,v=1}}
         end
-
-        local votesForThis = 1
-        local costForThis = 0
-
-        -- costs[i] is CUMULATIVE cost for (i+1) total votes
-        -- So for v total votes, total cost = costs[v-1]
-        if prefs then
-            for v = 2, math.min(maxWanted, maxV) do
-                local totalCost = costs[v - 1] or 99999
-                if totalCost <= favor then
-                    costForThis = totalCost
-                    votesForThis = v
-                else break end
+        local target, choices = nil, res.PossibleTargets
+        if not choices or #choices == 0 then
+            if pref.t and pref.t ~= 0 then return end
+            target = 0
+        elseif pref.t == nil then
+            target = 0
+        elseif res.TargetType == "PlayerType" then
+            for index, value in ipairs(choices) do
+                if tonumber(value) == pref.t then target = index-1; break end
             end
-        else
-            local resLeft = nRes - ri
-            local budgetPerRes = math.floor(favor / (resLeft + 1))
-            for v = 2, maxV do
-                local totalCost = costs[v - 1] or 99999
-                if totalCost <= budgetPerRes then
-                    costForThis = totalCost
-                    votesForThis = v
-                else break end
-            end
+        elseif pref.t >= 0 and pref.t < #choices then
+            target = pref.t
         end
-
-        favor = favor - costForThis
-
-        local kParams = {{}}
-        kParams[PlayerOperations.PARAM_RESOLUTION_TYPE] = rHash
-        kParams[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES] = votesForThis
-        kParams[PlayerOperations.PARAM_RESOLUTION_OPTION] = option
-        kParams[PlayerOperations.PARAM_RESOLUTION_SELECTION] = targetIdx
-        UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE, kParams)
+        if target == nil then return end
+        local count,spent = 1,0
+        for v=2,math.min(pref.v,maxV) do
+            local cost = costs[v-1]
+            if type(cost) ~= "number" or cost < spent or cost > favor then break end
+            count,spent = v,cost
+        end
+        favor = favor-spent
+        local params = {{}}
+        params[PlayerOperations.PARAM_RESOLUTION_TYPE] = res.Type
+        params[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES] = count
+        params[PlayerOperations.PARAM_RESOLUTION_OPTION] = pref.o
+        params[PlayerOperations.PARAM_RESOLUTION_SELECTION] = target
+        ballot[#ballot+1] = params
     end
-
-    UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN, {{}})
-
-    __civmcp_wc_votes = nil
-    pcall(function() Events.WorldCongressStage1.Remove(__civmcp_wc_handler) end)
-    __civmcp_wc_handler = nil
+    -- A failure after the first dispatch is ambiguous. Never replay a partial ballot.
+    plan.status = "SUBMISSION_UNCONFIRMED"
+    for _,params in ipairs(ballot) do
+        if UI.RequestPlayerOperation(me,PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE,params)==false then return end
+    end
+    if UI.RequestPlayerOperation(me,PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN,{{}})~=false then
+        plan.status = "SUBMITTED"
+    end
 end
-
-__civmcp_wc_handler = handler
-Events.WorldCongressStage1.Add(handler)
-print("OK:WC_VOTER_REGISTERED")
+local function handler(player)
+    if player ~= me or __civmcp_wc_plan ~= plan or __civmcp_wc_handler ~= handler then return end
+    __civmcp_wc_handler = nil
+    pcall(function() Events.WorldCongressStage1.Remove(handler) end)
+    plan.status = "CHANGED"
+    pcall(cast)
+end
+if reviewing and wc:IsInSession() then
+    pcall(cast)
+    print("OK:WC_" .. plan.status .. "|Check get_world_congress and get_turn_status. Do not resend submitted votes.")
+else
+    Events.WorldCongressStage1.Add(handler)
+    __civmcp_wc_handler = handler
+    print("OK:WC_VOTER_REGISTERED")
+end
 print("{SENTINEL}")
 """

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import civ_mcp.narrate as nr
@@ -44,14 +45,24 @@ async def _check_mid_turn_diplomacy(
     """Return a blocker or the observed new turn. Never resubmit ACTION_ENDTURN."""
     try:
         sessions = await gs.get_diplomacy_sessions()
-        # A new panel may still be animating. Retry just the read.
+
+        # Hidden inquiry panels can outlive the exchange. Let native control
+        # checks run instead of pausing for a response that does not exist.
+        def visible_encounters(
+            rows: list[lq.DiplomacySession],
+        ) -> list[lq.DiplomacySession]:
+            return [
+                s for s in rows if not (s.panels_hidden and background_candidate(s))
+            ]
+
+        sessions = visible_encounters(sessions)
         if any(not s.buttons and not s.deal_summary for s in sessions):
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.5)
             sessions = await gs.get_diplomacy_sessions()
+            sessions = visible_encounters(sessions)
         if not sessions:
-            # A proposal can be in flight even after the negotiation view
-            # closes. Report it without accepting anything or resending.
-            pending = await gs.get_pending_deals(include_waiting=True)
+            # A pending flag without visible, valid terms is diagnostic only.
+            pending = await gs.get_pending_deals()
             if pending:
                 return (
                     "Turn paused — unresolved trade.\n"
@@ -196,9 +207,10 @@ async def _turn_guard_message(
             log.debug("Unable to check turn blockers", exc_info=True)
         return report + "\nNo confirmed diplomatic choice. Do not respond or resend."
     detail = {
+        "REFUSED": "TURN_REFUSED | Native action declined. Check get_turn_status and get_notifications before any new request.",
         "DECISION": "A decision screen is visible. Use dismiss_popup to identify the panel without answering it.",
-        "ALREADY_SENT": "The game still has an end-turn request. Check get_game_overview before continuing.",
-        "PROCESSING": "The game is processing messages. Check get_game_overview before continuing.",
+        "ALREADY_SENT": "The game still has an end-turn request. Check get_turn_status and recover_turn before continuing.",
+        "PROCESSING": "The game is processing messages. Check get_turn_status and recover_turn before continuing.",
         "INACTIVE": "Local turn inactive. Wait for the next turn.",
         "QUEUED": "Diplomacy queue not clear. Check get_pending_diplomacy.",
         "INCOMING": "Possible incoming request. Check get_pending_diplomacy and get_pending_trades.",
@@ -645,19 +657,7 @@ async def _pending_decision(gs: GameState, turn: int | None) -> tuple[str, str |
             outcome = await diplomacy_overview(gs.conn, close=True, expected_turn=turn)
             if outcome:
                 return status, "Turn paused — " + outcome
-        if name in {"DiplomacyActionView", "DiplomacyDealView", "LeaderScene"}:
-            guidance = (
-                "先用 get_pending_diplomacy 和 get_pending_trades 核实可操作选项。"
-            )
-        elif name in {
-            "WorldCongressPopup",
-            "WorldCongressBetweenTurns",
-            "WorldCrisisPopup",
-        }:
-            guidance = "请先查看 get_world_congress 和待处理决议。"
-        else:
-            guidance = "请告知用户当前显示的窗口，确认界面内容后再继续。"
-        return status, f"Turn paused — {status} | {guidance}未重发结算请求。"
+        return status, f"Turn paused — {status} | {panel_guidance(status)}"
     return status, None
 
 
@@ -691,8 +691,17 @@ def request_state(gs: GameState) -> str:
     return f"{state}({gs._pending_end_turn_from})"
 
 
-async def describe_turn_status(gs: GameState) -> str:
-    """Read only. Never call popup handlers, respond, submit or clear pending."""
+@dataclass(frozen=True)
+class TurnReading:
+    core: int | None
+    ui: int | None
+    native: str
+    details: str
+    blocker: str | None = None
+
+
+async def inspect_turn(gs: GameState) -> TurnReading:
+    """One matched UI and core observation. The UI may still show an older event."""
     core = await gs.get_core_turn()
     lines = await gs.conn.execute_write(build_turn_status_query())
     rows = [line.split("|") for line in lines if line.startswith("TURN_STATUS|")]
@@ -702,7 +711,7 @@ async def describe_turn_status(gs: GameState) -> str:
         if len(row) > 2 and row[1].isascii() and row[1].isdigit() and len(row[1]) <= 10
         else None
     )
-    status = parse_turn_status(lines, core) if core is not None else "UNKNOWN"
+    status = parse_turn_status(lines, ui) if ui is not None else "UNKNOWN"
     details = f"GameCore={core}, InGame={ui}, MCP={request_state(gs)}"
     if len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
         details += f", active={row[2]}, sent={row[3]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
@@ -716,13 +725,74 @@ async def describe_turn_status(gs: GameState) -> str:
             _, turn, uid, x, y, moves = candidates[0].split("|")
             if int(turn) == core and int(moves) > 0:
                 details += f", ready_unit_id={uid} ({x},{y}) moves={moves}"
+    blocker = None
+    if core is not None and core == ui and status in {"RETURNED", "UNITS"}:
+        keys = [line.split("|") for line in lines if line.startswith("NATIVE_BLOCKER|")]
+        if (
+            len(keys) == 1
+            and len(keys[0]) == 3
+            and keys[0][1] == str(core)
+            and re.fullmatch(r"ENDTURN_BLOCKING_[A-Z_]{1,90}", keys[0][2])
+        ):
+            blocker = keys[0][2]
+            details += f", decision={blocker}"
+    return TurnReading(core, ui, status, details, blocker)
+
+
+def panel_guidance(status: str) -> str:
+    zh = simplified_chinese()
+    name = status.split("|")[-1]
+    if name in {"DiplomacyActionView", "DiplomacyDealView", "LeaderScene"}:
+        return (
+            "核对 get_pending_diplomacy 和 get_pending_trades，仅回答当前显示的选项。"
+            if zh
+            else "Review get_pending_diplomacy and get_pending_trades. Answer only visible choices."
+        )
+    if name in {"WorldCongressPopup", "WorldCongressBetweenTurns", "WorldCrisisPopup"}:
+        return (
+            "先用 get_world_congress 核对决议。"
+            if zh
+            else "Review the decisions in get_world_congress."
+        )
+    if name in {
+        "InGamePopup",
+        "GenericPopup",
+        "PopupDialog",
+        "DeclareWarPopup",
+        "qd_dealpopup",
+    }:
+        return (
+            "请用户核实当前窗口，不要猜测或代为确认。"
+            if zh
+            else "Ask the player to inspect the dialog. Do not guess or confirm it."
+        )
+    return (
+        "调用 recover_turn 检查并处理已识别的提示。"
+        if zh
+        else "Use recover_turn to handle a verified notice."
+    )
+
+
+async def describe_turn_status(
+    gs: GameState, reading: TurnReading | None = None
+) -> str:
+    """Read only. Never call popup handlers, respond, submit or clear pending."""
+    if gs._last_game_over is not None:
+        return "GAME OVER | Check get_game_overview for the final result."
+    reading = reading or await inspect_turn(gs)
+    core, ui, status, details = (
+        reading.core,
+        reading.ui,
+        reading.native,
+        reading.details,
+    )
     zh = simplified_chinese()
     if core is not None and ui is not None and core != ui:
         code = "TURN_CHANGED"
         hint = (
-            "界面与引擎尚未同步。先查 get_game_overview，暂停下令。"
+            "界面与引擎尚未同步。先查 get_game_overview，仍未同步时调用 recover_turn，暂停下令。"
             if zh
-            else "Check get_game_overview. Do not issue orders until both turns agree."
+            else "Check get_game_overview, then recover_turn if still out of sync. Pause orders."
         )
     elif core is None or ui is None:
         code = "TURN_UNCONFIRMED"
@@ -730,6 +800,17 @@ async def describe_turn_status(gs: GameState) -> str:
             "无法核实回合，请检查游戏画面，勿重发。"
             if zh
             else "Check the screen. Do not resubmit."
+        )
+    elif (
+        gs._pending_end_turn
+        and gs._pending_end_turn_from is not None
+        and core < gs._pending_end_turn_from
+    ):
+        code = "TURN_REGRESSED"
+        hint = (
+            "请核实当前存档，暂停下令。"
+            if zh
+            else "Verify the loaded save before continuing."
         )
     elif gs._unreported_advance is not None or (
         gs._pending_end_turn
@@ -748,11 +829,7 @@ async def describe_turn_status(gs: GameState) -> str:
             if overview:
                 return f"{overview} | {details}"
         code = status
-        hint = (
-            "请检查所列窗口。不要重复提交结算。"
-            if zh
-            else "Inspect the indicated screen. Do not resubmit."
-        )
+        hint = panel_guidance(status)
     elif status in {"RETURNED", "UNITS"}:
         if gs._pending_end_turn:
             code = "TURN_RECHECK"
@@ -778,9 +855,9 @@ async def describe_turn_status(gs: GameState) -> str:
     elif status in {"IN_FLIGHT", "INACTIVE", "BUSY"}:
         code = "TURN_PROCESSING"
         hint = (
-            "等待处理，勿重发或跳过单位。稍后查 get_turn_status。"
+            "等待处理，勿重发或跳过单位。调用 recover_turn 等待并核实状态。"
             if zh
-            else "Wait and recheck get_turn_status. Do not resubmit or skip units."
+            else "Use recover_turn to wait and verify control. Do not resubmit or skip units."
         )
     else:
         code = "TURN_UNCONFIRMED"
@@ -788,6 +865,10 @@ async def describe_turn_status(gs: GameState) -> str:
             "先检查 get_game_overview 和 dismiss_popup。仍不明确时请用户确认画面，不要循环提交。"
             if zh
             else "Check get_game_overview and dismiss_popup once. If unclear, ask the player. Do not loop."
+        )
+    if code in {"LOCAL_CONTROL", "UNITS_NEED_ORDERS"} and reading.blocker:
+        hint += " " + lq.BLOCKING_TOOL_MAP.get(
+            reading.blocker, "Check get_notifications."
         )
     return f"{code} | {details}, native={status} | {hint}"
 
@@ -833,14 +914,17 @@ async def _resolve_local_blockers(
     #     so we MUST register a handler BEFORE sending ACTION_ENDTURN.
     try:
         wc_status = await gs.get_world_congress()
-        if wc_status.turns_until_next <= 0 or wc_status.is_in_session:
+        if wc_status.turns_until_next == 0 or wc_status.is_in_session:
             n_res = len(wc_status.resolutions) if wc_status.resolutions else 0
             # Skip gate when WC fires with 0 resolutions — nothing to vote on
             if n_res == 0 and not wc_status.is_in_session:
                 log.info("WC fires this turn with 0 resolutions — auto-proceeding")
             else:
                 handler_lines = await gs.conn.execute_write(
-                    f'print(__civmcp_wc_handler and "HANDLER_SET" or "NO_HANDLER"); '
+                    "local p=__civmcp_wc_plan; "
+                    'print(__civmcp_wc_handler and p and p.status=="REGISTERED" and '
+                    "p.player==Game.GetLocalPlayer() and p.turn==Game.GetCurrentGameTurn() "
+                    'and "HANDLER_SET" or "NO_HANDLER"); '
                     f'print("{lq.SENTINEL}")'
                 )
                 handler_set = any("HANDLER_SET" in l for l in handler_lines)
@@ -901,115 +985,42 @@ async def _resolve_local_blockers(
                     resolved_any = True
                     continue
 
-                if strict_mode() and "WORLD_CONGRESS" in blocking_type:
+                if "WORLD_CONGRESS" in blocking_type:
                     return (
                         f"Cannot end turn: {blocking_type} {blocking_msg}. "
                         "Check get_world_congress and review pending decisions. No vote submitted."
                     )
 
-                if blocking_type == "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK":
-                    await gs.conn.execute_write(
-                        f"local me = Game.GetLocalPlayer(); "
-                        f"UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE, {{}}); "
-                        f"local list = NotificationManager.GetList(me); "
-                        f"if list then "
-                        f"  for _, nid in ipairs(list) do "
-                        f"    pcall(function() "
-                        f"      local e = NotificationManager.Find(me, nid); "
-                        f"      if e and not e:IsDismissed() then "
-                        f"        local bt = e:GetEndTurnBlocking(); "
-                        f"        if bt and bt == EndTurnBlockingTypes.ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK then "
-                        f"          NotificationManager.Dismiss(me, nid) "
-                        f"        end "
-                        f"      end "
-                        f"    end) "
-                        f"  end "
-                        f"end; "
-                        f'local i = ContextPtr:LookUpControl("/InGame/WorldCongressIntro"); '
-                        f"if i then i:SetHide(true) end; "
-                        f'local p = ContextPtr:LookUpControl("/InGame/WorldCongressPopup"); '
-                        f"if p then p:SetHide(true) end; "
-                        f'print("OK"); print("{lq.SENTINEL}")'
+                if blocking_type in {
+                    "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY",
+                    "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY",
+                }:
+                    # Never auto-keep or silently apply a destructive command
+                    # to a different city if the list changes between frames.
+                    decision = await gs.conn.execute_write(
+                        lq.build_pending_city_query()
                     )
-                    resolved_any = True
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION":
-                    # NEVER auto-resolve session blockers — the agent must
-                    # call get_world_congress() and queue_wc_votes()
-                    # to deploy diplomatic favor strategically.
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                # Catch-all for any other World Congress blocking types
-                # (e.g. special session proposals, emergency discussions)
-                # Replicates the game UI's "Pass" button: LOOKED_AT_AVAILABLE
-                # + dismiss all WC-related blocking notifications.
-                if "WORLD_CONGRESS" in blocking_type:
-                    try:
-                        wc_dismiss_lines = await gs.conn.execute_write(
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"UI.RequestPlayerOperation(me, PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE, {{}}); "
-                            f"local dismissed = 0; "
-                            f"local list = NotificationManager.GetList(me); "
-                            f"if list then "
-                            f"  for _, nid in ipairs(list) do "
-                            f"    pcall(function() "
-                            f"      local e = NotificationManager.Find(me, nid); "
-                            f"      if e and not e:IsDismissed() then "
-                            f"        local bt = e:GetEndTurnBlocking(); "
-                            f"        if bt and bt ~= 0 then "
-                            f"          for k, v in pairs(EndTurnBlockingTypes) do "
-                            f'            if v == bt and k:find("WORLD_CONGRESS") then '
-                            f"              NotificationManager.Dismiss(me, nid); "
-                            f"              dismissed = dismissed + 1; "
-                            f"              break "
-                            f"            end "
-                            f"          end "
-                            f"        end "
-                            f"      end "
-                            f"    end) "
-                            f"  end "
-                            f"end; "
-                            f'local i = ContextPtr:LookUpControl("/InGame/WorldCongressIntro"); '
-                            f"if i then i:SetHide(true) end; "
-                            f'local p = ContextPtr:LookUpControl("/InGame/WorldCongressPopup"); '
-                            f"if p then p:SetHide(true) end; "
-                            f'print("DISMISSED:" .. dismissed); print("{lq.SENTINEL}")'
+                    current = (
+                        re.fullmatch(
+                            r"CITY_DECISION\|([0-9]+)\|(captured|rebelled)\|(.+)",
+                            decision[0],
                         )
-                        if any(
-                            "DISMISSED:" in l and not l.endswith(":0")
-                            for l in wc_dismiss_lines
-                        ):
-                            resolved_any = True
-                            log.info("Auto-dismissed WC blocker: %s", blocking_type)
-                            continue
-                    except Exception:
-                        log.debug("WC catch-all auto-resolve failed", exc_info=True)
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY":
-                    try:
-                        result = await gs.resolve_city_capture("keep")
-                        if "Error" not in result:
-                            log.info("Auto-kept disloyal city: %s", result)
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug("Disloyal city auto-resolve failed", exc_info=True)
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY":
-                    try:
-                        result = await gs.resolve_city_capture("keep")
-                        if "Error" not in result:
-                            log.info("Auto-kept captured city: %s", result)
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug("Captured city auto-resolve failed", exc_info=True)
+                        if len(decision) == 1
+                        else None
+                    )
+                    if current:
+                        cid, source, name = current.groups()
+                        choices = (
+                            "keep/reject"
+                            if source == "rebelled"
+                            else "keep/raze/liberate_founder/liberate_previous"
+                        )
+                        return (
+                            f"Cannot end turn — CITY_DECISION | {source} {name} city_id={cid}. "
+                            f"Check get_cities and use city_action(city_id={cid}, action=...). Options {choices}."
+                        )
+                    if decision != ["CITY_DECISION|NONE"]:
+                        return "Cannot end turn — CITY_UNCONFIRMED | Check get_cities and get_turn_status."
                     hard_blockers.append((blocking_type, blocking_msg))
                     continue
 
@@ -1034,61 +1045,6 @@ async def _resolve_local_blockers(
                     continue
 
                 if blocking_type == "ENDTURN_BLOCKING_PRODUCTION":
-                    try:
-                        corruption_lines = await gs.conn.execute_write(
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"local corrupted = {{}}; "
-                            f"for i, c in Players[me]:GetCities():Members() do "
-                            f"  local bq = c:GetBuildQueue(); "
-                            f"  if bq:GetSize() > 0 and bq:GetCurrentProductionTypeHash() == 0 then "
-                            f'    table.insert(corrupted, Locale.Lookup(c:GetName()) .. " (id:" .. c:GetID() .. ")") '
-                            f"  end "
-                            f"end; "
-                            f"if #corrupted > 0 then "
-                            f'  print("CORRUPTED|" .. table.concat(corrupted, ",")) '
-                            f'else print("CLEAN") end; '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        is_corrupted = any(
-                            cl.startswith("CORRUPTED|") for cl in corruption_lines
-                        )
-                        if is_corrupted:
-                            city_names = next(
-                                cl.split("|", 1)[1]
-                                for cl in corruption_lines
-                                if cl.startswith("CORRUPTED|")
-                            )
-                            dismiss_lines = await gs.conn.execute_write(
-                                f"local me = Game.GetLocalPlayer(); "
-                                f"local dismissed = 0; "
-                                f"local list = NotificationManager.GetList(me); "
-                                f"if list then "
-                                f"  for _, nid in ipairs(list) do "
-                                f"    local e = NotificationManager.Find(me, nid); "
-                                f"    if e and not e:IsDismissed() then "
-                                f"      local bt = e:GetEndTurnBlocking(); "
-                                f"      if bt and bt == EndTurnBlockingTypes.ENDTURN_BLOCKING_PRODUCTION then "
-                                f"        NotificationManager.Dismiss(me, nid); dismissed = dismissed + 1 "
-                                f"      end "
-                                f"    end "
-                                f"  end "
-                                f"end; "
-                                f'print("DISMISSED|" .. dismissed); '
-                                f'print("{lq.SENTINEL}")'
-                            )
-                            if any(
-                                "DISMISSED|" in l and not l.endswith("|0")
-                                for l in dismiss_lines
-                            ):
-                                log.info(
-                                    "Auto-dismissed corrupted production for: %s",
-                                    city_names,
-                                )
-                                resolved_any = True
-                                continue
-                    except Exception:
-                        log.debug("Corruption check failed", exc_info=True)
-
                     # Empty-queue detection: RequestOperation can silently
                     # no-op, leaving cities with size==0 queues that block
                     # turn advancement. Name them in the blocker so the
@@ -1099,7 +1055,7 @@ async def _resolve_local_blockers(
                             f"local empty = {{}}; "
                             f"for i, c in Players[me]:GetCities():Members() do "
                             f"  local bq = c:GetBuildQueue(); "
-                            f"  if bq:GetSize() == 0 then "
+                            f"  if bq:GetSize() == 0 or bq:GetCurrentProductionTypeHash() == 0 then "
                             f'    table.insert(empty, Locale.Lookup(c:GetName()) .. " (id:" .. c:GetID() .. ")") '
                             f"  end "
                             f"end; "
@@ -1189,96 +1145,17 @@ async def _resolve_local_blockers(
                     hard_blockers.append((blocking_type, enhanced_msg))
                     continue
 
-                # --- Stale promotion notifications ---
-                # GameCore SetPromotion doesn't consume XP or advance level,
-                # so CanPromote() perpetually returns TRUE. Use XP-threshold
-                # formula (matching promote_unit's post-promote dismiss) to
-                # determine if any unit genuinely has enough XP for another
-                # promotion: needed = T1 * (promoCount+1) * (promoCount+2) / 2
                 if blocking_type == "ENDTURN_BLOCKING_UNIT_PROMOTION":
-                    try:
-                        # Step 1 (GameCore): Check XP formula AND zero out stored
-                        # promotions on units that don't genuinely need one.
-                        # ChangeStoredPromotions zeroes the engine counter that
-                        # causes the blocker to regenerate after Dismiss().
-                        check_lines = await gs.conn.execute_read(
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"local anyNeed = false; "
-                            f"local cleared = 0; "
-                            f"for i, u in Players[me]:GetUnits():Members() do "
-                            f"  if u:GetX() ~= -9999 then "
-                            f"    local ok, exp = pcall(function() return u:GetExperience() end); "
-                            f"    if ok and exp then "
-                            f"      local ui = GameInfo.Units[u:GetType()]; "
-                            f'      local promClass = ui and ui.PromotionClass or ""; '
-                            f'      if promClass ~= "" then '
-                            f"        local promoCount = 0; "
-                            f"        for p in GameInfo.UnitPromotions() do "
-                            f"          if p.PromotionClass == promClass and exp:HasPromotion(p.Index) then "
-                            f"            promoCount = promoCount + 1 "
-                            f"          end "
-                            f"        end; "
-                            f"        local t1 = exp:GetExperienceForNextLevel(); "
-                            f"        local xp = exp:GetExperiencePoints(); "
-                            f"        local needed = t1 * (promoCount + 1) * (promoCount + 2) / 2; "
-                            f"        if xp >= needed then "
-                            f"          anyNeed = true "
-                            f"        else "
-                            f"          local stored = 0; "
-                            f"          pcall(function() stored = exp:GetStoredPromotions() end); "
-                            f"          if stored > 0 then "
-                            f"            pcall(function() exp:ChangeStoredPromotions(-stored) end); "
-                            f"            cleared = cleared + 1 "
-                            f"          end "
-                            f"        end "
-                            f"      end "
-                            f"    end "
-                            f"  end "
-                            f"end; "
-                            f'print(anyNeed and "NEEDS_PROMO" or ("NO_PROMO_NEEDED|cleared=" .. cleared)); '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        needs_promo = any(
-                            "NEEDS_PROMO" == l.strip() for l in check_lines
-                        )
-                        log.debug(
-                            "Promotion blocker: needs_promo=%s (check=%s)",
-                            needs_promo,
-                            [l for l in check_lines if "PROMO" in l or "cleared" in l],
-                        )
-                        if not needs_promo:
-                            # Step 2: InGame dismiss — NotificationManager is InGame-only.
-                            # Dismiss BOTH the end-turn blocker AND the regular notification
-                            # (NOTIFICATION_UNIT_PROMOTION_AVAILABLE) which is a separate
-                            # object that regenerates every turn due to stale CanPromote().
-                            await gs.conn.execute_write(
-                                f"local me = Game.GetLocalPlayer(); "
-                                f"local list = NotificationManager.GetList(me); "
-                                f"if list then "
-                                f"  for _, nid in ipairs(list) do "
-                                f"    local e = NotificationManager.Find(me, nid); "
-                                f"    if e and not e:IsDismissed() then "
-                                f"      local bt = e:GetEndTurnBlocking(); "
-                                f"      if bt and bt == EndTurnBlockingTypes.ENDTURN_BLOCKING_UNIT_PROMOTION then "
-                                f"        pcall(function() NotificationManager.SendActivated(me, nid) end); "
-                                f"        pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                                f"      else "
-                                f"        local tn = ''; "
-                                f"        pcall(function() tn = e:GetTypeName() end); "
-                                f"        if tn == 'NOTIFICATION_UNIT_PROMOTION_AVAILABLE' then "
-                                f"          pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                                f"        end "
-                                f"      end "
-                                f"    end "
-                                f"  end "
-                                f"end; "
-                                f'print("{lq.SENTINEL}")'
-                            )
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug(
-                            "Promotion notification auto-clear failed", exc_info=True
+                    # Free promotions and different game speeds invalidate XP
+                    # heuristics. Only the native popup choices are actionable.
+                    eligible = [
+                        u.unit_id for u in await gs.get_units() if u.needs_promotion
+                    ]
+                    if eligible:
+                        return (
+                            "Cannot end turn — UNIT_PROMOTION | "
+                            f"unit_id={', '.join(map(str, eligible))}. "
+                            "Check get_unit_promotions for each unit, then promote_unit."
                         )
                     hard_blockers.append((blocking_type, blocking_msg))
                     continue
@@ -1544,9 +1421,7 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         lua = build_checked_end_turn(turn_at_entry, background, expected)
         # If the reply is lost after dispatch, preserve the pending action.
         gs._last_snapshot = snap_before
-        gs._pending_end_turn = True
-        gs._pending_end_turn_from = turn_before
-        gs._turn_acknowledged = False
+        gs.begin_turn_request(turn_before)
         reply = await gs.conn.execute_write(lua)
         gs._turn_acknowledged = "OK:TURN_ENDED" in reply
         if "OK:TURN_ENDED" not in reply and any(

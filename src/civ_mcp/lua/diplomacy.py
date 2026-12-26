@@ -7,7 +7,6 @@ from civ_mcp.lua._helpers import (
     SENTINEL,
     _bail,
     _bail_lua,
-    _lua_close_diplo_session,
     _require_feature,
     lua_ident,
     lua_int,
@@ -426,7 +425,12 @@ print("{SENTINEL}")
 
 
 def build_diplomacy_respond(
-    other_player_id: int, response: str, expected_session_id: int | None = None
+    other_player_id: int,
+    response: str,
+    expected_session_id: int | None = None,
+    *,
+    expected_turn: int | None = None,
+    expected_buttons: str | None = None,
 ) -> str:
     """Recheck the session and live controls in the same frame as the reply.
 
@@ -442,10 +446,16 @@ def build_diplomacy_respond(
 local me = Game.GetLocalPlayer()
 local other = {lua_int(other_player_id)}
 local expected = {expected}
+local expectedTurn = {"nil" if expected_turn is None else lua_int(expected_turn)}
+if expectedTurn and Game.GetCurrentGameTurn() ~= expectedTurn then {_bail("ERR:TURN_CHANGED|Check get_game_overview.")} end
 local sid = DiplomacyManager.FindOpenSessionID(me, other)
 if sid == nil or sid < 0 then {_bail("ERR:NO_SESSION")} end
 if expected and sid ~= expected then {_bail("ERR:SESSION_CHANGED|Check get_pending_diplomacy again.")} end
-local phase = conversation(other)
+local phase, labels = conversation(other)
+local expectedLabels = {"nil" if expected_buttons is None else lua_str(expected_buttons)}
+if expectedLabels and phase == "ACTIVE" and labels ~= expectedLabels then
+    {_bail("ERR:CHOICES_CHANGED|Review get_pending_diplomacy. Nothing sent.")}
+end
 if phase == "DEAL" then {_bail("ERR:DEAL_VIEW|Check get_pending_trades before responding.")} end
 if phase == "GOODBYE" then
     DiplomacyManager.CloseSession(sid)
@@ -479,64 +489,85 @@ print("{SENTINEL}")
 """
 
 
-def build_send_diplo_action(other_player_id: int, action_name: str) -> str:
-    """Send a proactive diplomatic action and detect acceptance/rejection.
-
-    action_name is e.g. DIPLOMATIC_DELEGATION, DECLARE_FRIENDSHIP, DENOUNCE,
-    RESIDENT_EMBASSY, DECLARE_SURPRISE_WAR, DECLARE_FORMAL_WAR, etc.
-
-    Open Borders is NOT supported here — it's a trade deal, not a diplomatic
-    action. Use propose_trade with AGREEMENT/OPEN_BORDERS items instead.
-
-    Key discovery: RequestSession uses DIFFERENT action strings from DIPLOACTION_ names:
-    - DECLARE_FRIENDSHIP -> session string "DECLARE_FRIEND" (not "DECLARE_FRIENDSHIP")
-    - Others use same name as action_name
-
-    Flow: RequestSession -> 2x AddResponse(POSITIVE) -> CloseSession
-    No AddStatement needed (that crashes on mismatched session types).
-    """
-    lua_ident(action_name, "action")
-    # Map action_name to the correct RequestSession string
-    # Game source: DiplomacyActionView.lua line 472 uses "DECLARE_FRIEND"
-    session_string_map = {
-        "DECLARE_FRIENDSHIP": "DECLARE_FRIEND",
-        "DIPLOMATIC_DELEGATION": "DIPLOMATIC_DELEGATION",
-        "RESIDENT_EMBASSY": "RESIDENT_EMBASSY",
-        "DENOUNCE": "DENOUNCE",
-        # War declarations — session strings match action names
-        "DECLARE_SURPRISE_WAR": "DECLARE_SURPRISE_WAR",
-        "DECLARE_FORMAL_WAR": "DECLARE_FORMAL_WAR",
-        "DECLARE_HOLY_WAR": "DECLARE_HOLY_WAR",
-        "DECLARE_LIBERATION_WAR": "DECLARE_LIBERATION_WAR",
-        "DECLARE_RECONQUEST_WAR": "DECLARE_RECONQUEST_WAR",
-        "DECLARE_PROTECTORATE_WAR": "DECLARE_PROTECTORATE_WAR",
-        "DECLARE_COLONIAL_WAR": "DECLARE_COLONIAL_WAR",
-        "DECLARE_TERRITORIAL_WAR": "DECLARE_TERRITORIAL_WAR",
+_WAR_ACTIONS = frozenset(
+    {
+        "DECLARE_SURPRISE_WAR",
+        "DECLARE_FORMAL_WAR",
+        "DECLARE_HOLY_WAR",
+        "DECLARE_LIBERATION_WAR",
+        "DECLARE_RECONQUEST_WAR",
+        "DECLARE_PROTECTORATE_WAR",
+        "DECLARE_COLONIAL_WAR",
+        "DECLARE_TERRITORIAL_WAR",
+        "DECLARE_GOLDEN_WAR",
+        "DECLARE_WAR_OF_RETRIBUTION",
+        "DECLARE_IDEOLOGICAL_WAR",
     }
-    is_war = action_name.endswith("_WAR") and action_name.startswith("DECLARE_")
-    session_str = session_string_map.get(action_name, action_name)
+)
 
-    # War declarations use CanDeclareWarOn; other actions use IsDiplomaticActionValid
-    if is_war:
-        validation_block = f"""
+
+def _lua_diplo_preflight(other_player_id: int) -> str:
+    """Never replace, answer or dismiss an existing exchange to start another one."""
+    target = lua_int(other_player_id, "other_player_id")
+    if not 0 <= target <= 62:
+        raise ValueError("Invalid player ID. Check get_diplomacy.")
+    return f"""
 local me = Game.GetLocalPlayer()
+local target = {target}
 local pDiplo = Players[me]:GetDiplomacy()
-local target = {other_player_id}
-local action = "{action_name}"
+if me == target or not Players[target] or not Players[target]:IsAlive() then
+    {_bail("ERR:INVALID_PLAYER|Check get_diplomacy.")}
+end
+if not pDiplo:HasMet(target) then {_bail(f"ERR:NOT_MET|Have not met player {target}")} end
+local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
+if DiplomacyManager.HasQueuedSession and DiplomacyManager.HasQueuedSession(me) ~= false then
+    {_bail("ERR:ACTIVE_SESSION|Check get_pending_diplomacy and get_pending_trades before starting another exchange.")}
+end
+for i = 0, 62 do
+    if i ~= me and Players[i] then
+        local existing = DiplomacyManager.FindOpenSessionID(me, i)
+        if existing and existing >= 0 then
+            {_bail("ERR:ACTIVE_SESSION|Check get_pending_diplomacy and get_pending_trades before starting another exchange.")}
+        end
+    end
+end
+local function pending()
+    return DealManager.HasPendingDeal(me, target) or DealManager.HasPendingDeal(target, me)
+end
+if pending() then
+    {_bail("ERR:TRADE_PENDING|An exchange is already pending. Check get_pending_trades and get_pending_diplomacy. Do not resend.")}
+end
+"""
+
+
+def build_send_diplo_action(other_player_id: int, action_name: str) -> str:
+    """Follow the native action view. A new session never authorizes a reply."""
+    lua_ident(action_name, "action")
+    if action_name not in _WAR_ACTIONS and action_name not in {
+        "DECLARE_FRIENDSHIP",
+        "DIPLOMATIC_DELEGATION",
+        "RESIDENT_EMBASSY",
+        "DENOUNCE",
+    }:
+        return _bail(
+            "ERR:INVALID_ACTION|Unknown diplomatic action. Check get_diplomacy."
+        )
+    session_str = (
+        "DECLARE_FRIEND" if action_name == "DECLARE_FRIENDSHIP" else action_name
+    )
+    if action_name in _WAR_ACTIONS:
+        validation_block = f"""
 if pDiplo:IsAtWarWith(target) then
     {_bail("ERR:ALREADY_AT_WAR|Already at war with this player")}
 end
-local canWar = false
-pcall(function() canWar = pDiplo:CanDeclareWarOn(target) end)
-if not canWar then
-    {_bail("ERR:CANNOT_DECLARE_WAR|Cannot declare war. Possible reasons: friendship/alliance active, 10-turn peace cooldown, or target is invalid.")}
+if not pDiplo:CanDeclareWarOn(target) then
+    {_bail("ERR:CANNOT_DECLARE_WAR|Check friendships, alliances and the peace cooldown.")}
+end
+if action ~= "DECLARE_SURPRISE_WAR" and not pDiplo:IsDiplomaticActionValid("DIPLOACTION_" .. action, target, false) then
+    {_bail("ERR:INVALID_WAR|This casus belli is unavailable. Check get_diplomacy.")}
 end"""
     else:
         validation_block = f"""
-local me = Game.GetLocalPlayer()
-local pDiplo = Players[me]:GetDiplomacy()
-local target = {other_player_id}
-local action = "{action_name}"
 local fullAction = "DIPLOACTION_" .. action
 local valid, results = pDiplo:IsDiplomaticActionValid(fullAction, target, true)
 if not valid then
@@ -567,101 +598,56 @@ if not valid then
     {_bail_lua('"ERR:INVALID|" .. reasons')}
 end"""
 
-    # War declarations leave the session open so the leader animation plays.
-    # Python schedules cleanup after ~8s via build_war_diplo_cleanup().
-    close_session_lua = "" if is_war else "    DiplomacyManager.CloseSession(sid)"
-    cleanup_lua = "" if is_war else _lua_close_diplo_session()
-
     return f"""
+{_lua_diplo_preflight(other_player_id)}
+local action = "{action_name}"
 {validation_block}
--- Clean stale session for THIS target only (not all session IDs).
--- Mass-closing sessions via IsSessionIDOpen loop corrupts AI diplomacy state.
-local staleSid = DiplomacyManager.FindOpenSessionID(me, target)
-if staleSid and staleSid >= 0 then
-    DiplomacyManager.CloseSession(staleSid)
+if DiplomacyManager.RequestSession(me, target, "{session_str}") == false then
+    {_bail("ERR:SESSION_REFUSED|Check get_pending_diplomacy.")}
 end
--- Open session with the correct action string
-DiplomacyManager.RequestSession(me, target, "{session_str}")
 local sid = DiplomacyManager.FindOpenSessionID(me, target)
-local sessionCompleted = false
-if sid and sid >= 0 then
-    DiplomacyManager.AddResponse(sid, me, "POSITIVE")
-    DiplomacyManager.AddResponse(sid, me, "POSITIVE")
-{close_session_lua}
-    sessionCompleted = true
-end
-{cleanup_lua}
--- Report result.
--- NOTE: All post-state queries (HasDelegationAt, HasEmbassyAt, IsDiplomaticActionValid,
--- GetGoldBalance, GetVisibilityOn) are STALE same-frame after CloseSession. The C++ engine
--- commits state changes on the next frame. So we cannot reliably detect acceptance by
--- comparing pre/post state. Instead: IsDiplomaticActionValid passed the pre-check (line above),
--- meaning the action was valid. If the session completed, the game accepted it.
-local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
-if action:find("_WAR") then
-    local atWar = pDiplo:IsAtWarWith(target)
-    if atWar then
-        print("OK:WAR_DECLARED|" .. action .. " on " .. name .. " — now at war")
-    else
-        print("WARN:WAR_UNCERTAIN|" .. action .. " session completed but war state not yet confirmed for " .. name .. ". Check next turn.")
-    end
-elseif action == "DIPLOMATIC_DELEGATION" then
-    if sessionCompleted then
-        print("OK:ACCEPTED|" .. name .. " accepted your delegation")
-    else
-        print("OK:ACCEPTED|Delegation sent to " .. name)
-    end
-elseif action == "RESIDENT_EMBASSY" then
-    print("OK:ACCEPTED|" .. name .. " accepted your embassy")
-elseif action == "DECLARE_FRIENDSHIP" then
-    print("OK:ACCEPTED|" .. name .. " accepted your friendship declaration")
-elseif action == "DENOUNCE" then
-    print("OK:SENT|Denounced " .. name)
-else
-    print("OK:SENT|" .. action .. " sent to " .. name)
-end
+print("OK:REQUESTED|" .. tostring(sid or -1) .. "|" .. name)
 print("{SENTINEL}")
 """
 
 
-def build_war_close_session(other_player_id: int) -> str:
-    """Phase 1: close the war diplomacy session (InGame context).
-
-    After this, DiplomacyActionView transitions to OVERVIEW_MODE (intel screen).
-    Must wait ~1s for the engine event to process before phase 2.
-    """
-    sentinel = SENTINEL
+def build_diplomatic_outcome(other_player_id: int, action_name: str) -> str:
+    """Read a later frame. A closed animation tells us nothing about acceptance."""
+    action = lua_ident(action_name, "action")
+    if action in _WAR_ACTIONS:
+        check = "return pDiplo:IsAtWarWith(target) == true"
+    elif action.startswith("ALLIANCE_"):
+        check = f"""
+        local row = GameInfo.Alliances["{action}"]
+        return row and Players[target]:GetDiplomaticAI():GetDiplomaticStateIndex(me) == 0
+            and pDiplo:GetAllianceType(target) == row.Index
+"""
+    else:
+        check = {
+            "DIPLOMATIC_DELEGATION": "return pDiplo:HasDelegationAt(target) == true",
+            "RESIDENT_EMBASSY": "return pDiplo:HasEmbassyAt(target) == true",
+            "MAKE_PEACE": "return pDiplo:IsAtWarWith(target) == false",
+            "DECLARE_FRIENDSHIP": "return Players[target]:GetDiplomaticAI():GetDiplomaticStateIndex(me) == 1",
+            "DENOUNCE": "return pDiplo:HasDenounced(target) == true",
+        }.get(action)
+        if check is None:
+            return _bail("ERR:INVALID_ACTION|Check get_diplomacy.")
     return f"""
-local me = Game.GetLocalPlayer()
-local target = {other_player_id}
+{_LUA_DIPLOMACY_VIEW}
+{_LUA_CONVERSATION}
+local me, target = Game.GetLocalPlayer(), {lua_int(other_player_id)}
+local pDiplo = Players[me]:GetDiplomacy()
+local ok, confirmed = pcall(function() {check} end)
 local sid = DiplomacyManager.FindOpenSessionID(me, target)
+local phase = "IDLE"
 if sid and sid >= 0 then
-    DiplomacyManager.CloseSession(sid)
+    phase = conversation(target)
+elseif DealManager.HasPendingDeal(me, target) or DealManager.HasPendingDeal(target, me) then
+    phase = "PENDING"
 end
-print("OK:SESSION_CLOSED")
-print("{sentinel}")
-"""
-
-
-def build_war_dismiss_view() -> str:
-    """Phase 2: force-dismiss DiplomacyActionView from OVERVIEW_MODE (InGame context).
-
-    NaturalWonderPopup_Shown triggers OnBlockingPopupShown → OnForceClose →
-    CloseFocusedState(true) → Close() which calls UninitializeView + ShowIngameUI
-    (balancing InitializeView's HideIngameUI).  NaturalWonderPopup_Closed then
-    balances NW's own BulkHide(true) entry.
-
-    Must be called in a SEPARATE Lua execution from CloseSession — the engine
-    fires OnDiplomacySessionClosed asynchronously, so the view needs a frame to
-    transition from CONVERSATION_MODE to OVERVIEW_MODE first.
-    """
-    return """
-LuaEvents.NaturalWonderPopup_Shown()
-LuaEvents.NaturalWonderPopup_Closed()
-pcall(function() Events.HideLeaderScreen() end)
-print("OK:VIEW_DISMISSED")
+print("OUTCOME|" .. (ok and confirmed and "YES" or "UNKNOWN") .. "|" .. tostring(sid or -1) .. "|" .. phase)
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+"""
 
 
 def build_deal_options_query(other_player_id: int) -> str:
@@ -794,11 +780,34 @@ def parse_deal_options_response(lines: list[str]) -> DealOptions:
     return opts
 
 
+# An offer can change within a single session. Recompute this description
+# in the exact frame that sends the reply. It contains no translated UI text.
+_OFFER_TERMS = """
+local function describeTerms(deal, me, other, sid)
+    local terms = {}
+    for item in deal:Items() do
+        local owner = item:GetFromPlayerID()
+        if owner ~= me and owner ~= other then return nil end
+        local fields = {owner, item:GetType(), item:GetSubType() or -1,
+            item:GetValueType() or -1, item:GetAmount() or 0, item:GetDuration() or 0}
+        for n = 1, 6 do
+            if type(fields[n]) ~= "number" or fields[n] % 1 ~= 0 then return nil end
+        end
+        terms[#terms + 1] = table.concat(fields,",")
+    end
+    if #terms == 0 or #terms ~= deal:GetItemCount() then return nil end
+    table.sort(terms)
+    return table.concat({Game.GetCurrentGameTurn(), me, other, sid, table.concat(terms,";")},":")
+end
+"""
+
+
 def build_pending_deals_query() -> str:
     """Scan all met players for incoming trade deal offers (InGame context)."""
     return (
         _LUA_DIPLOMACY_VIEW
         + _LUA_INCOMING_DEAL
+        + _OFFER_TERMS
         + """
 local me = Game.GetLocalPlayer()
 local pDiplo = Players[me]:GetDiplomacy()
@@ -823,6 +832,8 @@ for i = 0, 62 do
             local civName = Locale.Lookup(cfg:GetCivilizationShortDescription())
             local leaderName = Locale.Lookup(cfg:GetLeaderName())
             print("DEAL|" .. i .. "|" .. civName:gsub("|","/") .. "|" .. leaderName:gsub("|","/"))
+            local read, terms = pcall(describeTerms, deal, me, i, sid)
+            if read and terms then print("TERMS|" .. i .. "|" .. terms) end
             for item in deal:Items() do
                 local fromID = item:GetFromPlayerID()
                 local iType = item:GetType()
@@ -842,22 +853,31 @@ for i = 0, 62 do
                 elseif iType == DealItemTypes.AGREEMENTS then
                     typeName = "AGREEMENT"
                     if subType == DealAgreementTypes.OPEN_BORDERS then itemName = "Open Borders"
-                    elseif subType == DealAgreementTypes.JOINT_WAR then itemName = "Joint War"
-                    elseif subType == DealAgreementTypes.ALLIANCE then
-                        local aNames = {"Research","Cultural","Economic","Military","Religious"}
-                        itemName = (valueType >= 0 and valueType < 5 and aNames[valueType+1] or "Unknown") .. " Alliance"
-                    else itemName = "" end
+                    elseif subType and subType == DealAgreementTypes.JOINT_WAR then itemName = "Joint War against player " .. valueType
+                    elseif subType and subType == DealAgreementTypes.MAKE_PEACE then itemName = "Make Peace"
+                    elseif subType and subType == DealAgreementTypes.ALLIANCE then
+                        itemName = "Alliance #" .. valueType
+                        pcall(function()
+                            for row in GameInfo.Alliances() do
+                                if row.Index == valueType or row.Hash == valueType or DB.MakeHash(row.AllianceType) == valueType then
+                                    itemName = row.AllianceType
+                                    break
+                                end
+                            end
+                        end)
+                    else itemName = "Agreement #" .. tostring(subType) .. " target " .. valueType end
                 elseif iType == DealItemTypes.FAVOR then
                     typeName = "FAVOR"
                     itemName = "Diplomatic Favor"
                 elseif iType == DealItemTypes.CITIES then
                     typeName = "CITY"
-                    itemName = "City"
+                    itemName = "City #" .. valueType
                 elseif iType == DealItemTypes.GREATWORK then
                     typeName = "GREAT_WORK"
-                    itemName = "Great Work"
+                    itemName = "Great Work #" .. valueType
                 end
-                if itemName ~= "" and itemName ~= "Unknown" then
+                if itemName == "Unknown" then itemName = "Unknown term #" .. tostring(iType) .. " value " .. valueType end
+                if itemName ~= "" then
                     local fromTag = "THEM"
                     if fromID == me then fromTag = "US" end
                     print("ITEM|" .. i .. "|" .. fromTag .. "|" .. typeName .. "|" .. itemName:gsub("|","/") .. "|" .. amount .. "|" .. duration)
@@ -871,7 +891,9 @@ print("{SENTINEL}")
     )
 
 
-def build_respond_to_deal(other_player_id: int, accept: bool) -> str:
+def build_respond_to_deal(
+    other_player_id: int, accept: bool, *, expected_terms: str | None = None
+) -> str:
     """Accept or reject a pending trade deal (InGame context)."""
     action = "DealProposalAction.ACCEPTED" if accept else "DealProposalAction.REJECTED"
     verb = "ACCEPTED" if accept else "REJECTED"
@@ -880,13 +902,24 @@ def build_respond_to_deal(other_player_id: int, accept: bool) -> str:
 {_LUA_INCOMING_DEAL}
 local me = Game.GetLocalPlayer()
 local target = {lua_int(other_player_id, "other_player_id")}
+{_OFFER_TERMS}
 local sid = DiplomacyManager.FindOpenSessionID(me, target)
-if not incomingDeal(me, target, sid) then
+local deal = incomingDeal(me, target, sid)
+if not deal then
     {_bail(f"ERR:NO_DEAL|No active incoming deal with player {other_player_id}. Check get_pending_diplomacy for other encounters.")}
+end
+local expected = {"nil" if expected_terms is None else lua_str(expected_terms)}
+if expected then
+    local ok, current = pcall(describeTerms,deal,me,target,sid)
+    if not ok or not current or current ~= expected then
+        {_bail("ERR:OFFER_CHANGED|The turn, session or terms changed. Review get_pending_trades. Nothing sent.")}
+    end
 end
 -- The game processes the reply asynchronously. A forced CloseSession loop
 -- could close the next encounter with this leader before it can be answered.
-DealManager.SendWorkingDeal({action}, me, target)
+if DealManager.SendWorkingDeal({action}, me, target) == false then
+    {_bail("ERR:REPLY_REFUSED|Recheck get_pending_trades and get_pending_diplomacy.")}
+end
 local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
 print("OK:DEAL_{verb}|" .. name)
 print("{SENTINEL}")
@@ -957,38 +990,16 @@ def _lua_trade_preflight(
     other_player_id: int, offer_items: list[dict], request_items: list[dict]
 ) -> str:
     """Shared validation, before opening a session or modifying any draft."""
-    target = lua_int(other_player_id, "other_player_id")
     return f"""
 {_lua_require_deal_items(offer_items, request_items)}
-local me = Game.GetLocalPlayer()
-local target = {target}
-local pDiplo = Players[me]:GetDiplomacy()
-if not pDiplo:HasMet(target) then {_bail(f"ERR:NOT_MET|Have not met player {target}")} end
+{_lua_diplo_preflight(other_player_id)}
 if pDiplo:IsAtWarWith(target) then {_bail("ERR:AT_WAR|Cannot trade while at war")} end
-local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
-for i = 0, 62 do
-    if i ~= me and Players[i] then
-        local existing = DiplomacyManager.FindOpenSessionID(me, i)
-        if existing and existing >= 0 then
-            {_bail("ERR:ACTIVE_SESSION|Check get_pending_diplomacy and get_pending_trades before opening a trade.")}
-        end
-    end
-end
-local function pending()
-    return DealManager.HasPendingDeal(me, target) or DealManager.HasPendingDeal(target, me)
-end
-if pending() then
-    {_bail("ERR:TRADE_PENDING|An exchange is already pending. Check get_pending_trades and get_pending_diplomacy. Do not resend.")}
-end
 """
 
 
-def _lua_prepare_trade(
-    other_player_id: int, offer_items: list[dict], request_items: list[dict]
-) -> str:
-    """Open an empty negotiation for a direct proposal."""
+def _lua_open_negotiation() -> str:
+    """Open an empty negotiation for a direct proposal after preflight."""
     return f"""
-{_lua_trade_preflight(other_player_id, offer_items, request_items)}
 -- Opening a pre-populated deal can automatically send INSPECT before our
 -- PROPOSED/EQUALIZE. Open with a clean draft and add the requested terms next.
 DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
@@ -1029,9 +1040,15 @@ def build_propose_trade(
 ) -> str:
     """Submit the requested terms once. The AI replies asynchronously."""
     return f"""
-{_lua_prepare_trade(other_player_id, offer_items, request_items)}
+{_lua_trade_preflight(other_player_id, offer_items, request_items)}
+{_lua_open_negotiation()}
 {_lua_populate_trade(offer_items, request_items)}
-DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target)
+if pending() or not ownSession() then
+    {_bail("ERR:TRADE_CHANGED|Nothing sent. Check get_pending_trades and get_pending_diplomacy.")}
+end
+if DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target) == false then
+    {_bail("ERR:TRADE_REFUSED|Check get_pending_trades before trying other terms.")}
+end
 -- INCOMING can still contain a preview or a prior deal in this frame.
 -- PROPOSED does not authorize accepting a different offer or closing a session.
 print("OK:PROPOSED|Trade proposed with " .. name)
@@ -1155,7 +1172,9 @@ end
 local function active()
     return "ERR:ACTIVE_SESSION|The preview changed. Recheck diplomacy and trades. No proposal sent."
 end
-function q.advance()
+-- The polling request owns the output channel. Capturing this chunk's
+-- print would tag the quote as an old response after the next frame.
+function q.advance(emit)
     if Game.GetLocalPlayer() ~= me or Game.GetCurrentGameTurn() ~= turn or q.changed then
         return active()
     end
@@ -1177,11 +1196,11 @@ function q.advance()
         end
         if not q.idle then q.idle = true; return "PREVIEW|VERIFYING" end
         if q.error then return q.error end
-        print("CIV|" .. target .. "|" .. name:gsub("|","/"))
-        print("PROPOSED_ITEMS")
-        for _, row in ipairs(q.proposed) do print(row) end
-        print("AI_COUNTER")
-        for _, row in ipairs(q.counter) do print(row) end
+        emit("CIV|" .. target .. "|" .. name:gsub("|","/"))
+        emit("PROPOSED_ITEMS")
+        for _, row in ipairs(q.proposed) do emit(row) end
+        emit("AI_COUNTER")
+        for _, row in ipairs(q.counter) do emit(row) end
         return "PREVIEW_DONE"
     end
     if not opened then
@@ -1254,7 +1273,7 @@ if {str(cancel).lower()} then
     q.detach()
     {_bail("PREVIEW_CANCELLED")}
 end
-local ok, status = pcall(q.advance)
+local ok, status = pcall(q.advance, print)
 if not ok or not status then
     status = "ERR:PREVIEW_UNCONFIRMED|Could not verify the quote. Check pending trades before retrying."
 end
@@ -1305,114 +1324,79 @@ def parse_test_trade_response(lines: list[str]) -> TestTradeResult:
     return result
 
 
-def build_form_alliance(other_player_id: int, alliance_type: str) -> str:
-    """Form an alliance with another civilization (InGame context).
+def _lua_agreement(agreement: str, alliance_key: str | None = None) -> str:
+    """Validate the complete outgoing agreement. Never accept an incoming copy."""
+    value = (
+        f'((DB and DB.MakeHash and DB.MakeHash("{alliance_key}")) or GameInfo.Alliances["{alliance_key}"].Hash)'
+        if alliance_key
+        else "nil"
+    )
+    return f"""
+local kind = DealAgreementTypes.{agreement}
+local value = {value}
+if not kind or ("{agreement}" == "ALLIANCE" and type(value) ~= "number") then
+    {_bail("ERR:INVALID_AGREEMENT|This agreement is unavailable.")}
+end
+{_lua_open_negotiation()}
+local function prepare()
+    if not kind or deal:GetItemCount() ~= 0 then return false end
+    local item = deal:AddItemOfType(DealItemTypes.AGREEMENTS, me)
+    if not item then return false end
+    item:SetSubType(kind)
+    if value then item:SetValueType(value) end
+    item:SetLocked(true)
+    -- Native validation can add the bilateral counterpart. No concessions.
+    deal:Validate()
+    if not deal:IsValid() then return false end
+    local seen, count = {{}}, 0
+    for term in deal:Items() do
+        local owner = term:GetFromPlayerID()
+        if (owner ~= me and owner ~= target) or seen[owner]
+            or term:GetType() ~= DealItemTypes.AGREEMENTS or term:GetSubType() ~= kind
+            or (value and term:GetValueType() ~= value) then return false end
+        seen[owner], count = true, count + 1
+    end
+    return seen[me] and count == deal:GetItemCount()
+end
+local ok, prepared = pcall(prepare)
+if not ok or not prepared or pending() or not ownSession() then
+    {_bail("ERR:AGREEMENT_UNCONFIRMED|No proposal submitted. Check get_pending_diplomacy and get_pending_trades.")}
+end
+if DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target) == false then
+    {_bail("ERR:TRADE_REFUSED|Check get_pending_trades and get_pending_diplomacy.")}
+end
+print("OK:PROPOSED|" .. sid .. "|" .. name)
+print("{SENTINEL}")
+"""
 
-    alliance_type: MILITARY, RESEARCH, CULTURAL, ECONOMIC, RELIGIOUS
-    """
+
+def build_form_alliance(other_player_id: int, alliance_type: str) -> str:
+    """Propose only the named alliance and leave any counter-offer for review."""
     lua_ident(alliance_type, "alliance_type")
     alliance_key = f"ALLIANCE_{alliance_type.upper()}"
     return f"""
 {_require_feature("alliance_types")}
-local me = Game.GetLocalPlayer()
-local target = {other_player_id}
-local allianceRow = GameInfo.Alliances["{alliance_key}"]
-local type_idx = allianceRow and allianceRow.Index or 0
-local pDiplo = Players[me]:GetDiplomacy()
-if not Players[target] or not Players[target]:IsAlive() then {_bail("ERR:INVALID_PLAYER|Player not found")} end
-if not pDiplo:HasMet(target) then {_bail("ERR:NOT_MET|Have not met this civilization")} end
+{_lua_diplo_preflight(other_player_id)}
+if not GameInfo.Alliances["{alliance_key}"] then {_bail("ERR:INVALID_ALLIANCE|Check the alliance type.")} end
 if pDiplo:IsAtWarWith(target) then {_bail("ERR:AT_WAR|Cannot ally while at war")} end
-local ai = Players[target]:GetDiplomaticAI()
-local stateIdx = ai:GetDiplomaticStateIndex(me)
+local stateIdx = Players[target]:GetDiplomaticAI():GetDiplomaticStateIndex(me)
 if stateIdx == 0 then {_bail("ERR:ALREADY_ALLIED|Already in an alliance")} end
 if stateIdx ~= 1 then {_bail("ERR:NOT_FRIENDS|Must be declared friends first")} end
-local hasDiploService = false
-pcall(function()
-    local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
-    if civic then hasDiploService = Players[me]:GetCulture():HasCivic(civic.Index) end
-end)
-if not hasDiploService then {_bail("ERR:NO_CIVIC|Diplomatic Service civic required for alliances")} end
-local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
-if not DealManager.HasPendingDeal(me, target) then
-    DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
+local civic = GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"]
+if not civic or not Players[me]:GetCulture():HasCivic(civic.Index) then
+    {_bail("ERR:NO_CIVIC|Diplomatic Service civic required for alliances")}
 end
-local deal = DealManager.GetWorkingDeal(DealDirection.OUTGOING, me, target)
-if not deal then {_bail("ERR:NO_DEAL_OBJECT|Failed to get working deal")} end
-do local ai_item = deal:AddItemOfType(DealItemTypes.AGREEMENTS, me)
-if ai_item then ai_item:SetSubType(DealAgreementTypes.ALLIANCE) pcall(function() ai_item:SetValueType(type_idx) end) end end
-DiplomacyManager.RequestSession(me, target, "MAKE_DEAL")
-DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target)
-local sid = DiplomacyManager.FindOpenSessionID(me, target)
-local result = "PROPOSED"
-if sid and sid >= 0 then
-    local ok, respDeal = pcall(function()
-        return DealManager.GetWorkingDeal(DealDirection.INCOMING, me, target)
-    end)
-    if ok and respDeal then
-        local itemCount = 0
-        pcall(function() itemCount = respDeal:GetItemCount() or 0 end)
-        if itemCount > 0 then
-            DealManager.SendWorkingDeal(DealProposalAction.ACCEPTED, me, target)
-            result = "ACCEPTED"
-        else
-            result = "REJECTED"
-        end
-    else
-        result = "REJECTED"
-    end
-    {_lua_close_diplo_session()}
-end
-local postState = Players[target]:GetDiplomaticAI():GetDiplomaticStateIndex(me)
-if postState == 0 then
-    local aNames = {{"RESEARCH","CULTURAL","ECONOMIC","MILITARY","RELIGIOUS"}}
-    local typeName = "{alliance_type}"
-    local ok3, aType = pcall(function() return pDiplo:GetAllianceType(target) end)
-    if ok3 and aType and aType >= 0 then typeName = aNames[aType+1] or typeName end
-    print("OK:ACCEPTED|" .. typeName .. " alliance formed with " .. name)
-else
-    if result == "REJECTED" then
-        print("OK:REJECTED|" .. name .. " rejected the " .. "{alliance_type}" .. " alliance proposal")
-    else
-        print("OK:FAILED|Alliance proposal sent but status unclear (state=" .. tostring(postState) .. ")")
-    end
-end
-print("{SENTINEL}")
+{_lua_agreement("ALLIANCE", alliance_key)}
 """
 
 
 def build_propose_peace(other_player_id: int) -> str:
-    """Propose white peace to a civilization we're at war with (InGame context).
-
-    Session type is "MAKE_PEACE" (not "PROPOSE_PEACE_DEAL" which silently fails).
-    After sending the deal, close the session with NEGATIVE+CloseSession loop,
-    then ShowIngameUI + Events.HideLeaderScreen() to restore HUD and dismiss 3D leader.
-    """
+    """Offer white peace in a deal, preserving all incoming replies."""
     return f"""
-local me = Game.GetLocalPlayer()
-local target = {other_player_id}
-local pDiplo = Players[me]:GetDiplomacy()
-if not pDiplo:IsAtWarWith(target) then {_bail("ERR:NOT_AT_WAR|Not at war with player " + str(other_player_id))} end
-local canPeace = pDiplo:CanMakePeaceWith(target)
-if not canPeace then {_bail("ERR:CANNOT_MAKE_PEACE|10-turn war cooldown or other restriction")} end
-local name = Locale.Lookup(PlayerConfigurations[target]:GetCivilizationShortDescription())
-DiplomacyManager.RequestSession(me, target, "MAKE_PEACE")
-local sid = DiplomacyManager.FindOpenSessionID(me, target)
-if not sid or sid < 0 then {_bail("ERR:NO_SESSION|Failed to open peace deal session")} end
-DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
-DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target)
-{_lua_close_diplo_session()}
-print("OK:PROPOSED|" .. name)
-print("{SENTINEL}")
-"""
-
-
-def build_check_war_state(other_player_id: int) -> str:
-    """Check if we're still at war with a player (InGame context)."""
-    return f"""
-local me = Game.GetLocalPlayer()
-local atWar = Players[me]:GetDiplomacy():IsAtWarWith({other_player_id})
-print(atWar and "AT_WAR" or "AT_PEACE")
-print("{SENTINEL}")
+{_lua_diplo_preflight(other_player_id)}
+if not pDiplo:IsAtWarWith(target) then {_bail("ERR:NOT_AT_WAR|Not at war with this player")} end
+if not pDiplo:CanMakePeaceWith(target) then {_bail("ERR:CANNOT_MAKE_PEACE|10-turn war cooldown or other restriction")} end
+{_lua_agreement("MAKE_PEACE")}
 """
 
 

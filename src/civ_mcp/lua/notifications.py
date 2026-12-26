@@ -45,8 +45,11 @@ print("{SENTINEL}")
 
 def build_end_turn() -> str:
     return """
-UI.RequestAction(ActionTypes.ACTION_ENDTURN)
-print("OK:TURN_ENDED")
+if UI.RequestAction(ActionTypes.ACTION_ENDTURN) == false then
+    print("TURN_BLOCKED|REFUSED")
+else
+    print("OK:TURN_ENDED")
+end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 
@@ -167,7 +170,7 @@ NOTIFICATION_TOOL_MAP: dict[str, str] = {
     "NOTIFICATION_WORLD_CONGRESS_BLOCKING": "get_world_congress() then queue_wc_votes()",
     "NOTIFICATION_WORLD_CONGRESS_RESULTS": "get_world_congress() (review results)",
     "NOTIFICATION_WORLD_CONGRESS_SPECIAL_SESSION_BLOCKING": "get_world_congress() then queue_wc_votes()",
-    "NOTIFICATION_COMMAND_UNITS": "Units have moves remaining — move them or use skip_remaining_units()",
+    "NOTIFICATION_COMMAND_UNITS": "Check get_turn_status and get_units for individual orders",
 }
 
 
@@ -193,15 +196,16 @@ BLOCKING_TOOL_MAP: dict[str, str] = {
     "ENDTURN_BLOCKING_PRODUCTION": "Use set_city_production()",
     "ENDTURN_BLOCKING_RESEARCH": "Use set_research()",
     "ENDTURN_BLOCKING_CIVIC": "Use set_research(category='civic')",
-    "ENDTURN_BLOCKING_UNITS": "Move or skip remaining units",
+    "ENDTURN_BLOCKING_UNITS": "Move or skip individual units after reviewing get_units",
+    "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS": "Use get_units and give individual orders",
     "ENDTURN_BLOCKING_PANTHEON": "Use get_pantheon_beliefs() then choose_pantheon(belief_type=...)",
     "ENDTURN_BLOCKING_STACKED_UNITS": "Move units — cannot stack military units",
     "ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE": "Consider Changing Governments",
     "ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE": "Use get_dedications() then choose_dedication(dedication_index=...)",
-    "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION": "MUST VOTE: Use get_world_congress() to see resolutions, then queue_wc_votes() to register all votes, then end_turn(). Deploy ALL diplomatic favor!",
-    "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK": "Use get_world_congress() to review results (auto-resolved)",
-    "ENDTURN_BLOCKING_WORLD_CONGRESS_SPECIAL_SESSION": "World Congress special session (auto-resolved)",
-    "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY": "Use city_action(city_id=..., action='keep') or 'raze'/'liberate'",
+    "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION": "Use get_world_congress() to review resolutions, then queue_wc_votes() for your choices",
+    "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK": "Use get_world_congress() to review results",
+    "ENDTURN_BLOCKING_WORLD_CONGRESS_SPECIAL_SESSION": "Use get_world_congress() to review the special session",
+    "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY": "Use city_action(city_id=..., action='keep') or 'raze'/'liberate_founder'/'liberate_previous'",
     "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY": "Use city_action(city_id=..., action='keep') or 'reject'",
     "ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN": "Use get_city_states() then send_envoy(player_id=...)",
     "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE": "Auto-resolved: spy chooses fastest escape route",

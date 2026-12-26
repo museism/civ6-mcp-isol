@@ -115,10 +115,11 @@ def test_golden_covers_every_case() -> None:
 
 @pytest.mark.parametrize("name", CASE_NAMES)
 def test_gathering_storm_output_unchanged(name: str) -> None:
-    """Byte-for-byte equal to what the pre-guard builders printed.
+    """Require byte equality with the current Gathering Storm fixtures.
 
     The fixture was produced by running ``ruleset_stubs.py`` against the
-    builders as they were before any ruleset guard was added.
+    pre-guard builders. The fixture now also tracks explicit alliance proposals
+    and the proposer of each simulated trade item.
     """
     lines, _ = run_case(name, GATHERING_STORM)
     assert lines == GOLDEN[name]

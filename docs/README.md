@@ -3,7 +3,8 @@
 ## For Users
 
 - [Getting Started](../README.md#quick-start) — Setup and first game
-- [Tool Reference](https://civ6-mcp.lwilko.com/docs/tools) — All 76 MCP tools (web)
+- [Turn recovery and pending requests](../README.md#keeping-a-game-moving)
+- [Upstream tool reference](https://civ6-mcp.lwilko.com/docs/tools) — The current server advertises its tools through MCP discovery.
 
 ## For Developers
 

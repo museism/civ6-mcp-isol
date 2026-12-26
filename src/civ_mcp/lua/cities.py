@@ -11,7 +11,9 @@ from civ_mcp.lua._helpers import (
     _bail,
     _bail_lua,
     _lua_get_city,
+    _lua_get_city_gamecore,
     lua_ident,
+    lua_int,
 )
 from civ_mcp.lua.models import CityInfo, ProductionOption
 
@@ -34,15 +36,12 @@ for i, c in Players[me]:GetCities():Members() do
     local turnsLeft = 0
     if bq:GetSize() > 0 then
         local h = bq:GetCurrentProductionTypeHash()
-        if h == 0 then
-            -- Ghost entry (Babylon eureka can obsolete queued items).
-            -- Try to clear it so the city reports as idle.
-            pcall(function() bq:RemoveAt(0) end)
-            producing = "nothing"
-        else
+        -- Never remove entries while reading. An obsolete or transitioning
+        -- queue can briefly have a nonzero size without a product hash.
+        if h and h ~= 0 then
             producing = hashName[h] or "UNKNOWN"
+            turnsLeft = bq:GetTurnsLeft() or 0
         end
-        turnsLeft = bq:GetTurnsLeft()
     end
     local g = c:GetGrowth()
     local amNeed = 0
@@ -66,17 +65,27 @@ for i, c in Players[me]:GetCities():Members() do
     local cityTargets = {}
     if wallMax > 0 then
         local cx, cy = c:GetX(), c:GetY()
-        for dy = -3, 3 do for dx = -3, 3 do
-            local tx, ty = cx + dx, cy + dy
-            local d = Map.GetPlotDistance(cx, cy, tx, ty)
-            if d >= 1 and d <= 3 then
-                local pu = Map.GetUnitsAt(tx, ty)
+        local visible = PlayersVisibility and PlayersVisibility[me]
+        local valid = {}
+        pcall(function()
+            for _, indices in pairs(CityManager.GetCommandTargets(c, CityCommandTypes.RANGE_ATTACK)) do
+                if type(indices) == "table" then
+                    for _, index in ipairs(indices) do valid[index] = true end
+                end
+            end
+        end)
+        for dy = -2, 2 do for dx = -2, 2 do
+            local plot = Map.GetPlot(cx + dx, cy + dy)
+            if plot and valid[plot:GetIndex()] then
+                local tx, ty = plot:GetX(), plot:GetY()
+                local pu = visible and visible:IsVisible(tx,ty) and Map.GetUnitsAt(tx, ty)
                 if pu then for other in pu:Units() do
-                    if other:GetOwner() ~= me then
-                        local eInfo = GameInfo.Units[other:GetType()]
-                        local eName = eInfo and eInfo.UnitType or "UNKNOWN"
+                    local owner = other:GetOwner()
+                    local def = GameInfo.Units[other:GetType()]
+                    if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner))
+                        and def and ((def.Combat or 0) > 0 or (def.RangedCombat or 0) > 0) then
                         local eHP = other:GetMaxDamage() - other:GetDamage()
-                        table.insert(cityTargets, eName .. "@" .. tx .. "," .. ty .. "(" .. eHP .. "hp)")
+                        table.insert(cityTargets, def.UnitType .. "@" .. tx .. "," .. ty .. "(" .. eHP .. "hp)")
                     end
                 end end
             end
@@ -182,11 +191,24 @@ local cx, cy = pCity:GetX(), pCity:GetY()
 local dist = Map.GetPlotDistance(cx, cy, {target_x}, {target_y})
 local enemy = nil
 local pu = Map.GetUnitsAt({target_x}, {target_y})
-if pu then for other in pu:Units() do if other:GetOwner() ~= me then enemy = other end end end
+if pu then
+    for other in pu:Units() do
+        local owner = other:GetOwner()
+        if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner)) then
+            local def = GameInfo.Units[other:GetType()]
+            if def and ((def.Combat or 0) > 0 or (def.RangedCombat or 0) > 0) then
+                enemy = other
+                break
+            end
+        end
+    end
+end
 if not enemy then {_bail("ERR:NO_ENEMY|No hostile unit at target tile")} end
 local eInfo = GameInfo.Units[enemy:GetType()]
 local eName = eInfo and eInfo.UnitType or "UNKNOWN"
 local eHP = enemy:GetMaxDamage() - enemy:GetDamage()
+local maxHP = enemy:GetMaxDamage()
+local targetKey = "|defender:" .. enemy:GetOwner() .. "," .. enemy:GetID()
 local params = {{}}
 params[CityCommandTypes.PARAM_X] = {target_x}
 params[CityCommandTypes.PARAM_Y] = {target_y}
@@ -238,13 +260,41 @@ local canAttack = CityManager.CanStartCommand(pCity, CityCommandTypes.RANGE_ATTA
 if not canAttack then
     {_bail("ERR:CANNOT_ATTACK|City cannot attack this target (unknown reason)")}
 end
-CityManager.RequestCommand(pCity, CityCommandTypes.RANGE_ATTACK, params)
-print("OK:CITY_RANGE_ATTACK|" .. Locale.Lookup(pCity:GetName()) .. " -> " .. eName .. "@{target_x},{target_y}|pre_hp:" .. eHP .. "/" .. enemy:GetMaxDamage())
+if CityManager.RequestCommand(pCity, CityCommandTypes.RANGE_ATTACK, params) == false then
+    {_bail("ERR:ATTACK_REJECTED|Check get_cities before acting.")}
+end
+print("OK:CITY_RANGE_ATTACK|" .. Locale.Lookup(pCity:GetName()) .. " -> " .. eName .. "@{target_x},{target_y}|pre_hp:" .. eHP .. "/" .. maxHP .. targetKey)
 print("{SENTINEL}")
 """
 
 
-def build_resolve_city_capture(action: str) -> str:
+_PENDING_CITY = """
+local me = Game.GetLocalPlayer()
+local player = Players[me]
+local city = civmcpCall(nil, player:GetCities(), "GetNextRebelledCity")
+local source = "rebelled"
+if city == nil then
+    city = player:GetCities():GetNextCapturedCity()
+    source = "captured"
+end
+"""
+
+
+def build_pending_city_query() -> str:
+    """Show the exact city that a keep, reject, raze or liberation would affect."""
+    return f"""
+{_LUA_COMPAT}
+{_PENDING_CITY}
+if city then
+    print("CITY_DECISION|" .. city:GetID() .. "|" .. source .. "|" .. Locale.Lookup(city:GetName()):gsub("|","/"))
+else
+    print("CITY_DECISION|NONE")
+end
+print("{SENTINEL}")
+"""
+
+
+def build_resolve_city_capture(action: str, city_id: int | None = None) -> str:
     """InGame context: resolve a 'Keep or Free City' / 'Raze City' blocker.
 
     action: 'keep', 'reject', 'raze', 'liberate_founder', 'liberate_previous'
@@ -265,23 +315,26 @@ def build_resolve_city_capture(action: str) -> str:
     return f"""
 {_LUA_COMPAT}
 if {directive} == nil then {_bail(UNSUPPORTED_PREFIX + f"City capture option '{action}' is not available in this ruleset")} end
-local me = Game.GetLocalPlayer()
-local player = Players[me]
-local city = civmcpCall(nil, player:GetCities(), "GetNextRebelledCity")
-local source = "rebelled"
-if city == nil then
-    city = player:GetCities():GetNextCapturedCity()
-    source = "captured"
-end
+{_PENDING_CITY}
 if city == nil then {_bail("ERR:NO_PENDING_CITY|No rebelled or captured city pending decision")} end
 local name = Locale.Lookup(city:GetName())
 local pop = city:GetPopulation()
 local cid = city:GetID()
+local expected = {"nil" if city_id is None else lua_int(city_id, "city_id")}
+if expected and cid ~= expected then
+    {_bail_lua('"ERR:CITY_CHANGED|Pending " .. source .. " city " .. name .. " city_id=" .. cid .. ". No decision submitted. Review get_cities."')}
+end
+if (source == "rebelled" and "{action}" ~= "keep" and "{action}" ~= "reject")
+    or (source == "captured" and "{action}" == "reject") then
+    {_bail("ERR:INVALID_CITY_DECISION|Review the pending city and available choices.")}
+end
 local params = {{}}
 params[UnitOperationTypes.PARAM_FLAGS] = {directive}
 local canDo = CityManager.CanStartCommand(city, CityCommandTypes.DESTROY, params)
 if not canDo then {_bail_lua(f'"ERR:CANNOT_{action.upper()}|Cannot {action} " .. name .. " (CanStartCommand returned false)"')} end
-CityManager.RequestCommand(city, CityCommandTypes.DESTROY, params)
+if CityManager.RequestCommand(city, CityCommandTypes.DESTROY, params) == false then
+    {_bail("ERR:CITY_DECISION_REFUSED|Check get_cities.")}
+end
 print("OK:{action.upper()}|" .. name .. " (pop " .. pop .. ", id:" .. cid .. ", " .. source .. ")")
 print("{SENTINEL}")
 """
@@ -419,13 +472,15 @@ def build_produce_item(
     """Set production for a city via CityManager.RequestOperation (InGame context).
 
     item_type is UNIT/BUILDING/DISTRICT, item_name is e.g. UNIT_WARRIOR.
-    Uses .Hash for item refs and VALUE_REPLACE_AT position 0 to replace current production.
+    Uses .Hash for item refs and VALUE_EXCLUSIVE to replace current production.
     For districts, pass target_x/target_y to specify placement tile.
     """
     lua_ident(item_name, "item_name")
     itype = item_type.upper()
-    table_name = _ITEM_TABLE_MAP.get(itype, "Units")
-    param_key = _ITEM_PARAM_MAP.get(itype, "PARAM_UNIT_TYPE")
+    if itype not in _ITEM_TABLE_MAP or itype not in _ITEM_PARAM_MAP:
+        return _bail(f"ERR:INVALID_TYPE|Unknown production type {item_type}")
+    table_name = _ITEM_TABLE_MAP[itype]
+    param_key = _ITEM_PARAM_MAP[itype]
     # Districts require placement coordinates
     if itype == "DISTRICT" and (target_x is None or target_y is None):
         return (
@@ -507,9 +562,11 @@ tParams[CityOperationTypes.{param_key}] = item.Hash
 -- and writes one item, avoiding silent no-ops that hit REPLACE_AT when the
 -- queue is in a degenerate state.
 tParams[CityOperationTypes.PARAM_INSERT_MODE] = CityOperationTypes.VALUE_EXCLUSIVE
-CityManager.RequestOperation(pCity, CityOperationTypes.BUILD, tParams)
+if canStart and CityManager.RequestOperation(pCity, CityOperationTypes.BUILD, tParams) == false then
+    {_bail(f"ERR:CANNOT_START|Build request rejected for {item_name}")}
+end
 if canStart then
-    local turnsLeft = bq:GetTurnsLeft(item.Hash)
+    local turnsLeft = bq:GetTurnsLeft(item.Hash) or "?"
     print("OK:PRODUCING|{item_name}|" .. turnsLeft .. " turns")
 else
     -- Check for pillaged districts to give actionable error
@@ -540,9 +597,7 @@ def build_verify_production(city_id: int, item_name: str) -> str:
     """
     lua_ident(item_name, "item_name")
     return f"""
-local me = Game.GetLocalPlayer()
-local pCity = Players[me]:GetCities():FindID({city_id} % 65536)
-if pCity == nil then print("NOT_FOUND"); print("{SENTINEL}"); return end
+{_lua_get_city_gamecore(city_id)}
 local bq = pCity:GetBuildQueue()
 local cur = bq:CurrentlyBuilding()
 if cur == "{item_name}" then
@@ -554,16 +609,34 @@ print("{SENTINEL}")
 """
 
 
+_PURCHASE_STATE = """
+local function itemCount(city, kind, expected)
+    if kind == "BUILDING" then return city:GetBuildings():HasBuilding(expected) and 1 or 0 end
+    local n = 0
+    for _, unit in Players[me]:GetUnits():Members() do
+        if unit:GetX() >= 0 and unit:GetType() == expected then n = n + 1 end
+    end
+    return n
+end
+local function funds()
+    if isFaith then return Players[me]:GetReligion():GetFaithBalance() end
+    return Players[me]:GetTreasury():GetGoldBalance()
+end
+"""
+
+
 def build_purchase_item(
     city_id: int, item_type: str, item_name: str, yield_type: str = "YIELD_GOLD"
 ) -> str:
     """Purchase a unit or building with gold/faith via CityManager.RequestCommand (InGame context)."""
     lua_ident(item_name, "item_name")
     lua_ident(yield_type, "yield_type")
+    if yield_type not in {"YIELD_GOLD", "YIELD_FAITH"}:
+        return _bail("ERR:INVALID_CURRENCY|Use YIELD_GOLD or YIELD_FAITH.")
     itype = item_type.upper()
     table_name = _ITEM_TABLE_MAP.get(itype)
     param_key = _ITEM_PARAM_MAP.get(itype)
-    if table_name is None or param_key is None:
+    if itype not in {"UNIT", "BUILDING"} or table_name is None or param_key is None:
         return _bail(
             f"ERR:INVALID_TYPE|Can only purchase UNIT or BUILDING, got {item_type}"
         )
@@ -586,7 +659,7 @@ if "{itype}" == "UNIT" then
             if u:GetOwner() == me then
                 local uDef = GameInfo.Units[u:GetType()]
                 if uDef and uDef.FormationClass == targetClass then
-                    local uid = u:GetID() + u:GetOwner() * 65536
+                    local uid = u:GetID()
                     {_bail_lua(f'"ERR:STACKING_CONFLICT|Cannot purchase {item_name} — " .. uDef.UnitType .. " (unit_id=" .. uid .. ") is on the city tile. Move it with unit_action(unit_id=" .. uid .. ", action=\'move\', target_x, target_y) first, then retry the purchase."')}
                 end
             end
@@ -595,11 +668,10 @@ if "{itype}" == "UNIT" then
 end
 local cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash, MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
 local isFaith = ("{yield_type}" == "YIELD_FAITH")
-local balance
-if isFaith then
-    balance = Players[me]:GetReligion():GetFaithBalance()
-else
-    balance = Players[me]:GetTreasury():GetGoldBalance()
+{_PURCHASE_STATE}
+local balance = funds()
+if type(cost) ~= "number" or cost < 0 or type(balance) ~= "number" then
+    {_bail("ERR:PRICE_UNCONFIRMED|Review get_city_production. No purchase requested.")}
 end
 local suffix = isFaith and "f" or "g"
 local canBuy, results = CityManager.CanStartCommand(pCity, CityCommandTypes.PURCHASE, false, tParams, true)
@@ -619,8 +691,33 @@ if not canBuy then
     local reason = #reasons > 0 and table.concat(reasons, "; ") or "unknown"
     {_bail_lua('"ERR:CANNOT_PURCHASE|" .. reason')}
 end
-CityManager.RequestCommand(pCity, CityCommandTypes.PURCHASE, tParams)
-print("OK:PURCHASED|{item_name}|cost=" .. math.floor(cost) .. suffix .. " (had " .. math.floor(balance) .. suffix .. ")")
+local previous = itemCount(pCity,"{itype}",item.Index)
+if "{itype}" == "BUILDING" and previous ~= 0 then {_bail("ERR:ALREADY_BUILT|Check get_cities.")} end
+if CityManager.RequestCommand(pCity, CityCommandTypes.PURCHASE, tParams) == false then
+    {_bail(f"ERR:CANNOT_PURCHASE|Purchase rejected for {item_name}")}
+end
+print("OK:PURCHASE_REQUESTED|{item_name}|" .. previous .. "|" .. math.floor(balance) .. "|" .. math.floor(cost) .. suffix)
+print("{SENTINEL}")
+"""
+
+
+def build_verify_purchase(
+    city_id: int, item_type: str, item_name: str, yield_type: str
+) -> str:
+    """Check the purchased asset and its currency on a later UI frame."""
+    lua_ident(item_name, "item_name")
+    if item_type not in {"UNIT", "BUILDING"} or yield_type not in {
+        "YIELD_GOLD",
+        "YIELD_FAITH",
+    }:
+        return _bail("ERR:INVALID_PURCHASE")
+    return f"""
+{_lua_get_city(city_id)}
+local isFaith = {"true" if yield_type == "YIELD_FAITH" else "false"}
+{_PURCHASE_STATE}
+local item = GameInfo.{_ITEM_TABLE_MAP[item_type]}["{item_name}"]
+local count = itemCount(pCity,"{item_type}",item.Index)
+print("PURCHASE_STATE|" .. count .. "|" .. math.floor(funds()))
 print("{SENTINEL}")
 """
 

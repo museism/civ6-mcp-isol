@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -52,8 +53,117 @@ def _merge_fields(row: dict, reflections: dict) -> bool:
     return changed
 
 
+class DiaryIndex:
+    """In-memory byte offsets for this session's agent rows, never game data.
+
+    The file stays authoritative. Read just the new tail after our own
+    append, but rebuild on reopen, external edits, truncation or replacement.
+    A reload may revisit an earlier turn, so keep file order, not turn order.
+    """
+
+    def __init__(self) -> None:
+        self._source: tuple[Path, int, int] | None = None
+        self._size = self._mtime = 0
+        self._complete = False
+        self._last: dict[int, int] = {}
+        self._groups: dict[tuple, list[int]] = {}
+
+    def refresh(self, path: Path, *, appended: bool = False) -> None:
+        if not path.exists():
+            self.__init__()
+            return
+        if path.is_symlink():
+            raise OSError("Refusing a redirected diary")
+        st = path.stat()
+        source = path, st.st_dev, st.st_ino
+        same = self._source == source
+        if same and (st.st_size, st.st_mtime_ns) == (self._size, self._mtime):
+            return
+        start = (
+            self._size
+            if appended and same and self._complete and st.st_size > self._size
+            else 0
+        )
+        self._source = None  # a failed scan must never return partial results
+        if start == 0:
+            self._last.clear()
+            self._groups.clear()
+        offset = start
+        with path.open("rb") as stream:
+            stream.seek(start)
+            for raw in stream:
+                pos, offset = offset, offset + len(raw)
+                self._complete = raw.endswith(b"\n")
+                row = _parse_row(raw)
+                if not row or type(row.get("turn")) is not int:
+                    continue
+                if not row.get("is_agent", "v" not in row and "reflections" in row):
+                    continue
+                turn, pid, ts = row["turn"], row.get("pid"), row.get("timestamp")
+                self._last[turn] = pos
+                if (
+                    row.get("is_agent")
+                    and type(pid) is int
+                    and isinstance(ts, str)
+                    and ts
+                ):
+                    key = turn, pid, ts
+                else:
+                    key = turn, pos
+                self._groups.setdefault(key, []).append(pos)
+        if offset != st.st_size:
+            raise OSError("Diary changed while reading")
+        self._source = source
+        self._size, self._mtime = st.st_size, st.st_mtime_ns
+
+    def offset(self, path: Path, turn: int, *, appended: bool = False) -> int | None:
+        self.refresh(path, appended=appended)
+        return self._last.get(turn)
+
+    def entries(
+        self,
+        path: Path,
+        *,
+        last_n: int = 5,
+        turn: int | None = None,
+        from_turn: int | None = None,
+        to_turn: int | None = None,
+    ) -> list[dict]:
+        self.refresh(path)
+        groups = self._groups.items()
+        if turn is not None:
+            offsets = [items for key, items in groups if key[0] == turn]
+        elif from_turn is not None or to_turn is not None:
+            offsets = [
+                items
+                for key, items in groups
+                if (from_turn is None or key[0] >= from_turn)
+                and (to_turn is None or key[0] <= to_turn)
+            ]
+        else:
+            offsets = list(self._groups.values())[-min(50, max(1, last_n)) :]
+        if not offsets:
+            return []
+        entries = []
+        with path.open("rb") as stream:
+            for items in offsets:
+                merged = None
+                for pos in items:
+                    stream.seek(pos)
+                    row = _parse_row(stream.readline())
+                    if row is None:
+                        continue
+                    if merged is None:
+                        merged = row
+                    else:
+                        _merge_fields(merged, row.get("reflections") or {})
+                if merged:
+                    entries.append(merged)
+        return entries
+
+
 def merge_agent_reflections(
-    path: Path, turn: int, new_reflections: dict
+    path: Path, turn: int, new_reflections: dict, *, index: DiaryIndex | None = None
 ) -> dict | None:
     """Merge new reflections into the most recent agent row for this turn.
 
@@ -61,27 +171,46 @@ def merge_agent_reflections(
     non-empty reflection field with ' | ' separator, and rewrites the file.
     Returns the merged row dict if successful, None otherwise.
     """
-    if not path.exists():
+    pos = (index or DiaryIndex()).offset(path, turn)
+    if pos is None:
         return None
-    lines = path.read_bytes().splitlines(keepends=True)
-    for i in reversed(range(len(lines))):
-        row = _parse_row(lines[i])
-        if not row or row.get("turn") != turn:
-            continue
-        if not row.get("is_agent", "v" not in row and "reflections" in row):
-            continue
-        if not _merge_fields(row, new_reflections):
-            return row
-        # Never truncate the original diary if a write fails. Preserve all
-        # other lines verbatim, including old formats and damaged fragments.
-        lines[i] = json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
-        with ExitStack() as cleanup:
+    stamp = path.stat()
+    with ExitStack() as cleanup:
+        with path.open("rb") as src:
+            src.seek(pos)
+            row = _parse_row(src.readline())
+            if (
+                not row
+                or row.get("turn") != turn
+                or not row.get("is_agent", "v" not in row and "reflections" in row)
+            ):
+                raise OSError("Diary changed during update")
+            if not _merge_fields(row, new_reflections):
+                return row
+            end = src.tell()
+            src.seek(0)
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
                 cleanup.callback(Path(tmp.name).unlink, missing_ok=True)
-                tmp.writelines(lines)
-            os.replace(tmp.name, path)
-        return row
-    return None
+                left = pos
+                while left:
+                    block = src.read(min(1024 * 1024, left))
+                    if not block:
+                        raise OSError("Diary truncated during update")
+                    tmp.write(block)
+                    left -= len(block)
+                tmp.write(
+                    json.dumps(row, separators=(",", ":")).encode("utf-8") + b"\n"
+                )
+                src.seek(end)
+                shutil.copyfileobj(src, tmp)
+        current = path.stat()
+        if not os.path.samestat(stamp, current) or (
+            stamp.st_size,
+            stamp.st_mtime_ns,
+        ) != (current.st_size, current.st_mtime_ns):
+            raise OSError("Diary changed during update")
+        os.replace(tmp.name, path)
+    return row
 
 
 def read_diary_entries(path: Path) -> list[dict]:

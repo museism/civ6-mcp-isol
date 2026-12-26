@@ -8,7 +8,7 @@
 
 ## 代理能做什么
 
-默认提供 77 个工具。开启会话绑定后，`get_session_binding` 会替代 `run_lua`。
+默认提供 78 个工具。开启会话绑定后，`get_session_binding` 会替代 `run_lua`。
 
 | 类别 | 功能示例 |
 | --- | --- |
@@ -142,21 +142,32 @@ Linux 原生版本无法稳定写入自定义存档。游戏内置自动存档�
 
 普通读档优先使用局内接口。确认已在主菜单后，可用 `load_save_from_menu` 通过 OCR 操作菜单。请保持窗口可见，并让存档名完整显示。加载结果不明确时，先核对游戏概览和存档列表。**只有用户明确要求重启时才使用 `restart_and_load`，强制退出会丢失未保存的进度。** 在绑定模式下，强制恢复还需核实当前对局，并唯一确定对应的 Windows 游戏进程。
 
+### 让代理在中断后接着玩
+
+提交新回合时，填写五项日记，并把最新概览里的回合号传给 `expected_turn`。逐条发送会改变游戏的操作。若返回 `ORDER_IN_PROGRESS` 或 `TURN_IN_PROGRESS`，说明原请求仍在处理，新请求没有排队。单位和城市指令要用完整 ID，处理被占领或因忠诚度易手的城市时也一样。
+
+客户端超时后，先用 `get_turn_status` 查看状态。**如果结算停滞，调用一次 `recover_turn()`。** 它会短暂等待并核对界面和引擎，必要时处理已确认的自然奇观、灾害报告、普通提示、只剩“再见”的会话或空闲领袖概述页。它不会结束回合、花费资源、代答选择、跳过单位、读档或重启。普通待办由代理继续处理，遇到 `WAITING_FOR_USER` 才按提示暂停等玩家确认。
+
+绑定模式会在发送结算前把本局唯一的待核实请求记入 `bindings.sqlite3`。即使 MCP 进程退出，原会话重新连接后仍能核对。看到 `TURN_ADVANCED` 时，直接调用**不带参数的 `end_turn()`** 补取报告。这次调用不会新写一回合的日记，也不会再提交结算。
+
 ### 如果回合或读档看起来卡住了
 
-客户端超时后，先调用只读工具 `get_turn_status`。它会对比引擎和界面的回合号，显示游戏的结算状态，并在可核实时列出首个待命单位。`LUA_REPLIED` 只说明 Lua 调用已返回，仍需核对回合是否推进。交互模式下每次结算调用最多等待约 30 秒。非绑定模式显式开启自动恢复时，仍使用较长的等待时间。
+只读工具 `get_turn_status` 会对比引擎和界面的回合号，显示游戏的结算状态，并在可核实时列出首个待命单位。`LUA_REPLIED` 只说明 Lua 调用已返回，仍需核对回合是否推进。交互模式下每次结算调用最多等待约 30 秒。非绑定模式显式开启自动恢复时，仍使用较长的等待时间。
 
 | 信号 | 处理方式 |
 | --- | --- |
 | `REQUEST_TIMEOUT`、`TURN_CHECK_REQUIRED` 或 `TURN_PENDING` | 先查 `get_turn_status`。不要用批量跳过或重复提交来测试连接。 |
 | `UNITS_NEED_ORDERS` | 用 `get_units` 找到 `ready_unit_id` 对应的单位，逐个下令。驻防和自动探索中的单位也可能保留移动力。 |
-| `TURN_RECHECK` | 调用一次 `end_turn` 核实原请求。检查待命单位后再决定是否重新提交。 |
+| `TURN_RECHECK` | 调用一次 `recover_turn()` 核实原请求。检查待命单位后再决定是否重新提交。 |
 | `TURN_IN_PROGRESS` | 已有一个 `end_turn` 请求正在执行。等待它返回，再检查回合数。 |
-| `TURN_CHANGED` 或 `InGame` 与 `GameCore` 回合不同 | 暂停下令并查概览。若仍不同步，调用一次 `dismiss_popup` 再核实。若仍不一致，请玩家确认画面。不要跳过单位或反复提交。 |
-| `TURN_ADVANCED` | 概览已确认上次请求推进了回合。调用一次 `end_turn` 补齐上回合报告，再处理本回合的单位。 |
-| `TURN_PROCESSING` | 保留原请求。等一会再用 `get_turn_status` 核实。若仍然无法判断，请玩家确认画面。 |
-| `TURN_PROCESSING` 同时显示 `UNKNOWN` | 调用 `get_game_overview` 和 `dismiss_popup` 各检查一次。如果仍无法判断，暂停并向玩家确认画面。 |
+| `TURN_CHANGED` 或 `InGame` 与 `GameCore` 回合不同 | 暂停下令并查概览。若仍不同步，调用一次 `recover_turn()` 再核实。若仍不一致，请玩家确认画面。不要跳过单位或反复提交。 |
+| `TURN_ADVANCED` | 概览已确认上次请求推进了回合。调用一次不带参数的 `end_turn()` 补齐上回合报告，再处理本回合的单位。 |
+| `TURN_PROCESSING` | 用 `recover_turn()` 短暂等待并重新核实。只要游戏仍明确处于结算中，就等待原请求。 |
+| `TURN_PROCESSING` 同时显示 `UNKNOWN` | 调用 `get_game_overview` 和 `recover_turn()` 各检查一次。如果仍无法判断，暂停并向玩家确认画面。 |
 | `TURN_RETURNED` | 已连续两次确认行动权回到玩家手里。核实回合和剩余指令，准备好后只提交一次。 |
+| `ORDER_PAUSED` 或 `TURN_REFUSED` | 查 `get_turn_status`，按提示处理待办。先核对上一条指令，再继续下令。 |
+| `ACTION_UNCONFIRMED` 或以 `_UNCONFIRMED` 结尾的操作状态 | 按提示核对单位、地块、队列、余额或报价。不要重复购买或攻击来测试是否生效。 |
+| `OFFER_CHANGED` 或 `CHOICES_CHANGED` | 报价或选项已变，旧回复未发送。先查看最新内容，再做决定。 |
 | `NATURAL_WONDER_CLOSED` | MCP 已通过游戏原生回调关闭自然奇观弹窗。先核对回合，再继续操作。 |
 | `WAITING_FOR_USER\|NATURAL_WONDER` | 提醒玩家检查画面。若发现自然奇观的弹窗仍在，请玩家关闭后回复。 |
 | `NATURAL_DISASTER_CLOSED` | 已确认自然灾害报告关闭。核实当前回合后再继续。 |
@@ -178,6 +189,12 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 **外交与贸易。** 回复领袖前先调用 `get_pending_diplomacy`。若台词没变，确认有新的选项后再回复。只剩“再见”时，工具会核实会话并结束对话。
 
 使用 `propose_trade(..., mode="test")` 询价。服务器会等交易会话打开再请求报价，并核实自己发起的询价是否已关闭。正式提交时才用 `mode="send"`。出现 `PROPOSED` 或 `PENDING` 后，先检查 `get_pending_trades` 和 `get_pending_diplomacy`。不要接受缓存中的试价或重复提交待处理的交易。快速交易的感叹号本身不需要回复。
+
+回复交易前，先用 `get_pending_trades` 核对完整条件。`respond_to_trade` 会再次核对回合、会话和报价。报价变化或已经尝试过回复后，要重新查看。求和、结盟和派遣代表团返回 `PENDING` 时，结果仍待确认。
+
+**指令回执。** 移动后的实际位置看 `now_at`。收到 `PARTIAL_MOVE` 或 `NO_DISPLACEMENT` 时，先确认单位位置和剩余移动力。`get_units` 会标记能否行动，实际挡住回合的单位以 `get_turn_status` 为准。晋升选项来自游戏当前允许的命令。购买成功需要同时核对物品或地块和对应的扣款。
+
+**世界议会。** 使用 `queue_wc_votes` 登记选票。玩家目标填玩家 ID，其他目标填界面返回的编号。未列出的议案默认留待补选。显式设置 `allow_free_defaults=True` 后，才会给每项未列出的议案选择第一个目标，向 A 选项投一张免费票。遇到 `WC_NEEDS_REVIEW`，读取 `get_world_congress` 后补齐整张选票。遇到 `WC_SUBMITTED` 或 `WC_SUBMISSION_UNCONFIRMED` 时勿重发。
 
 **宗教胜利。** `get_religion_spread` 和 `get_victory_progress` 会分别显示团队胜利进度，以及宗教在存活主要文明中的占多数情况。分布统计包含本方文明，最终胜负以游戏结算为准。
 

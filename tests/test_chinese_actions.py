@@ -83,9 +83,10 @@ def test_research_uses_id_for_action_verification_and_fallback(
     conn.execute_read.side_effect = read
     conn.execute_write.return_value = [f"OK:{result}|{ident}"]
     assert asyncio.run(getattr(GameState(conn), method)(label)) == f"FALLBACK|{ident}"
-    lookup, verify, fallback = conn.execute_read.await_args_list
+    lookup, *checks, fallback = conn.execute_read.await_args_list
+    assert len(checks) == 3
     assert label in lookup.args[0]
-    for call in (conn.execute_write.await_args, verify, fallback):
+    for call in (conn.execute_write.await_args, *checks, fallback):
         assert ident in call.args[0]
         assert label not in call.args[0]
 

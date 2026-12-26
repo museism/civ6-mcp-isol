@@ -8,7 +8,7 @@ This edition builds on [lmwilki/civ6-mcp](https://github.com/lmwilki/civ6-mcp). 
 
 ## What the agent can do
 
-The default server exposes 77 tools. Bound mode replaces `run_lua` with `get_session_binding`.
+The default server exposes 78 tools. Bound mode replaces `run_lua` with `get_session_binding`.
 
 | Area | Examples |
 | --- | --- |
@@ -142,21 +142,32 @@ The native Linux port does not reliably write custom saves. For built-in autosav
 
 An ordinary load uses the in-game API when available. At a confirmed main menu, `load_save_from_menu` can navigate by OCR. Keep the window visible and the entire save name readable. If loading is uncertain, check the overview and save list before doing anything else. **Use `restart_and_load` only after an explicit request to restart. It can discard unsaved progress.** Bound mode requires a verified game and a uniquely identified Windows process for forced recovery.
 
+### Keeping a game moving
+
+For a new turn, supply the five diary fields and pass `expected_turn` from the latest overview. Send orders one at a time. A concurrent mutation returns `ORDER_IN_PROGRESS` or `TURN_IN_PROGRESS` and stays out of the queue. Use the full unit or city ID, including for a capture decision.
+
+After a timeout, read `get_turn_status` first. **If processing stalls, call `recover_turn()` once.** It waits briefly, compares the UI and simulation, and can close a verified discovery, disaster report, informational popup, final farewell or idle leader overview. It never submits a turn, spends resources, responds to a choice, skips units, loads a save or restarts the game. Follow the returned status. Resolve ordinary orders and decisions in the same chat. Pause for the player on `WAITING_FOR_USER`.
+
+Bound mode records one pending request per game in `bindings.sqlite3` before dispatch. A restarted server in the same chat can reconcile that request. On `TURN_ADVANCED`, call **`end_turn()` with no arguments** to collect the previous report. No new diary entry or turn submission is possible in that call.
+
 ### If a turn or load appears stuck
 
-After a client timeout, call `get_turn_status` first. This read-only tool compares the simulation and UI turns, reports native turn flags, and shows the first unit awaiting orders when available. `LUA_REPLIED` means the Lua call returned. Only a confirmed advance proves the turn ended. Interactive requests have a 30-second budget. Unbound clients that explicitly enable automatic recovery retain the longer wait.
+The read-only `get_turn_status` compares the simulation and UI turns, reports native turn flags, and shows the first unit awaiting orders when available. `LUA_REPLIED` means the Lua call returned. Only a confirmed advance proves the turn ended. Interactive requests have a 30-second budget. Unbound clients that explicitly enable automatic recovery retain the longer wait.
 
 | Signal | What to do |
 | --- | --- |
 | `REQUEST_TIMEOUT`, `TURN_CHECK_REQUIRED` or `TURN_PENDING` | Inspect `get_turn_status` before issuing more orders. Do not bulk skip or resubmit to test the connection. |
 | `UNITS_NEED_ORDERS` | Find `ready_unit_id` in `get_units` and give that unit orders. Fortified and automated units may retain movement points. |
-| `TURN_RECHECK` | Use `end_turn` once to reconcile the pending request. Review units before making a fresh submission. |
+| `TURN_RECHECK` | Use `recover_turn()` once to verify the outstanding request. Review units before making a fresh submission. |
 | `TURN_IN_PROGRESS` | Another `end_turn` call is running. Wait for it to return, then check the turn number. |
-| `TURN_CHANGED` or different `InGame` and `GameCore` turns | Stop issuing orders. Check the overview. If still out of sync, use `dismiss_popup` once and recheck. If the mismatch persists, ask the player what they see. Never skip units to force progress. |
-| `TURN_ADVANCED` | The overview confirms that a previous request advanced the game. Call `end_turn` once to collect its report before issuing new orders. |
-| `TURN_PROCESSING` | The original request is preserved. Wait before checking `get_turn_status`. If still unclear, ask the player what is visible. |
-| `TURN_PROCESSING` with `UNKNOWN` | Check `get_game_overview` and `dismiss_popup` once. If the screen is still unclear, pause and ask the player what they see. |
+| `TURN_CHANGED` or different `InGame` and `GameCore` turns | Stop issuing orders. Check the overview. If still out of sync, use `recover_turn()` once and recheck. If the mismatch persists, ask the player what they see. Never skip units to force progress. |
+| `TURN_ADVANCED` | The overview confirms that a previous request advanced the game. Call `end_turn()` without notes to collect its report before issuing new orders. |
+| `TURN_PROCESSING` | Use `recover_turn()` for a short wait and another check. While the game reports active processing, wait for the original request. |
+| `TURN_PROCESSING` with `UNKNOWN` | Check `get_game_overview` and `recover_turn()` once. If still unclear, ask the player what they see. |
 | `TURN_RETURNED` | Two checks confirmed that the player has control again. Verify the turn and any remaining orders, then submit once if ready. |
+| `ORDER_PAUSED` or `TURN_REFUSED` | Check `get_turn_status` and follow the indicated blocker. Check the last command before giving another. |
+| `ACTION_UNCONFIRMED` or an action ending in `_UNCONFIRMED` | Inspect the named unit, tile, queue, balance or offer. Never repeat a purchase or combat order to test it. |
+| `OFFER_CHANGED` or `CHOICES_CHANGED` | Read the new offer or buttons. The old response was withheld. |
 | `NATURAL_WONDER_CLOSED` | The server closed a discovery popup using the game's callback. Check the current turn before continuing. |
 | `WAITING_FOR_USER\|NATURAL_WONDER` | Ask the player to close the discovery if it is still visible. Wait for confirmation. |
 | `NATURAL_DISASTER_CLOSED` | The server verified that the disaster report closed. Check the overview before continuing. |
@@ -178,6 +189,12 @@ Map queries, movement results, and turn reports highlight tribal villages. `get_
 **Diplomacy and trade.** Check `get_pending_diplomacy` before replying to a leader. If the same text persists, look for a new choice before replying again. A verified final goodbye can close the encounter.
 
 Use `propose_trade(..., mode="test")` to request a quote. The server waits for the negotiation to open, requests the price, and verifies that its own preview closed. Only use `mode="send"` to submit a proposal. After `PROPOSED` or `PENDING`, check `get_pending_trades` and `get_pending_diplomacy`. Never accept a cached quote or resend a pending proposal. A Quick Deals alert alone requires no reply.
+
+Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The reply is scoped to that turn, session and offer. A new quote or response requires a fresh review. For peace, alliances and delegations, `PENDING` means the result remains unconfirmed.
+
+**Orders and receipts.** `now_at` is the observed location after a movement request. Check `PARTIAL_MOVE` and `NO_DISPLACEMENT` before choosing the next destination. `get_units` can show units with remaining moves that are currently unavailable. `get_turn_status` identifies the native blocker. Promotion choices come from the game's available commands. A confirmed purchase requires the item or tile and the corresponding debit.
+
+**World Congress.** Queue votes for the local player with `queue_wc_votes`. For player targets supply the player ID. For other targets use the displayed index. Unspecified resolutions wait for review unless you explicitly set `allow_free_defaults=True`, which gives each unlisted resolution one free vote for option A on its first target. On `WC_NEEDS_REVIEW`, read `get_world_congress` and supply a complete ballot. Never resubmit after `WC_SUBMITTED` or `WC_SUBMISSION_UNCONFIRMED`.
 
 **Religion.** `get_religion_spread` and `get_victory_progress` report team victory progress separately from religious majorities across living major civilizations. The distribution includes your own civilization. Use the game's victory result to confirm a win.
 

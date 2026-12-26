@@ -1,0 +1,230 @@
+"""Bounded, read-only checks for operations that resolve on a later frame."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from civ_mcp import lua as lq
+from civ_mcp.binding import BindingError
+from civ_mcp.connection import GameConnection, LuaError
+
+log = logging.getLogger(__name__)
+
+
+async def observe(
+    read: Callable[[], Awaitable[list[str]]],
+    pending: Callable[[list[str]], bool],
+    *,
+    delays: tuple[float, ...] = (0.05, 0.15, 0.3),
+) -> list[str]:
+    """Retry only a recognized transitional observation, never the original action."""
+    for delay in (0.0, *delays):
+        if delay:
+            await asyncio.sleep(delay)
+        try:
+            lines = await read()
+        except BindingError:
+            raise
+        except (LuaError, OSError, EOFError, RuntimeError):
+            log.debug("Action readback unavailable", exc_info=True)
+            return []
+        if not lines or not pending(lines):
+            break
+    return lines
+
+
+@dataclass(frozen=True)
+class Position:
+    x: int
+    y: int
+    moves: int
+
+
+def _position(lines: list[str]) -> Position | None:
+    positions = [line for line in lines if line.startswith("POS|")]
+    if len(positions) != 1 or any(line.startswith("ERR:") for line in lines):
+        return None
+    match = re.fullmatch(r"POS\|([0-9]+)\|([0-9]+)\|([0-9]+)", positions[0])
+    return Position(*map(int, match.groups())) if match else None
+
+
+async def check_move(
+    conn: GameConnection, order: str, unit_id: int, x: int, y: int
+) -> tuple[str, Position | None]:
+    """Report the observed tile, never substitute the requested destination."""
+    origin = re.search(r"\|from:(\d+),(\d+)\|unit:(\d+)$", order)
+    if not origin:
+        return order + "|MOVE_UNCONFIRMED: check get_units before issuing orders.", None
+    old_x, old_y, observed_id = map(int, origin.groups())
+    if unit_id >= 65536 and observed_id != unit_id:
+        return order + "|STALE_UNIT: refresh get_units.", None
+    query = lq.build_unit_position_query(observed_id, x, y)
+
+    def in_progress(lines: list[str]) -> bool:
+        point = _position(lines)
+        return bool(point and (point.x, point.y) != (x, y) and point.moves > 0)
+
+    lines = await observe(lambda: conn.execute_read(query), in_progress)
+    point = _position(lines)
+    if not point:
+        detail = next((line[4:] for line in lines if line.startswith("ERR:")), "")
+        return (
+            order + f"|MOVE_UNCONFIRMED {detail} | Refresh get_units. Do not resend.",
+            None,
+        )
+    result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves}"
+    if (point.x, point.y) == (old_x, old_y):
+        hint = next((s.split("|", 2)[-1] for s in lines if s.startswith("DIAG|")), "")
+        return (
+            result + f"|NO_DISPLACEMENT {hint} | Check get_units before retrying.",
+            None,
+        )
+    result += f"|(moved dx:{point.x - old_x:+d} dy:{point.y - old_y:+d})"
+    if (point.x, point.y) == (x, y):
+        return result + "|ARRIVED", point
+    detail = (
+        "moves exhausted"
+        if point.moves == 0
+        else "check get_units for remaining orders"
+    )
+    return result + f"|PARTIAL_MOVE ({detail})", point
+
+
+def _defender_hp(lines: list[str], owner: int, unit_id: int, max_hp: int) -> int | None:
+    """A different unit, even of the same type on the same tile, isn't the target."""
+    if any(line in {"EMPTY", "UNSEEN"} or line.startswith("ERR:") for line in lines):
+        return None
+    key = f"|owner:{owner}|id:{unit_id}"
+    matches = [
+        line for line in lines if line.startswith("UNIT|") and line.endswith(key)
+    ]
+    if len(matches) != 1:
+        return None
+    parts = matches[0].split("|")
+    health = re.fullmatch(r"([0-9]+)/([0-9]+)", parts[2]) if len(parts) == 5 else None
+    if not health or int(health[2]) != max_hp or int(health[1]) > max_hp:
+        return None
+    return int(health[1])
+
+
+async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
+    """Confirm actual damage against the original defender, or state uncertainty."""
+    before = re.search(r"\|pre_hp:(\d+)/(\d+)\|", order)
+    target = re.search(r"\|defender:(\d+),(\d+)$", order)
+    if not before or not target:
+        return order + "|COMBAT_UNCONFIRMED: refresh get_units and get_map_area."
+    pre_hp, max_hp = map(int, before.groups())
+    owner, unit_id = map(int, target.groups())
+    query = lq.build_attack_followup_query(x, y)
+
+    def pending(lines: list[str]) -> bool:
+        return (
+            "UNSEEN" not in lines
+            and _defender_hp(lines, owner, unit_id, max_hp) == pre_hp
+        )
+
+    lines = await observe(
+        lambda: conn.execute_write(query), pending, delays=(0.1, 0.25, 0.45)
+    )
+    post_hp = _defender_hp(lines, owner, unit_id, max_hp)
+    if post_hp is not None and post_hp < pre_hp:
+        summary = f"|damage dealt:{pre_hp - post_hp}|defender_hp:{post_hp}/{max_hp}"
+    else:
+        reason = (
+            "target tile no longer visible"
+            if "UNSEEN" in lines
+            else "target tile empty"
+            if "EMPTY" in lines
+            else "defender HP unchanged"
+            if post_hp == pre_hp
+            else "no matching observation"
+        )
+        summary = f"|COMBAT_UNCONFIRMED ({reason}). Check get_units and get_map_area before a new order."
+    for line in lines:
+        city = re.fullmatch(r"CITY_DEF\|wall:(\d+/\d+)\|garrison:(\d+/\d+)", line)
+        if city:
+            summary += f"|city walls:{city[1]}, garrison:{city[2]}"
+            break
+    return order + summary
+
+
+async def check_tile_work(conn: GameConnection, result: str) -> str:
+    """Use changed map data as evidence, never a builder's disappearance."""
+    if not result.startswith("TILE_WORK|"):
+        return result
+    work = re.fullmatch(
+        r"TILE_WORK\|([A-Z_]+)\|([0-9]+)\|([0-9]+)\|(-?\d+)\|([a-zA-Z0-9_]+)", result
+    )
+    if not work:
+        return "TILE_WORK_UNCONFIRMED | Check get_units and get_map_area before another order."
+    operation, sx, sy, before, label = work.groups()
+    expected = int(before)
+    script = lq.build_tile_work_query(int(sx), int(sy))
+
+    def confirmed(rows: list[str]) -> str | None:
+        state = (
+            re.fullmatch(
+                r"TILE_WORK\|(-?\d+)\|(true|false)\|(-?\d+)\|(-?\d+)\|([a-zA-Z0-9_]+)",
+                rows[0],
+            )
+            if len(rows) == 1
+            else None
+        )
+        if not state:
+            return None
+        improvement, pillaged, feature, route, route_name = state.groups()
+        if (
+            operation in {"IMPROVED", "REPAIRED"}
+            and int(improvement) == expected
+            and pillaged == "false"
+        ):
+            return label
+        if operation == "FEATURE_REMOVED" and feature == "-1":
+            return label
+        if operation == "IMPROVEMENT_REMOVED" and improvement == "-1":
+            return label
+        if operation == "ROUTE" and int(route) >= 0 and int(route) != expected:
+            return route_name
+        return None
+
+    lines = await observe(
+        lambda: conn.execute_write(script),
+        lambda rows: (
+            len(rows) == 1 and rows[0].startswith("TILE_WORK|") and not confirmed(rows)
+        ),
+    )
+    if observed := confirmed(lines):
+        return f"{operation}|{observed}|({sx},{sy})"
+    return f"TILE_WORK_UNCONFIRMED|{label} ({sx},{sy}). Check get_map_area and get_units. Do not repeat blindly."
+
+
+async def check_charge(conn: GameConnection, result: str) -> str:
+    """A request or a unit leaving the roster does not establish its effect."""
+    if not result.startswith("CHARGE_REQUESTED|"):
+        return result
+    receipt = re.fullmatch(
+        r"CHARGE_REQUESTED\|(SPREAD|GREAT_PERSON|BUILDER)\|(\d{1,10})\|(-?\d+)\|(.+)",
+        result,
+    )
+    if not receipt:
+        return "CHARGE_UNCONFIRMED | Check get_units."
+    kind, uid, before, label = receipt.groups()
+    if int(before) > 0:
+        script = lq.build_unit_charge_query(int(uid), kind)
+        rows = await observe(
+            lambda: conn.execute_write(script),
+            lambda lines: lines == [f"CHARGES|{before}"],
+        )
+        current = re.fullmatch(r"CHARGES\|(\d+)", rows[0]) if len(rows) == 1 else None
+        if current and int(current[1]) < int(before):
+            return f"CHARGE_USED|{kind} {label} id={uid} charges={before}->{current[1]}"
+    review = {
+        "BUILDER": "get_cities",
+        "SPREAD": "get_religion_spread",
+        "GREAT_PERSON": "get_game_overview",
+    }[kind]
+    return f"CHARGE_UNCONFIRMED|{kind} {label} id={uid}. Check get_units and {review} for the effect. Do not repeat blindly."

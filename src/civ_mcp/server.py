@@ -47,14 +47,12 @@ from civ_mcp.diary import (
 from civ_mcp.diary import (
     merge_agent_reflections as _merge_agent_reflections,
 )
-from civ_mcp.diary import (
-    read_diary_entries as _read_diary_entries,
-)
 from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.game_over_watchdog import GameOverWatchdog
 from civ_mcp.game_state import GameState
 from civ_mcp.logger import GameLogger
 from civ_mcp.map_capture import MapCapture
+from civ_mcp.orders import PLAYER_ORDERS, OrderPaused, authorize_order, pin_order
 from civ_mcp.settings import (
     AUTO_RECOVER_ENV,
     auto_recover_enabled,
@@ -96,6 +94,7 @@ class AppContext:
     map_capture: MapCapture
     watchdog: GameOverWatchdog
     ending_turn: bool = False
+    active_order: str | None = None
 
     def start_watchers(self) -> None:
         self.camera.start()
@@ -103,7 +102,6 @@ class AppContext:
         self.watchdog.start()
 
     async def stop_watchers(self) -> None:
-        await self.game.stop_background_tasks()
         await self.watchdog.stop()
         await self.camera.stop()
         self.camera.clear()
@@ -388,6 +386,7 @@ class BoundSession:
         self.identity = ThreadIdentity()
         self.lock = asyncio.Lock()
         self.ending_turn = False
+        self.active_order: str | None = None
         self.resources = AsyncExitStack()
         self.scope: SaveScope | None = None
         self.app: AppContext | None = None
@@ -560,12 +559,20 @@ class BoundSession:
                 self.app = await self.resources.enter_async_context(
                     _services(self.conn, self.scope)
                 )
+            self.app.game.sync_turn(self.store, self.scope)
             if live and not self.watching:
                 self.app.start_watchers()
                 self.watching = True
             result = await call_next(replace(ctx, lifespan_context=self.app))
             if live and self.conn.binding_conflict:
-                raise BindingError("对局已切换或身份无法确认，已停止操作。请切回原局。")
+                if self.app.game._pending_end_turn or self.app.game._unreported_advance:
+                    raise BindingError(
+                        "TURN_CHECK_REQUIRED | 连接中断或对局身份暂时无法确认。请在原对局调用 get_turn_status，勿重发结算或跳过单位。"
+                    )
+                raise BindingError(
+                    "ACTION_UNCONFIRMED | 对局已切换或身份无法确认，已停止操作。请切回原局，用 get_game_overview 核实状态，勿重复下令。"
+                )
+            self.app.game.finish_turn_request()
             return result
 
     async def close(self) -> None:
@@ -602,7 +609,32 @@ async def _session_middleware(
     # retry could sit in the queue and end the *next* turn once the first
     # request finishes. No await between the check and the reservation.
     name = (ctx.params or {}).get("name")
-    ending = name == "end_turn"
+    if not isinstance(name, str):
+        return CallToolResult(
+            content=[TextContent(type="text", text="Invalid tool name.")], is_error=True
+        )
+    arguments = (ctx.params or {}).get("arguments") or {}
+    is_order = name in PLAYER_ORDERS or (
+        name == "city_action"
+        and isinstance(arguments, dict)
+        and arguments.get("action") == "attack"
+    )
+    ending = name in {"end_turn", "recover_turn"}
+    mutating = (
+        is_order
+        or ending
+        or name in _GAME_TRANSITIONS
+        or name
+        in {
+            "city_action",
+            "respond_to_diplomacy",
+            "respond_to_trade",
+            "queue_wc_votes",
+            "dismiss_popup",
+            "launch_game",
+            "run_lua",
+        }
+    )
     if name == "get_turn_status" and session.ending_turn:
         # Do not queue behind end_turn or disclose a bound game's data.
         message = "TURN_IN_PROGRESS | Wait for the original end_turn call. Do not submit again."
@@ -610,27 +642,55 @@ async def _session_middleware(
             content=[TextContent(type="text", text=message)],
             structured_content={"result": message},
         )
-    if ending:
-        if session.ending_turn:
+    if mutating:
+        if session.active_order or session.ending_turn:
+            code = "TURN_IN_PROGRESS" if session.ending_turn else "ORDER_IN_PROGRESS"
             message = (
-                "TURN_IN_PROGRESS | 已有 end_turn 请求正在处理，未排队或重发。"
-                "请等待原请求返回，再用 get_game_overview 核实回合。"
+                "已有操作正在处理，未排队或重发。等待原请求返回后核实状态。"
+                if simplified_chinese()
+                else "An action is running. Nothing queued or resent. Wait for its result."
             )
             return CallToolResult(
-                content=[TextContent(type="text", text=message)], is_error=True
+                content=[TextContent(type="text", text=f"{code} | {message}")],
+                is_error=True,
             )
-        session.ending_turn = True
+        session.active_order = name
+        session.ending_turn = ending
+
+    async def run(authorized: ServerRequestContext) -> HandlerResult:
+        if not is_order:
+            return await call_next(authorized)
+        try:
+            window = await authorize_order(authorized.lifespan_context.game)
+        except (OSError, LuaError) as exc:
+            raise OrderPaused(
+                "TURN_UNCONFIRMED | Check get_turn_status. No order submitted."
+            ) from exc
+        window.diplomatic_ui = name in {
+            "send_diplomatic_action",
+            "form_alliance",
+            "propose_peace",
+            "propose_trade",
+        }
+        with pin_order(window):
+            result = await call_next(authorized)
+        if window.interrupted:
+            raise OrderPaused(window.interrupted)
+        return result
+
     budget = (
-        _INTERACTIVE_TURN_SECONDS if ending and not auto_recover_enabled() else None
+        _INTERACTIVE_TURN_SECONDS
+        if ending and (name == "recover_turn" or not auto_recover_enabled())
+        else None
     )
     deadline = asyncio.timeout(budget)
     try:
         async with deadline:
             if isinstance(session, BoundSession):
                 async with session.lock:
-                    result = await session.dispatch(ctx, call_next)
+                    result = await session.dispatch(ctx, run)
             else:
-                result = await call_next(ctx)
+                result = await run(ctx)
             return result
     except TimeoutError:
         if not deadline.expired():
@@ -646,13 +706,14 @@ async def _session_middleware(
             content=[TextContent(type="text", text=message)],
             structured_content={"result": message},
         )
-    except BindingError as exc:
+    except (BindingError, OrderPaused) as exc:
         return CallToolResult(
             content=[TextContent(type="text", text=str(exc))], is_error=True
         )
     finally:
-        if ending:
+        if mutating:
             session.ending_turn = False
+            session.active_order = None
 
 
 mcp = MCPServer(
@@ -666,6 +727,9 @@ mcp = MCPServer(
         "DIPLOMACY_OVERVIEW is a leader information screen. Use dismiss_popup once, "
         "then check get_turn_status. Never resend a deal to leave the screen. "
         "After REQUEST_TIMEOUT or TURN_CHECK_REQUIRED, inspect get_turn_status before any retry. "
+        "Use recover_turn for stalled processing, delayed reports or control that may have returned. "
+        "It cannot submit a turn. On TURN_ADVANCED collect the previous report with end_turn() without notes. "
+        "For a fresh request pass expected_turn from the overview. "
         "Never use skip_remaining_units to resolve a turn mismatch. "
         "On WAITING_FOR_USER|NATURAL_DISASTER, ask the user to close the disaster "
         "report if visible and wait for confirmation."
@@ -695,13 +759,13 @@ DESTRUCTIVE = ToolAnnotations(destructive_hint=True)
 
 
 async def get_session_binding(ctx: Context) -> str:
-    """Check this chat's permanent binding without claiming a game or opening FireTuner."""
+    """Check permanent binding and recovery support without claiming or opening a game."""
     scope = ctx.request_context.lifespan_context.scope
     if not scope:
-        return "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。"
+        return "此会话尚未绑定。进入新对局的地图后，首次调用 get_game_overview 将永久绑定本局。支持 recover_turn。"
     return (
         f"本会话已绑定 {scope.game.civ}，游戏种子 {scope.game_seed}，"
-        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。"
+        f"地图种子 {scope.map_seed}。本局存档前缀为 {scope.prefix}。支持 recover_turn。"
     )
 
 
@@ -850,7 +914,7 @@ async def _logged(
     try:
         result = await fn()
     except asyncio.CancelledError:
-        if tool_name == "end_turn":
+        if tool_name in {"end_turn", "recover_turn"}:
             from civ_mcp.end_turn import request_state
 
             elapsed = int((time.monotonic() - start) * 1000)
@@ -858,7 +922,7 @@ async def _logged(
             try:
                 async with asyncio.timeout(0.5):
                     await logger.log_tool_call(
-                        "end_turn",
+                        tool_name,
                         {},
                         f"Error: TURN_INTERRUPTED | MCP={state}",
                         elapsed,
@@ -867,7 +931,18 @@ async def _logged(
                 log.warning("Interrupted end_turn at %s after %d ms", state, elapsed)
         raise
     except (LuaError, ValueError) as e:
-        result = f"Error: {e}"
+        if isinstance(e, LuaError) and tool_name in {"end_turn", "recover_turn"}:
+            result = f"TURN_CHECK_REQUIRED | {e}. Check get_turn_status before issuing orders. Do not resubmit."
+        elif isinstance(e, LuaError) and tool_name in PLAYER_ORDERS | {
+            "respond_to_trade",
+            "respond_to_diplomacy",
+            "city_attack",
+            "resolve_city_capture",
+            "queue_wc_votes",
+        }:
+            result = f"ACTION_UNCONFIRMED | {e}. Check the game state before another order. No command replayed."
+        else:
+            result = f"Error: {e}"
         ms = int((time.monotonic() - start) * 1000)
         log.info(
             "[T%s] %s(%s) ERR %dms: %s",
@@ -894,7 +969,12 @@ async def _logged(
 
         # A load can drop the connection as the old session exits. Never
         # turn a failed verification into permission to kill the game.
-        if tool_name in {"load_save", "load_game_save"}:
+        if tool_name in {
+            "load_save",
+            "load_game_save",
+            "get_turn_status",
+            "recover_turn",
+        }:
             return result
 
         # Connection-loss recovery: after consecutive failures,
@@ -984,6 +1064,22 @@ async def get_turn_status(ctx: Context) -> str:
     )
 
 
+@mcp.tool()
+async def recover_turn(ctx: Context) -> str:
+    """Recover from interrupted turns without submitting a new turn.
+
+    After a timeout first check get_turn_status. If stuck, call recover_turn once.
+    It waits briefly, rechecks native control, and can close verified reports,
+    a farewell or an idle leader overview. It never sends an answer, loads a save,
+    restarts the game, skips units or issues orders. For TURN_ADVANCED call
+    end_turn() with no notes to collect the report. For local control, review
+    get_game_overview and remaining orders. Stop on WAITING_FOR_USER.
+    """
+    from civ_mcp.turn_recovery import recover_turn as recover
+
+    return await _logged(ctx, "recover_turn", {}, lambda: recover(_get_game(ctx)))
+
+
 @mcp.tool(annotations=READ_ONLY)
 async def get_game_overview(ctx: Context) -> str:
     """Get a high-level summary of the current game state.
@@ -1013,6 +1109,8 @@ async def get_game_overview(ctx: Context) -> str:
             gs.spatial = spatial
         except Exception:
             pass
+        if ov.core_turn == ov.turn:
+            gs._observed_turn = ov.turn
         # Seed revealed tiles for visibility diff (once per session)
         if not spatial._revealed_seeded:
             try:
@@ -1050,6 +1148,7 @@ async def get_game_overview(ctx: Context) -> str:
         # Check for game-over state
         gameover = await gs.check_game_over()
         if gameover is not None:
+            gs._last_game_over = gameover
             vtype = (
                 gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
             )
@@ -1082,7 +1181,8 @@ async def get_game_overview(ctx: Context) -> str:
 async def get_units(ctx: Context) -> str:
     """List all your units with position, type, movement, and health.
 
-    Each unit shows its id and idx (needed for action commands).
+    Use the full id for actions. READY indicates active movement orders are possible.
+    Units may retain movement points without requiring orders.
     Consumed units (e.g. settlers that founded cities) are excluded.
     """
     gs = _get_game(ctx)
@@ -1096,10 +1196,11 @@ async def get_units(ctx: Context) -> str:
         except Exception:
             threats = None
         trade_status = None
-        try:
-            trade_status = await gs.get_trade_routes()
-        except Exception:
-            pass
+        if any(unit.unit_type == "UNIT_TRADER" for unit in units):
+            try:
+                trade_status = await gs.get_trade_routes()
+            except Exception:
+                log.debug("Trade routes unavailable for unit overview", exc_info=True)
         return nr.narrate_units(units, threats, trade_status, zh=simplified_chinese())
 
     return await _logged(ctx, "get_units", {}, _run, tiles=unit_tiles)
@@ -1156,7 +1257,6 @@ async def spy_action(
         - get_spies shows which ops are available at the spy's current location.
     """
     gs = _get_game(ctx)
-    unit_index = unit_id % 65536
     params = {
         "unit_id": unit_id,
         "action": action,
@@ -1166,8 +1266,8 @@ async def spy_action(
 
     async def _run():
         if action.lower() == "travel":
-            return await gs.spy_travel(unit_index, target_x, target_y)
-        return await gs.spy_mission(unit_index, action.upper(), target_x, target_y)
+            return await gs.spy_travel(unit_id, target_x, target_y)
+        return await gs.spy_mission(unit_id, action.upper(), target_x, target_y)
 
     result = await _logged(ctx, "spy_action", params, _run)
     _get_camera(ctx).push(target_x, target_y, f"spy {action}")
@@ -1251,12 +1351,11 @@ async def get_settle_advisor(ctx: Context, unit_id: int) -> str:
     Returns top 5 candidates sorted by score.
     """
     gs = _get_game(ctx)
-    unit_index = unit_id % 65536
     return await _logged(
         ctx,
         "get_settle_advisor",
         {"unit_id": unit_id},
-        lambda: gs.get_settle_advisor(unit_index),
+        lambda: gs.get_settle_advisor(unit_id),
     )
 
 
@@ -1274,10 +1373,9 @@ async def get_pathing_estimate(
     Returns estimated turns, path length, and reachable tiles this turn.
     """
     gs = _get_game(ctx)
-    unit_index = unit_id % 65536
 
     async def _run():
-        est = await gs.get_pathing_estimate(unit_index, target_x, target_y)
+        est = await gs.get_pathing_estimate(unit_id, target_x, target_y)
         return nr.narrate_pathing_estimate(est)
 
     return await _logged(
@@ -1413,7 +1511,8 @@ async def get_pending_trades(ctx: Context) -> str:
         "get_pending_trades",
         {},
         lambda: _narrate(
-            lambda: gs.get_pending_deals(include_waiting=True), nr.narrate_pending_deals
+            lambda: gs.get_pending_deals(include_waiting=True, review=True),
+            nr.narrate_pending_deals,
         ),
     )
 
@@ -1783,7 +1882,7 @@ async def respond_to_trade(ctx: Context, other_player_id: int, accept: bool) -> 
         other_player_id: The player ID of the civilization (from get_pending_trades)
         accept: True to accept the deal, False to reject it
 
-    Use get_pending_trades first to see what's being offered.
+    Use get_pending_trades first. A change in terms or session invalidates that review.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -1906,7 +2005,7 @@ async def propose_peace(ctx: Context, other_player_id: int) -> str:
         other_player_id: The player ID (from get_diplomacy output)
 
     Requires being at war and past the 10-turn war cooldown.
-    The AI may accept or reject based on war score and relationship.
+    On PENDING check get_pending_trades and get_pending_diplomacy. Do not resend.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -1937,10 +2036,13 @@ async def set_policies(ctx: Context, assignments: str) -> str:
         parsed: dict[int, str] = {}
         for pair in assignments.split(","):
             pair = pair.strip()
-            if "=" not in pair:
-                continue
+            if pair.count("=") != 1:
+                return "Error: invalid assignment. Use get_policies and supply slot=POLICY_TYPE."
             idx_str, policy = pair.split("=", 1)
-            parsed[int(idx_str.strip())] = policy.strip()
+            idx = int(idx_str.strip())
+            if idx in parsed or not policy.strip():
+                return "Error: empty policy or duplicate slot. No change submitted."
+            parsed[idx] = policy.strip()
         if not parsed:
             return "Error: no valid assignments. Format: '0=POLICY_AGOGE,1=POLICY_URBAN_PLANNING'"
         return await gs.set_policies(parsed)
@@ -1991,6 +2093,7 @@ async def send_diplomatic_action(
     Embassies require Writing tech. Use get_diplomacy to see available actions.
     Surprise war is always available if not allied/friends. Other war types
     (casus belli) require specific civics and conditions.
+    On PENDING check get_pending_diplomacy and get_pending_trades. Do not resend.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -2013,6 +2116,7 @@ async def form_alliance(
 
     Requires declared friendship and Diplomatic Service civic.
     Use get_trade_options to check alliance eligibility first.
+    On PENDING inspect get_pending_trades and get_pending_diplomacy. Do not resend.
     """
     gs = _get_game(ctx)
     return await _logged(
@@ -2042,7 +2146,7 @@ async def city_action(
     For attack: city must have walls and not have fired this turn.
     Range is 2 tiles from city center.
 
-    For captured/disloyal city decisions (city_id is ignored, uses pending city):
+    For captured/disloyal city decisions supply the exact pending city_id shown by end_turn.
     - 'keep': Keep the city (works for both captured and loyalty-flipped cities)
     - 'reject': Reject/free a disloyal city (loyalty flip only)
     - 'raze': Raze a captured city (military conquest only)
@@ -2060,14 +2164,15 @@ async def city_action(
                 {"city_id": city_id, "x": target_x, "y": target_y},
                 lambda: gs.city_attack(city_id, target_x, target_y),
             )
-            _get_camera(ctx).push(target_x, target_y, "city attack")
+            if "CITY_RANGE_ATTACK|" in result and "Error:" not in result:
+                _get_camera(ctx).push(target_x, target_y, "city attack")
             return result
         case "keep" | "reject" | "raze" | "liberate_founder" | "liberate_previous":
             return await _logged(
                 ctx,
                 "resolve_city_capture",
-                {"action": action},
-                lambda: gs.resolve_city_capture(action),
+                {"city_id": city_id, "action": action},
+                lambda: gs.resolve_city_capture(city_id, action),
             )
         case _:
             return f"Error: Unknown city action '{action}'. Available: attack, keep, reject, raze, liberate_founder, liberate_previous"
@@ -2110,7 +2215,6 @@ async def unit_action(
     delete = permanently disband the unit.
     """
     gs = _get_game(ctx)
-    unit_index = unit_id % 65536
     params: dict[str, Any] = {"unit_id": unit_id, "action": action}
     if target_x is not None:
         params["target_x"] = target_x
@@ -2124,59 +2228,69 @@ async def unit_action(
             case "move":
                 if target_x is None or target_y is None:
                     return "Error: move requires target_x and target_y"
-                return await gs.move_unit(unit_index, target_x, target_y)
+                return await gs.move_unit(unit_id, target_x, target_y)
             case "attack":
                 if target_x is None or target_y is None:
                     return "Error: attack requires target_x and target_y"
-                return await gs.attack_unit(unit_index, target_x, target_y)
+                return await gs.attack_unit(unit_id, target_x, target_y)
             case "fortify":
-                return await gs.fortify_unit(unit_index)
+                return await gs.fortify_unit(unit_id)
             case "skip":
-                return await gs.skip_unit(unit_index)
+                return await gs.skip_unit(unit_id)
             case "found_city":
-                return await gs.found_city(unit_index)
+                return await gs.found_city(unit_id)
             case "improve":
                 if not improvement:
                     return "Error: improve requires improvement name (e.g. IMPROVEMENT_FARM). To repair a pillaged improvement, use action='repair' instead."
-                return await gs.improve_tile(unit_index, improvement)
+                return await gs.improve_tile(unit_id, improvement)
             case "repair":
-                return await gs.repair_improvement(unit_index)
+                return await gs.repair_improvement(unit_id)
             case "remove_improvement":
-                return await gs.remove_improvement(unit_index)
+                return await gs.remove_improvement(unit_id)
             case "remove_feature":
-                return await gs.remove_feature(unit_index)
+                return await gs.remove_feature(unit_id)
             case "build_route":
-                return await gs.build_route(unit_index)
+                return await gs.build_route(unit_id)
             case "automate":
-                return await gs.automate_explore(unit_index)
+                return await gs.automate_explore(unit_id)
             case "heal":
-                return await gs.heal_unit(unit_index)
+                return await gs.heal_unit(unit_id)
             case "alert":
-                return await gs.alert_unit(unit_index)
+                return await gs.alert_unit(unit_id)
             case "sleep":
-                return await gs.sleep_unit(unit_index)
+                return await gs.sleep_unit(unit_id)
             case "delete":
-                return await gs.delete_unit(unit_index)
+                return await gs.delete_unit(unit_id)
             case "trade_route":
                 if target_x is None or target_y is None:
                     return "Error: trade_route requires target_x and target_y of destination city"
-                return await gs.make_trade_route(unit_index, target_x, target_y)
+                return await gs.make_trade_route(unit_id, target_x, target_y)
             case "activate":
-                return await gs.activate_great_person(unit_index)
+                return await gs.activate_great_person(unit_id)
             case "sacrifice_charges":
-                return await gs.sacrifice_builder_charges(unit_index)
+                return await gs.sacrifice_builder_charges(unit_id)
             case "spread_religion":
-                return await gs.spread_religion(unit_index)
+                return await gs.spread_religion(unit_id)
             case "teleport":
                 if target_x is None or target_y is None:
                     return "Error: teleport requires target_x and target_y of the destination city"
-                return await gs.teleport_to_city(unit_index, target_x, target_y)
+                return await gs.teleport_to_city(unit_id, target_x, target_y)
             case _:
                 return f"Error: Unknown action '{action}'. Valid: move, attack, fortify, skip, found_city, improve, repair, remove_improvement, remove_feature, build_route, automate, heal, alert, sleep, delete, trade_route, activate, sacrifice_charges, teleport, spread_religion"
 
     result = await _logged(ctx, "unit_action", params, _run)
     if (
         action.lower() in ("move", "attack", "trade_route", "teleport")
+        and not any(
+            s in result
+            for s in (
+                "Error:",
+                "_UNCONFIRMED",
+                "ORDER_PAUSED",
+                "TURN_CHANGED",
+                "WAITING_FOR_USER",
+            )
+        )
         and target_x is not None
         and target_y is not None
     ):
@@ -2303,13 +2417,18 @@ async def end_turn(
     tooling: str = "",
     planning: str = "",
     hypothesis: str = "",
+    expected_turn: int | None = None,
 ) -> str:
     """End the current turn.
 
     Make sure you've moved all units, set production, and chosen research
     before ending the turn.
 
-    All 5 reflection parameters are required and must be non-empty.
+    Supply expected_turn from get_game_overview to reject stale submissions.
+    All 5 reflection parameters are required for a new request.
+    For TURN_RECHECK or TURN_ADVANCED with a pending request, call end_turn()
+    without reflections. This only collects the previous result and cannot
+    submit a new turn.
     These form the per-turn diary — your persistent memory across sessions:
         tactical: What happened this turn — combat, movements, improvements.
         strategic: Current standing vs rivals — yields, city count, victory path.
@@ -2338,6 +2457,7 @@ async def end_turn(
     if isinstance(getattr(gs, "_unreported_advance", None), tuple):
         before, after = gs._unreported_advance
         gs._unreported_advance = None
+        gs._observed_turn = after
         hint = (
             "上一份结算报告被中断，未提交新回合。请查 get_game_overview、get_notifications 和 get_units。"
             if simplified_chinese()
@@ -2346,6 +2466,9 @@ async def end_turn(
         )
         return f"Turn {before} -> {after}\nTURN_ADVANCED | {hint}"
 
+    resuming = gs._pending_end_turn is True
+    if resuming and type(gs._pending_end_turn_from) is not int:
+        return "TURN_UNCONFIRMED | Check get_turn_status. No request submitted."
     reflections = {
         "tactical": tactical,
         "strategic": strategic,
@@ -2354,7 +2477,7 @@ async def end_turn(
         "hypothesis": hypothesis,
     }
     missing = [k for k, v in reflections.items() if not v.strip()]
-    if missing:
+    if missing and not resuming:
         return (
             f"Empty reflections: {', '.join(missing)}. "
             "Provide non-empty entries for all 5 fields: "
@@ -2372,42 +2495,59 @@ async def end_turn(
     #
     # A retry may arrive after the game has moved on. In that case it
     # reconciles the outstanding request without writing either turn.
-    _diary_turn = 0
-    _diary_in_sync = False
+    _diary_turn = gs._pending_end_turn_from if resuming else 0
     _diary_player_id = -1
     _diary_civ_type = None
     _diary_seed = None
     _diary_run_id = _get_logger(ctx).session_id
     _diary_snapshot = None
-    try:
-        ov = await gs.get_game_overview()
+    if resuming:
+        # Even if the agent repeats its notes, polling an outstanding turn
+        # must never record events from the AI phase as player decisions.
+        if gs._game_identity:
+            _diary_civ_type, _diary_seed = gs._game_identity
+    else:
+        try:
+            ov = await gs.get_game_overview()
+        except BindingError:
+            raise
+        except (LuaError, OSError, EOFError, ValueError, IndexError):
+            log.warning("Failed to verify the turn before submission", exc_info=True)
+            return "TURN_UNCONFIRMED | Check get_game_overview. No end-turn request submitted."
         _diary_player_id = ov.player_id
         _diary_turn = ov.turn
-        # Do not overwrite the previous diary or mix snapshots during a
-        # transition. The end-turn state machine will reconcile the request.
-        _diary_in_sync = getattr(ov, "core_turn", ov.turn) == ov.turn
-        if _diary_in_sync:
-            _get_logger(ctx).set_turn(ov.turn)
-            _get_spatial(ctx).set_turn(ov.turn)
-    except Exception:
-        log.warning("Diary: failed to capture overview", exc_info=True)
-    try:
-        _diary_civ_type, _diary_seed = await gs.get_game_identity()
-    except Exception:
-        log.warning("Diary: failed to get game identity", exc_info=True)
+        core = getattr(ov, "core_turn", ov.turn)
+        if core is None or type(ov.turn) is not int or ov.turn < 0:
+            return "TURN_UNCONFIRMED | Check get_game_overview. No end-turn request submitted."
+        previous = getattr(gs, "_observed_turn", None)
+        if core != ov.turn or any(
+            type(n) is int and n != ov.turn for n in (expected_turn, previous)
+        ):
+            return (
+                f"TURN_CHANGED | expected={expected_turn}, previous={previous}, "
+                f"InGame={ov.turn}, GameCore={core}. Check get_game_overview. "
+                "No diary update or end-turn request submitted."
+            )
+        _get_logger(ctx).set_turn(ov.turn)
+        _get_spatial(ctx).set_turn(ov.turn)
+        try:
+            _diary_civ_type, _diary_seed = await gs.get_game_identity()
+        except BindingError:
+            raise
+        except (LuaError, OSError, EOFError, ValueError, IndexError):
+            log.warning("Diary: failed to get game identity", exc_info=True)
+            return "TURN_UNCONFIRMED | Unable to confirm game identity. Check get_game_overview."
 
-    record_turn = (
-        _diary_in_sync
-        and _diary_civ_type is not None
-        and _diary_turn > 0
-        and (not gs._pending_end_turn or gs._pending_end_turn_from == _diary_turn)
-    )
+    record_turn = not resuming and _diary_civ_type is not None and _diary_turn > 0
+    diary_warning = ""
     if record_turn:
         # The file is authoritative across reconnects, restarts and reloads.
         # Do not duplicate its player/city snapshots on a same-turn retry.
         try:
             path = _diary_path(_diary_civ_type, _diary_seed, _diary_run_id)
-            merged_row = _merge_agent_reflections(path, _diary_turn, reflections)
+            merged_row = _merge_agent_reflections(
+                path, _diary_turn, reflections, index=gs.diary_index
+            )
             if merged_row:
                 gs._diary_written_turn = _diary_turn
                 # The local entry was already updated in place.
@@ -2415,12 +2555,17 @@ async def end_turn(
                     await _get_logger(ctx)._emitter.emit(
                         EVENT_DIARY_ROW, merged_row, skip_local=True
                     )
+            else:
+                gs._diary_written_turn = None
         except Exception:
             log.warning("Diary: failed to merge reflections", exc_info=True)
             record_turn = False
+            diary_warning = "DIARY_UNCONFIRMED | Could not update the local diary."
     if record_turn and gs._diary_written_turn != _diary_turn:
         try:
             _diary_snapshot = await gs.get_diary_snapshot()
+        except BindingError:
+            raise
         except Exception:
             log.warning("Diary: failed to capture snapshot", exc_info=True)
         if _diary_snapshot:
@@ -2476,15 +2621,25 @@ async def end_turn(
                     row["turn"] = _diary_turn
                     row["game"] = game_id
                     await _emitter.emit(EVENT_CITY_ROW, row)
-                gs._diary_written_turn = _diary_turn
+                if gs.diary_index.offset(path, _diary_turn, appended=True) is not None:
+                    gs._diary_written_turn = _diary_turn
             except Exception:
                 log.warning("Diary: failed to write entry", exc_info=True)
+        if gs._diary_written_turn != _diary_turn:
+            diary_warning = (
+                "DIARY_UNCONFIRMED | 本回合日记写入未确认。请用 get_diary 核对，不要为了补写日记重新结算。"
+                if simplified_chinese()
+                else "DIARY_UNCONFIRMED | Check get_diary. Do not repeat the turn to write notes."
+            )
 
     # Advance the turn
     # A delayed UI callback can advance the map while the diary is written.
     # The request must not then be applied to the following turn.
     result = await _logged(
-        ctx, "end_turn", {}, lambda: gs.end_turn(expected_turn=_diary_turn or None)
+        ctx,
+        "end_turn",
+        {"expected_turn": _diary_turn, "resume": resuming},
+        lambda: gs.end_turn(expected_turn=_diary_turn),
     )
 
     # ---------------------------------------------------------------
@@ -2662,6 +2817,7 @@ async def end_turn(
         gs._end_turn_blocked = False
         # Update logger/spatial turn from result ("Turn X -> Y")
         new_turn = int(advance[2])
+        gs._observed_turn = new_turn
         _get_logger(ctx).set_turn(new_turn)
         _get_spatial(ctx).set_turn(new_turn)
         heartbeat.write("playing", turn=new_turn)
@@ -2675,27 +2831,6 @@ async def end_turn(
                 log.debug("Map capture failed", exc_info=True)
     elif "Turn paused" in result or "World Congress fires" in result:
         gs._end_turn_blocked = True
-        # Safety net: if WC blocker fires repeatedly on the same turn,
-        # auto-submit to break infinite loops (agent used wrong voting tool)
-        if not strict_mode() and "World Congress fires" in result:
-            wc_turn = getattr(gs, "_wc_blocker_turn", -1)
-            wc_count = getattr(gs, "_wc_blocker_count", 0)
-            current = _diary_turn or 0
-            if wc_turn == current:
-                gs._wc_blocker_count = wc_count + 1
-                if gs._wc_blocker_count >= 3:
-                    log.warning(
-                        "WC blocker repeated %d times on T%d — auto-submitting",
-                        gs._wc_blocker_count,
-                        current,
-                    )
-                    try:
-                        await gs.submit_congress()
-                    except Exception:
-                        log.debug("WC auto-submit failed", exc_info=True)
-            else:
-                gs._wc_blocker_turn = current
-                gs._wc_blocker_count = 1
 
     # Log structured game-over entry.
     # Also check on HANG — the game may have ended during AI processing but
@@ -2735,7 +2870,7 @@ async def end_turn(
             if gameover is None:
                 gameover = await gs.check_game_over()
             if gameover is not None:
-                gs._last_game_over = None
+                gs._last_game_over = gameover
                 vtype = (
                     gameover.victory_type.replace("VICTORY_", "")
                     .replace("_", " ")
@@ -2762,7 +2897,7 @@ async def end_turn(
         _get_watchdog(ctx).arm()
 
     gs._unreported_advance = None
-    return result
+    return f"{result}\n{diary_warning}" if diary_warning else result
 
 
 # ---------------------------------------------------------------------------
@@ -2804,24 +2939,9 @@ async def get_diary(
     if not path.exists():
         return f"No diary entries yet for this game ({civ_type}, seed {seed})."
 
-    entries = _read_diary_entries(path)
-    if not entries:
-        return f"No diary entries yet for this game ({civ_type}, seed {seed})."
-
-    # New format (v2) has N rows per turn — filter to agent rows only.
-    # Old format entries (no "v" key) pass through unchanged.
-    entries = [e for e in entries if "v" not in e or e.get("is_agent")]
-
-    # Filter by query mode
-    if turn is not None:
-        entries = [e for e in entries if e.get("turn") == turn]
-    elif from_turn is not None or to_turn is not None:
-        lo = from_turn if from_turn is not None else 0
-        hi = to_turn if to_turn is not None else 999999
-        entries = [e for e in entries if lo <= e.get("turn", 0) <= hi]
-    else:
-        last_n = min(max(last_n, 1), 50)
-        entries = entries[-last_n:]
+    entries = gs.diary_index.entries(
+        path, last_n=last_n, turn=turn, from_turn=from_turn, to_turn=to_turn
+    )
 
     if not entries:
         return "No diary entries match the query."
@@ -2861,10 +2981,9 @@ async def get_trade_destinations(ctx: Context, unit_id: int) -> str:
     with action='trade_route' and target_x/target_y to start a route.
     """
     gs = _get_game(ctx)
-    unit_index = unit_id % 65536
 
     async def _run():
-        dests = await gs.get_trade_destinations(unit_index)
+        dests = await gs.get_trade_destinations(unit_id)
         return nr.narrate_trade_destinations(dests)
 
     return await _logged(ctx, "get_trade_destinations", {"unit_id": unit_id}, _run)
@@ -3138,7 +3257,9 @@ async def get_world_congress(ctx: Context) -> str:
 
 
 @mcp.tool()
-async def queue_wc_votes(ctx: Context, votes: str) -> str:
+async def queue_wc_votes(
+    ctx: Context, votes: str, allow_free_defaults: bool = False
+) -> str:
     """Pre-configure World Congress votes for the upcoming session.
 
     Args:
@@ -3147,25 +3268,36 @@ async def queue_wc_votes(ctx: Context, votes: str) -> str:
             hash = resolution type hash (from get_world_congress)
             option = 1 for A, 2 for B
             target = player ID for PlayerType resolutions (from get_world_congress
-                     target list, e.g. [target=2] Portugal), or target value for
-                     non-player resolutions. The handler resolves to the correct
-                     0-based index at runtime.
+                     target list, e.g. [target=2] Portugal), or the displayed
+                     zero-based index for other kinds of target.
             votes = max votes to allocate (will use as many as favor allows)
+        allow_free_defaults: Explicitly authorize one free vote for option A on the first
+            target of each unlisted resolution. Otherwise incomplete ballots wait for review.
 
     Call this BEFORE end_turn when get_world_congress shows 0 turns until next
     session. Registers an event handler that fires during WC processing and
     casts your votes with the specified preferences.
 
-    If you don't call this, end_turn will pause at the World Congress session
-    and return control to you for interactive voting.
+    On NEEDS_REVIEW check get_world_congress and supply a complete ballot.
+    Do not repeat a SUBMITTED or SUBMISSION_UNCONFIRMED ballot.
     """
     gs = _get_game(ctx)
-    vote_list = json.loads(votes)
+    try:
+        vote_list = json.loads(votes)
+    except (ValueError, TypeError):
+        return "Error: votes must be a JSON array. Check get_world_congress. No vote submitted."
 
     async def _run():
-        return await gs.queue_wc_votes(vote_list)
+        return await gs.queue_wc_votes(
+            vote_list, allow_free_defaults=allow_free_defaults
+        )
 
-    return await _logged(ctx, "queue_wc_votes", {"votes": vote_list}, _run)
+    return await _logged(
+        ctx,
+        "queue_wc_votes",
+        {"votes": vote_list, "allow_free_defaults": allow_free_defaults},
+        _run,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3427,10 +3559,7 @@ async def restart_and_load(ctx: Context, save_name: str | None = None) -> str:
     else:
         return f"FAILED: Could not verify an active game after restarting. {result}"
 
-    gs._unreported_advance = None
-    gs._pending_end_turn = False
-    gs._pending_end_turn_from = None
-    gs._end_turn_blocked = False
+    gs._record_save_load(save_name or "latest")
     if identity_before is not None:
         try:
             actual = await gs.get_game_identity()

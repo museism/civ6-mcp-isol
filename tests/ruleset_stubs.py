@@ -633,7 +633,7 @@ Map = mk{
 -- Game ----------------------------------------------------------------------
 -- Gathering Storm: World Congress, in session with one resolution.
 local congress = mk{
-    IsInSession = function() return true end,
+    IsInSession = function() return not BEFORE_CONGRESS end,
     GetMeetingStatus = function() return {TurnsLeft = 0} end,
     GetVotesandFavorCost = function() return {MaxVotes = 3, [0] = 0, [1] = 10, [2] = 30, [3] = 60} end,
     GetResolutions = function() return {{
@@ -676,25 +676,31 @@ GameConfiguration = mk{
 Locale = mk{Lookup = function(value) return tostring(value) end}
 
 -- Managers: accept and ignore -------------------------------------------------
-local function dealItem(itemType)
+local function dealItem(itemType, owner)
+    local sub, value
     return mk{
         GetType = function() return itemType end,
-        GetFromPlayerID = function() return 0 end,
+        GetFromPlayerID = function() return owner end,
         GetAmount = function() return 5 end,
         GetDuration = function() return 0 end,
         GetValueTypeID = function() return "" end,
         GetSubTypeID = function() return "" end,
         SetAmount = function() end,
         SetDuration = function() end,
-        SetSubType = function() end,
-        SetValueType = function() end,
+        SetSubType = function(_, v) sub = v end,
+        SetValueType = function(_, v) value = v end,
+        GetValueType = function() return value end,
+        GetSubType = function() return sub end,
+        SetLocked = function() end,
     }
 end
 local dealItems = {}
 local deal = mk{
-    AddItemOfType = function(_, itemType)
+    Validate = function() end,
+    IsValid = function() return true end,
+    AddItemOfType = function(_, itemType, owner)
         assert(itemType ~= nil, "AddItemOfType called with a nil item type")
-        local item = dealItem(itemType)
+        local item = dealItem(itemType, owner)
         dealItems[#dealItems + 1] = item
         return item
     end,
@@ -886,7 +892,13 @@ CASES = [
     ),
     _case("congress_vote", lambda: lq.build_congress_vote(1001, 1, 0, 2)),
     _case("congress_submit", lq.build_congress_submit),
-    _case("register_wc_voter", lambda: lq.build_register_wc_voter(None)),
+    _case(
+        "register_wc_voter",
+        lambda: (
+            "BEFORE_CONGRESS=true; MapConfiguration={GetValue=function() return 12 end}\n"
+            + lq.build_register_wc_voter(None)
+        ),
+    ),
     _case(
         "empire_resources",
         lq.build_empire_resources_query,

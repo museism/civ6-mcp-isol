@@ -76,6 +76,8 @@ def harness(monkeypatch, tmp_path):
     game.conn = conn
     game._hang_retry_active = False
     game._end_turn_blocked = False
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 57
     game._game_identity = None
     game._last_game_over = None
     game.get_game_overview = AsyncMock(side_effect=ConnectionError("down"))

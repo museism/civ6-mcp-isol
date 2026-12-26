@@ -14,6 +14,8 @@ import importlib.util
 import struct
 from pathlib import Path
 
+from lupa import lua51
+
 from civ_mcp import tuner_client
 from civ_mcp.tuner_client import (
     GAMECORE_STATE,
@@ -164,13 +166,15 @@ class FakeTuner:
                     "ERR:Runtime Error: attempt to index a nil value",
                 )
             ]
-        value = "42" if "GetCurrentGameTurn" in lua else "hello from civ-mcp"
         prefix = "O\x00" if name == "Main State" else f"O\x00{name}: "
-        return [
-            (tuner_client.TAG_COMMAND, prefix + value),
-            (tuner_client.TAG_COMMAND, prefix + "---END---"),
-            (tuner_client.TAG_COMMAND, ""),  # trailing empty ack
-        ]
+        replies = []
+        vm = lua51.LuaRuntime()
+        vm.globals().print = lambda line: replies.append((-1, prefix + str(line)))
+        if game_state:
+            vm.execute("Game = {GetCurrentGameTurn=function() return 42 end}")
+        vm.execute(lua)
+        replies.append((tuner_client.TAG_COMMAND, ""))  # trailing empty ack
+        return replies
 
 
 def _load_script():

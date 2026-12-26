@@ -202,3 +202,64 @@ def test_unchanged_text_alone_does_not_close_the_ongoing_session(monkeypatch):
     result = asyncio.run(state.diplomacy_respond(6, "POSITIVE"))
     assert "SESSION_CONTINUES" in result
     assert conn.execute_write.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "sid=8",
+        "turn=64",
+        "term.GetDuration=function() return 10 end",
+        "term.GetAmount=function() return 100 end",
+        "term.GetValueType=function() return 3 end",
+        "term.GetFromPlayerID=function() return 0 end",
+        "term.GetSubType=function() return 5 end",
+    ],
+)
+@pytest.mark.parametrize("accept", [True, False])
+def test_reviewed_offer_must_match_in_reply_frame(game, change, accept):
+    vm, run = game
+    vm.execute("""
+        turn=63
+        Game.GetCurrentGameTurn=function() return turn end
+        term=offer:Items()()
+    """)
+    conn = AsyncMock()
+    conn.execute_write.side_effect = run
+    gs = GameState(conn)
+    assert asyncio.run(gs.get_pending_deals(review=True))
+    vm.execute(change)
+    # Internal blocking scans must not replace what the agent reviewed.
+    asyncio.run(gs.get_pending_deals())
+    result = asyncio.run(gs.respond_to_deal(6, accept))
+    assert "OFFER_CHANGED" in result
+    assert vm.globals().reply is None
+
+
+def test_lost_reply_cannot_authorize_the_same_offer_twice(game):
+    vm, run = game
+    vm.execute("""
+        Game.GetCurrentGameTurn=function() return 63 end
+        replies=0
+        DealManager.SendWorkingDeal=function() replies=replies+1 end
+    """)
+
+    def lose_reply(script):
+        rows = run(script)
+        return [] if "DealManager.SendWorkingDeal(" in script else rows
+
+    conn = AsyncMock()
+    conn.execute_write.side_effect = lose_reply
+    gs = GameState(conn)
+    assert asyncio.run(gs.respond_to_deal(6, True)).startswith("PENDING|")
+    conn.execute_write.assert_not_awaited()
+    assert asyncio.run(gs.get_pending_deals(review=True))
+    assert asyncio.run(gs.respond_to_deal(6, True)).startswith("PENDING|")
+    assert asyncio.run(gs.get_pending_deals(review=True))[0].awaiting_reply
+    assert asyncio.run(gs.respond_to_deal(6, False)).startswith("PENDING|")
+    assert vm.globals().replies == 1
+    vm.execute("sid=8")
+    conn.execute_write.side_effect = run
+    assert asyncio.run(gs.get_pending_deals(review=True))
+    assert asyncio.run(gs.respond_to_deal(6, False)).startswith("DEAL_REJECTED|")
+    assert vm.globals().replies == 2

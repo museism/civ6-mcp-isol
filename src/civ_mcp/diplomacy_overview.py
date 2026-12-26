@@ -177,8 +177,8 @@ async def diplomacy_overview(
                 else "The view changed or could not be verified. Nothing clicked. Recheck get_pending_diplomacy and get_pending_trades."
             )
         if reply.count("OVERVIEW_CLOSE_REQUESTED") == 1:
-            for _ in range(3):
-                await asyncio.sleep(0.2)
+            for delay in (0.15, 0.25, 0.4, 0.6):
+                await asyncio.sleep(delay)
                 if "OVERVIEW_HIDDEN" in await conn.execute_write(_VERIFY):
                     return "DIPLOMACY_OVERVIEW_CLOSED | " + (
                         "已关闭领袖情报概述，未发送外交回复或交易。请用 get_turn_status 核对回合。"

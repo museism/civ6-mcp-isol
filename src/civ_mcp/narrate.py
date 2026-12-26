@@ -278,6 +278,10 @@ def narrate_units(
             status = f" [HP: {u.health}/{u.max_health}]"
         if u.moves_remaining < 0.01:
             status += " (no moves)"
+        elif u.ready_to_move is True:
+            status += " [READY]"
+        elif u.ready_to_move is False:
+            status += " [not ready]"
         # Annotate traders on active routes
         route_flag = ""
         if u.unit_id in trader_routes:
@@ -978,7 +982,7 @@ def narrate_diplomacy_sessions(sessions: list[lq.DiplomacySession]) -> str:
         if s.deal_summary:
             lines.append(f"  Deal: {s.deal_summary}")
             lines.append(
-                f"  This is a DEAL proposal — use respond_to_trade(other_player_id={s.other_player_id}, accept=True/False)"
+                f"  Review get_pending_trades, then use respond_to_trade(other_player_id={s.other_player_id}, accept=True/False) for the current offer."
             )
         elif s.phase == "DEAL":
             lines.append(
@@ -1767,11 +1771,19 @@ def narrate_trade_destinations(dests: list[lq.TradeDestination]) -> str:
 
 def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
     lines = []
-    imminent = not status.is_in_session and status.turns_until_next <= 0
+    imminent = not status.is_in_session and status.turns_until_next == 0
+    if status.vote_status:
+        lines.append("WC_" + status.vote_status)
+        if status.vote_status == "NEEDS_REVIEW":
+            lines.append(
+                "No vote sent. Review the live targets and supply a complete ballot with queue_wc_votes."
+            )
+        elif status.vote_status in {"SUBMITTED", "SUBMISSION_UNCONFIRMED"}:
+            lines.append("Check get_turn_status. Do not resend the ballot.")
 
     if status.is_in_session or imminent:
         if status.is_in_session:
-            lines.append("World Congress: IN SESSION (vote required!)")
+            lines.append("World Congress in session")
         else:
             lines.append(
                 "World Congress: FIRES THIS TURN — use queue_wc_votes() before end_turn()!"
@@ -1847,7 +1859,8 @@ def narrate_world_congress(status: lq.WorldCongressStatus) -> str:
                 "NOTE: Above are ACTIVE EFFECTS from last session. Upcoming resolutions will be different."
             )
             lines.append(
-                "The handler resolves targets at runtime during the WC session."
+                "Player targets use player IDs. For other targets use the displayed index. "
+                "To authorize one free option A vote for the first target of each unlisted resolution, pass allow_free_defaults=True."
             )
             lines.append("")
             lines.append(

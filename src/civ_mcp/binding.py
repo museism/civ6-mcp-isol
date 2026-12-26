@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from civ_mcp.save_identity import read_save_identity
 from civ_mcp.settings import env_flag
@@ -114,6 +115,14 @@ def use_scope(scope: SaveScope) -> Iterator[None]:
         _active.reset(token)
 
 
+@dataclass(frozen=True)
+class TurnReceipt:
+    """A possible ACTION_ENDTURN dispatch. It never proves game acceptance."""
+
+    turn: int
+    token: str
+
+
 class BindingStore:
     """Both directions are unique even if two MCP processes claim simultaneously."""
 
@@ -131,6 +140,14 @@ class BindingStore:
                         civ TEXT NOT NULL, game_seed INTEGER NOT NULL, map_seed INTEGER NOT NULL,
                         run_id TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL UNIQUE,
                         UNIQUE (civ, game_seed, map_seed)
+                    )
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS pending_turns (
+                        thread_id TEXT PRIMARY KEY NOT NULL,
+                        run_id TEXT NOT NULL UNIQUE,
+                        turn INTEGER NOT NULL CHECK(turn >= 0),
+                        token TEXT NOT NULL
                     )
                 """)
                 yield db
@@ -211,3 +228,55 @@ class BindingStore:
                     "对局时间或记录标识已被占用，未覆盖任何记录。"
                 ) from exc
             return scope
+
+    def pending_turn(self, scope: SaveScope) -> TurnReceipt | None:
+        """Recover just this binding's unacknowledged request after reconnect."""
+        with self._db() as db:
+            if self._get(db, scope.thread_id) != scope:
+                raise BindingError("对局绑定已变化，不能读取旧回合。")
+            row = db.execute(
+                "SELECT turn, token FROM pending_turns WHERE thread_id=? AND run_id=?",
+                (scope.thread_id, scope.run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        turn, token = row
+        if (
+            type(turn) is not int
+            or not 0 <= turn <= 2**31 - 1
+            or not isinstance(token, str)
+            or not re.fullmatch(r"[a-f0-9]{32}", token)
+        ):
+            raise BindingError("待核实回合记录异常，已停止提交。")
+        return TurnReceipt(turn, token)
+
+    def reserve_turn(self, scope: SaveScope, turn: int) -> TurnReceipt:
+        """Commit before sending Lua. A competing process cannot replace the marker."""
+        if type(turn) is not int or not 0 <= turn <= 2**31 - 1:
+            raise BindingError("TURN_UNCONFIRMED | 请先核对当前回合。")
+        receipt = TurnReceipt(turn, uuid4().hex)
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._get(db, scope.thread_id) != scope:
+                raise BindingError("对局绑定已变化，未提交回合。")
+            try:
+                db.execute(
+                    "INSERT INTO pending_turns(thread_id,run_id,turn,token) VALUES(?,?,?,?)",
+                    (scope.thread_id, scope.run_id, turn, receipt.token),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise BindingError(
+                    "TURN_PENDING | 存在待核实的结算请求。请用 get_turn_status 核对，未重发。"
+                ) from exc
+        return receipt
+
+    def finish_turn(self, scope: SaveScope, receipt: TurnReceipt) -> None:
+        """Retire this request only. A late callback cannot erase a newer one."""
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._get(db, scope.thread_id) != scope:
+                raise BindingError("对局绑定已变化，未改动回合记录。")
+            db.execute(
+                "DELETE FROM pending_turns WHERE thread_id=? AND run_id=? AND turn=? AND token=?",
+                (scope.thread_id, scope.run_id, receipt.turn, receipt.token),
+            )

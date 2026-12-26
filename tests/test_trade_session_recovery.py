@@ -328,9 +328,12 @@ def test_mid_turn_64_waiting_trade_does_not_get_accepted_or_reissued(game):
     state._pending_end_turn_from = 64
     message, turn = asyncio.run(_check_mid_turn_diplomacy(state, 64))
     assert turn is None and state._pending_end_turn
-    assert (
-        "PENDING" in message and "法国" in message and "respond_to_trade" not in message
-    )
+    # The reverse pending flag alone must not masquerade as a decision.
+    assert message is None
+    waiting = asyncio.run(state.get_pending_deals(include_waiting=True, review=True))
+    assert len(waiting) == 1 and waiting[0].awaiting_reply
+    assert "PENDING" in narrate.narrate_pending_deals(waiting)
+    assert "respond_to_trade" not in narrate.narrate_pending_deals(waiting)
     assert lua.eval("#sent + closes + clears + negatives") == 0
 
 
@@ -423,4 +426,31 @@ def test_lost_acknowledgement_does_not_resubmit_or_claim_success():
     state = GameState(conn)
     assert asyncio.run(state.propose_trade(6, OFFER, [BORDER])).startswith("PENDING|")
     assert asyncio.run(state.respond_to_deal(6, True)).startswith("PENDING|")
-    assert conn.execute_write.await_count == 2
+    assert conn.execute_write.await_count == 1  # no reviewed offer to answer
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_preview_returns_terms_using_the_poll_requests_own_frame(
+    game, monkeypatch, bound
+):
+    """A Lua function held between requests cannot retain the original output tag."""
+    from test_tuner_frames import setup_wire
+
+    async def simulate():
+        vm, _ = game
+        conn, tuner = setup_wire(monkeypatch, bound)
+        tuner.lua = vm
+        vm.globals().print = tuner.output
+        vm.execute("""
+            PlayerConfigurations[0]={GetCivilizationTypeName=function() return "CIVILIZATION_TEST" end}
+            GameConfiguration={GetValue=function() return 10 end}
+            MapConfiguration={GetValue=function() return -11 end}
+        """)
+        try:
+            result = await GameState(conn).test_trade(6, [BORDER], [BORDER])
+            assert "4 gold, 1 gold/turn (30 turns)" in result, result
+            assert vm.eval("#sent == 1 and closes == 1 and negatives == 0")
+        finally:
+            await conn.disconnect()
+
+    asyncio.run(simulate())

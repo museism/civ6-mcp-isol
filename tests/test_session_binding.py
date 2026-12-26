@@ -362,3 +362,68 @@ def test_watcher_game_over_can_release_after_a_request(env, monkeypatch):
             assert session._idle_task is None
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["legacy", "auto"])
+def test_mcp_restart_restores_pending_turn_and_never_resends(env, monkeypatch, mode):
+    scope = env.store.claim(FIRST, GAME)
+    receipt = env.store.reserve_turn(scope, 42)
+    monkeypatch.setattr(server.GameState, "get_core_turn", AsyncMock(return_value=42))
+    monkeypatch.setattr(
+        server.GameState, "get_diplomacy_sessions", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        server.GameState, "get_pending_deals", AsyncMock(return_value=[])
+    )
+
+    async def only_status(script):
+        assert "TURN_STATUS|" in script and "RequestAction" not in script
+        return ["TURN_STATUS|42|true|false|false|false|false|true|NONE"]
+
+    env.conn.execute_write = AsyncMock(side_effect=only_status)
+
+    async def run():
+        async with Client(server.mcp, mode=mode) as client:
+            status = await tool(client, "get_turn_status")
+            assert "TURN_RECHECK" in status and "DISPATCH_UNCONFIRMED(42)" in status
+            assert "TURN_PENDING" in await tool(
+                client, "unit_action", denied=True, unit_id=23, action="skip"
+            )
+            assert env.store.pending_turn(scope) == receipt
+        async with Client(server.mcp, mode=mode) as client:
+            result = await tool(client, "end_turn")
+            assert "TURN_RETURNED" in result
+            assert env.store.pending_turn(scope) is None
+            assert env.conn.execute_write.await_count == 3
+
+    asyncio.run(run())
+
+
+def test_bound_cancellation_keeps_marker_through_the_report(env):
+    scope = env.store.claim(FIRST, GAME)
+    gs = server.GameState(env.conn)
+    gs.sync_turn(env.store, scope)
+    gs.begin_turn_request(42)
+    receipt = env.store.pending_turn(scope)
+    assert receipt.turn == 42
+    gs.finish_turn_request()
+    assert env.store.pending_turn(scope) == receipt
+    gs._pending_end_turn = False
+    gs._pending_end_turn_from = None
+    gs._unreported_advance = (42, 43)
+    gs.finish_turn_request()
+    assert env.store.pending_turn(scope) == receipt
+    gs._unreported_advance = None
+    gs.finish_turn_request()
+    assert env.store.pending_turn(scope) is None
+
+
+def test_verified_load_resets_receipt(env):
+    scope = env.store.claim(FIRST, GAME)
+    env.store.reserve_turn(scope, 42)
+    gs = server.GameState(env.conn)
+    gs.sync_turn(env.store, scope)
+    assert gs._pending_end_turn
+    gs._record_save_load("0040")
+    gs.finish_turn_request()
+    assert env.store.pending_turn(scope) is None

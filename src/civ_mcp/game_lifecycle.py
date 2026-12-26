@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 from collections.abc import Mapping
@@ -48,13 +49,35 @@ end
 )
 
 
-async def dismiss_popup(conn: GameConnection, *, allow_overview: bool = True) -> str:
-    """Report decisions, then use native handlers for visible notifications."""
+async def dismiss_popup(
+    conn: GameConnection,
+    *,
+    allow_overview: bool = True,
+    expected_notice: tuple[int, str] | None = None,
+) -> str:
+    """Report decisions, then use native handlers for visible notifications.
+
+    During turn recovery restrict all callbacks to the single identified notice.
+    Never follow it to another screen, context or turn.
+    """
     dismissed = []
+    guard = _POPUP_GUARD
+    if expected_notice:
+        turn, name = expected_notice
+        if name not in NOTICE_POPUPS or name == "NaturalDisasterPopup":
+            raise ValueError("Expected an ordinary notification")
+        guard = (
+            f"""
+if Game.GetCurrentGameTurn() ~= {lq.lua_int(turn)} then
+    print("NOTICE_CHANGED"); print("{lq.SENTINEL}"); return
+end
+"""
+            + guard
+        )
     # Phase 1 is read-only. Never force-hide a generic modal, pop the input
     # stack or reset a cinematic camera: those do not release engine locks.
     visibility_query = (
-        _POPUP_GUARD
+        guard
         + "".join(
             f'if {popup_check(name)} then print("EXCL_VISIBLE|{name}") end\n'
             for name in NOTICE_POPUPS
@@ -74,6 +97,12 @@ print("{lq.SENTINEL}")
         log.debug("Could not inspect popups: %s", exc)
         return "Popup visibility unconfirmed. No action taken."
 
+    if expected_notice:
+        visible = [line for line in lines if line.startswith("EXCL_VISIBLE|")]
+        if "POPUP_CHECKED" not in lines or visible != [
+            f"EXCL_VISIBLE|{expected_notice[1]}"
+        ]:
+            return "NOTICE_CHANGED | Verify the active panel."
     if "NATURAL_WONDER_VISIBLE" in lines:
         wonder = await handle_natural_wonder(conn, visible_hint=True)
         return (
@@ -154,7 +183,7 @@ print("{lq.SENTINEL}")
             "HistoricMoments": 'Controls.ModalScreenTitle:GetText() == Locale.ToUpper(Locale.Lookup("LOC_HISTORY_NEW_MOMENT", PlayerConfigurations[me]:GetCivilizationDescription()))',
         }.get(name, "true")
         script = (
-            _POPUP_GUARD
+            guard
             + f"""
 if ContextPtr:GetID() == "{name}" and ContextPtr:IsHidden() == false and {notice} then
     local close = {handler}
@@ -217,7 +246,7 @@ print("{lq.SENTINEL}")
     unconfirmed = visible.copy()
     if requested:
         confirm = (
-            _POPUP_GUARD
+            guard
             + " ".join(
                 f'if {popup_check(name)} == false then print("EXCL_HIDDEN|{name}") end'
                 for name in sorted(requested)
@@ -225,11 +254,19 @@ print("{lq.SENTINEL}")
             + f' print("{lq.SENTINEL}")'
         )
         try:
-            observed = await conn.execute_write(confirm)
-            for name in sorted(requested):
-                if f"EXCL_HIDDEN|{name}" in observed:
-                    dismissed.append(name)
-                    unconfirmed.discard(name)
+            for delay in (0.0, 0.12, 0.3, 0.55):
+                if delay:
+                    await asyncio.sleep(delay)
+                observed = await conn.execute_write(confirm)
+                for name in sorted(requested.intersection(unconfirmed)):
+                    if f"EXCL_HIDDEN|{name}" in observed:
+                        dismissed.append(name)
+                        unconfirmed.discard(name)
+                if not requested.intersection(unconfirmed) or any(
+                    line.startswith(("PENDING|", "NATURAL_", "NOTICE_CHANGED"))
+                    for line in observed
+                ):
+                    break
         except binding.BindingError:
             raise
         except (LuaError, OSError, EOFError, RuntimeError) as exc:
@@ -241,7 +278,7 @@ print("{lq.SENTINEL}")
     # game keeps running but Lua calls return degraded data until dismissed.
     from . import game_launcher
 
-    if not binding.strict_mode():
+    if not expected_notice and not binding.strict_mode():
         dismissed.extend(await game_launcher.dismiss_crash_dialogs())
 
     if unconfirmed:

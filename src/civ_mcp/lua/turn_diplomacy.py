@@ -121,7 +121,8 @@ local function checkTurn()
         or (Players[me].CanUnreadyTurn and Players[me]:CanUnreadyTurn()) then
         return nil, "ALREADY_SENT"
     end
-    if UI.IsProcessingMessages and UI.IsProcessingMessages() then return nil, "PROCESSING" end
+    if (UI.IsProcessingMessages and UI.IsProcessingMessages())
+        or (UI.IsGameCoreBusy and UI.IsGameCoreBusy()) then return nil, "PROCESSING" end
     if DiplomacyManager.HasQueuedSession(me) ~= false then return nil, "QUEUED" end
     local other, sid = {other}, {sid}
     local found = false

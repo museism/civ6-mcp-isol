@@ -43,7 +43,7 @@ Each turn in order:
 6. `get_district_advisor` if placing a new district
 7. `set_city_production` / `set_research` if needed
 8. Run **Strategic Checkpoints** if it's time
-9. `end_turn`
+9. `end_turn` with all five reflections and `expected_turn` from this turn’s overview.
 
 ## Diary
 
@@ -199,17 +199,21 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
+Continue playing in the same chat after a recoverable interruption. Issue one game-changing action at a time. Use full unit and city IDs. An `ORDER_IN_PROGRESS` response means the new order was refused immediately. After an action ending in `_UNCONFIRMED`, follow the indicated readback. Recheck the board before choosing a new order. Never resend a purchase, diplomatic response, attack or unit activation as a connectivity test.
+
+**Recovery sequence.** If the game is still processing or a popup or UI mismatch persists, call `recover_turn()` once after checking status. It can verify and close informational reports, a final farewell or an idle leader overview. It never issues a new end-turn request, skips units, answers a choice or reloads a save. Resolve a returned decision with its named tools. On `TURN_ADVANCED`, call `end_turn()` **without arguments** to collect the previous report. A pending request survives a bound MCP process restart. Resume in this game's original chat. On `WAITING_FOR_USER`, stop immediately and follow the specific manual prompt.
+
 After `REQUEST_TIMEOUT`, `TURN_CHECK_REQUIRED` or `TURN_PENDING`, use `get_turn_status` once before issuing more orders. It never submits a turn or dismisses a popup. A completed diary entry, a unit that can move, or a Lua reply alone cannot prove that a turn was accepted or cancelled.
 
 - `UNITS_NEED_ORDERS` identifies a native unit blocker. Look up `ready_unit_id` in `get_units`, give individual orders and review the remaining units. Fortified or automated units can retain movement points. Never bulk skip to troubleshoot.
-- `TURN_RECHECK` means the game appears to have returned control while MCP still has a pending request. Use `end_turn` once to reconcile it. Only a separate call after the report and any required orders can submit the next request.
-- `TURN_IN_PROGRESS`, `IN_FLIGHT`, `INACTIVE` or `BUSY` means wait. If the status remains unclear, ask the user what is visible. Do not loop on `end_turn`.
+- `TURN_RECHECK` means the game appears to have returned control while MCP still has a pending request. Use `recover_turn()` once to reconcile it. Review the remaining orders before a fresh submission.
+- `TURN_IN_PROGRESS` means a tool call is running. Wait for its reply. On `IN_FLIGHT`, `INACTIVE` or `BUSY`, use `recover_turn()` for a bounded wait. If still processing, wait before rechecking `get_turn_status`. Do not loop on `end_turn`.
 
-The simulation can advance while the UI still shows the previous turn. On `TURN_CHANGED` or different `InGame` and `GameCore` numbers, stop issuing orders. Check `get_game_overview`. If the numbers still differ, check `dismiss_popup` once and verify the turn again. If they remain different, ask the user what is visible. Never use `skip_remaining_units`, repeated submissions, reloads or restarts to force progress. When the turns agree, collect an outstanding report with one `end_turn` only if the overview says `TURN_ADVANCED`. Review `get_units` and new orders before ending the new turn.
+The simulation can advance while the UI still shows the previous turn. On `TURN_CHANGED` or different `InGame` and `GameCore` numbers, stop issuing orders. Check `get_game_overview`. If the numbers still differ, call `recover_turn()` once and verify the turn again. If they remain different, ask the user what is visible. Never use `skip_remaining_units`, repeated submissions, reloads or restarts to force progress. When the turns agree, collect an outstanding report with one `end_turn` only if the overview says `TURN_ADVANCED`. Review `get_units` and new orders before ending the new turn.
 
 During turn processing a discovery or a disaster report can hold an event lock. A disaster notification alone does not establish that a report is on screen. For `NATURAL_WONDER_CLOSED`, `NATURAL_DISASTER_CLOSED` or `TURN_RETURNED`, check `get_game_overview` before continuing. For `WAITING_FOR_USER|NATURAL_WONDER` or `WAITING_FOR_USER|NATURAL_DISASTER`, stop and ask the user to close the report if still visible. Wait for their reply. Never dismiss a leader, trade, vote or confirmation as if it were a report.
 
-If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `dismiss_popup` once. If there is still no progress or clear explanation, tell the user what was verified and ask what they see. Do not loop on `end_turn`. `TURN_IN_PROGRESS` means another request is still executing. Wait for that request to return. `TURN_REGRESSED` means the loaded turn went backwards. Verify the save before taking any action.
+If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `recover_turn()` once. If there is still no progress or clear explanation, tell the user what was verified and ask what they see. Do not loop on `end_turn`. `TURN_IN_PROGRESS` means another request is still executing. Wait for that request to return. `TURN_REGRESSED` means the loaded turn went backwards. Verify the save before taking any action.
 
 `end_turn` resolves blockers before advancing. If it returns a blocker:
 - **Units**: unmoved units need orders (move / skip / fortify)
@@ -222,9 +226,12 @@ If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `dismiss_popup` o
 - **Envoys**: tokens available — `get_city_states` → `send_envoy`
 - **Dedication**: new era — `get_dedications` → `choose_dedication`
 - **City Capture**: conquered or disloyal city — `city_action(city_id, "keep"/"raze"/"liberate_founder"/"liberate_previous")`
-- Move responses show the **target tile**, not arrival position (async pathfinding)
+- Read `now_at` and `moves_left` after moving. `ARRIVED` confirms the destination. On `PARTIAL_MOVE`, `NO_DISPLACEMENT` or `MOVE_UNCONFIRMED`, refresh `get_units` before choosing another move.
+- Act on `CITY_DECISION` using the exact `city_id` in the report. Verify the city again if it changes. For `UNIT_PROMOTION`, review the native choices in `get_unit_promotions`, including free promotions.
 
 ## Diplomacy
+
+Before replying to a trade, review `get_pending_trades`. An offer is bound to its turn, leader, session and terms. On `OFFER_CHANGED` or `CHOICES_CHANGED`, review the new terms or dialogue before replying. `PENDING` after a delegation, friendship, war declaration, alliance or peace offer calls for checking `get_diplomacy`, `get_pending_diplomacy` and `get_pending_trades`. Never resend a pending proposal.
 
 After a trade, the game can return to the leader's intelligence overview. `DIPLOMACY_OVERVIEW` means there is no verified reply to send. Use `dismiss_popup` once to return to the map. `DIPLOMACY_OVERVIEW_CLOSED` confirms the screen closed, but says nothing about whether a deal was accepted. Check `get_turn_status` before continuing. On `DIPLOMACY_VIEW_CHANGED`, check `get_pending_diplomacy` and `get_pending_trades` again. On `WAITING_FOR_USER|DIPLOMACY_OVERVIEW`, stop and ask the player to use the top-right close button only if the idle overview is still visible. Wait for their reply. Never repeat a trade, send EXIT or end a turn just to close this screen.
 
@@ -302,7 +309,8 @@ WC fires synchronously inside `end_turn()` — register votes **before** calling
 3. `queue_wc_votes(votes='[{"hash": H, "option": 1, "target": 0, "votes": N}]')`
 4. `end_turn()` — handler fires, votes deploy, turn advances
 
-- `hash`: from `get_world_congress`; `option`: 1=A / 2=B; `target`: player_id resolved to list index at runtime; `votes`: max to spend
+- Copy the resolution hash, choose option 1 for A or 2 for B and supply the maximum number of votes to spend. A player target uses its player ID. For other targets supply the displayed zero-based index.
+- If the upcoming resolutions are unknown, choose whether to pass `allow_free_defaults=True`. This authorizes one free vote for A on the first target of every unlisted resolution. Otherwise an incomplete ballot waits for review. On `WC_NEEDS_REVIEW`, inspect `get_world_congress` and supply a complete ballot. Never repeat a `WC_SUBMITTED` or `WC_SUBMISSION_UNCONFIRMED` ballot.
 - 1 free vote per resolution (costs nothing — worth casting)
 - Extra votes cost 6/18/36/60/90/126... cumulative favor
 - Keeping 50-100 favor in reserve between sessions provides flexibility for the next session
@@ -339,7 +347,7 @@ get_game_overview              # verify load
 
 **When the game hangs**, check the active player, pending diplomacy and pending trades. A leader offering a delegation is a diplomatic encounter. Only use `respond_to_trade` for a verified current offer. After answering, call `end_turn` again to resume waiting for the existing turn.
 
-If `end_turn` returns `TURN_RETURNED`, the game has handed the same turn back to the local player. No request was resent. Verify `get_game_overview` and any outstanding orders. Only if the turn is unchanged and ready, call `end_turn` once. `TURN_PROCESSING` keeps the previous request pending. Check the overview before resuming the wait. Never infer a cancelled request from a timeout, an idle unit list, or the Quick Deals alert.
+If `end_turn` returns `TURN_RETURNED`, the game has handed the same turn back to the local player. No request was resent. Verify `get_game_overview` and any outstanding orders. Only if the turn is unchanged and ready, call `end_turn` once. `TURN_PROCESSING` keeps the previous request pending. Use `get_turn_status` and `recover_turn()` to check progress. Never infer a cancelled request from a timeout, an idle unit list, or the Quick Deals alert.
 
 If a normal load is uncertain, check `get_game_overview` and `list_saves` first. A failed load, an OCR timeout or a closed tuner port does not authorize a forced restart. Never use `kill_game` or `restart_and_load` unless the user explicitly requests that action. For a confirmed main menu, use `load_save_from_menu` without restarting.
 

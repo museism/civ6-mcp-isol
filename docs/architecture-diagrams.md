@@ -1,5 +1,7 @@
 # CivBench System Architecture
 
+> These diagrams describe the original benchmark. In this workspace, use [the current turn recovery guide](../README.md#keeping-a-game-moving) for interactive play. The server uses a per-request output tag, verifies native control before dispatch and retains a pending turn across bound server restarts. The interactive recovery path never loads a save or restarts the game.
+
 This document explains how an LLM agent plays Civilization VI through the civ6-mcp server. It covers the full stack from tool call to game engine and back, the two Lua execution contexts inside the game, and the hardest engineering problems: turn advancement, popup management, and asynchronous operations.
 
 Assumes familiarity with Civ 6 gameplay but not with the game's internals.
@@ -154,8 +156,8 @@ sequenceDiagram
     activate Civ
     Civ-->>FT: print() output lines
     deactivate Civ
-    FT-->>Conn: O‹NUL›InGame: UNIT|warrior|31|15|100|2...
-    FT-->>Conn: O‹NUL›InGame: ---END---
+    FT-->>Conn: O‹NUL›InGame: ‹request-tag›UNIT|warrior|31|15|100|2...
+    FT-->>Conn: O‹NUL›InGame: ‹request-tag›---END---
     deactivate FT
     Conn->>Conn: Collect until sentinel, strip O‹NUL› prefix
     Conn-->>GS: list[str] pipe-delimited lines
@@ -179,7 +181,7 @@ Every query follows this same four-step pattern:
 
 1. **Build**: `lua_queries.py` generates a Lua source code string. The Lua uses `print()` to output pipe-delimited fields (e.g. `print("WARRIOR|31|15|100|2")`) and terminates with `print("---END---")` as a sentinel.
 
-2. **Execute**: `connection.py` wraps the Lua in a binary frame — 4-byte little-endian length, 4-byte tag (3 = command), and the null-terminated payload `CMD:153:lua_code` — then sends it over TCP to port 4318. The game executes the Lua and streams back output lines prefixed with `O\0InGame:`. The connection collects lines until it sees the `---END---` sentinel.
+2. **Execute**: `connection.py` wraps the Lua in a binary frame — 4-byte little-endian length, 4-byte tag (3 = command), and the null-terminated payload `CMD:153:lua_code` — then sends it over TCP to port 4318. The game executes the Lua and streams back output lines prefixed with `O\0InGame:`. A local Lua print function adds a unique tag to each line. The connection accepts only lines and a final `---END---` with that request’s tag. A callback producing results on a later poll uses the poll’s output function. A broken or incomplete frame closes the connection without replaying the command.
 
 3. **Parse**: `lua_queries.py` splits each pipe-delimited line into fields and returns structured Python dataclasses (`UnitInfo`, `CityInfo`, `TileInfo`, etc.).
 

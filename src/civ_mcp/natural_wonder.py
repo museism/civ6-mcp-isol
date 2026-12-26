@@ -175,8 +175,8 @@ async def _handle_popup(
             visible_hint = True
             # OnClose may show a queued report instead of unlocking.
             # Only read during verification. Never retry an unchanged title.
-            for _ in range(2):
-                await asyncio.sleep(0.2)
+            for delay in (0.15, 0.25, 0.4, 0.6):
+                await asyncio.sleep(delay)
                 observation = await conn.execute_in_state(
                     index, _script(kind, turn, close=False), timeout=2.0
                 )

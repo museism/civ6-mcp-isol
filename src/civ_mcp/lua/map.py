@@ -11,6 +11,7 @@ from civ_mcp.lua._helpers import (
     _int,
     _lua_get_city,
     _lua_get_unit,
+    _lua_get_unit_gamecore,
     lua_ident,
 )
 from civ_mcp.lua.models import (
@@ -392,8 +393,9 @@ end
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = x
 params[UnitOperationTypes.PARAM_Y] = y
-pcall(function() LuaEvents.DiplomacyActionView_ShowIngameUI() end)
-UnitManager.RequestOperation(unit, UnitOperationTypes.FOUND_CITY, params)
+if UnitManager.RequestOperation(unit, UnitOperationTypes.FOUND_CITY, params) == false then
+    {_bail("ERR:CANNOT_FOUND|Founding request rejected.")}
+end
 print("OK:FOUNDED|" .. x .. "," .. y)
 print("{SENTINEL}")
 """
@@ -403,7 +405,7 @@ def build_verify_city_at(x: int, y: int) -> str:
     """Check if a city exists at the given coordinates."""
     return f"""
 local plot = Map.GetPlot({x}, {y})
-if plot and plot:IsCity() then
+if plot and plot:IsCity() and plot:GetOwner() == Game.GetLocalPlayer() then
     print("OK:CITY_EXISTS")
 else
     print("OK:NO_CITY")
@@ -414,10 +416,7 @@ print("{SENTINEL}")
 
 def parse_verify_city_at(lines: list[str]) -> bool:
     """Return True if a city was found at the coordinates."""
-    for line in lines:
-        if "CITY_EXISTS" in line:
-            return True
-    return False
+    return lines == ["OK:CITY_EXISTS"]
 
 
 def build_settle_advisor_query(unit_index: int) -> str:
@@ -428,9 +427,7 @@ def build_settle_advisor_query(unit_index: int) -> str:
     Returns top 5 candidates sorted by score.
     """
     return f"""
-local me = Game.GetLocalPlayer()
-local unit = UnitManager.GetUnit(me, {unit_index})
-if unit == nil then print("NONE"); print("{SENTINEL}"); return end
+{_lua_get_unit_gamecore(unit_index)}
 local sx, sy = unit:GetX(), unit:GetY()
 local vis = PlayersVisibility[me]
 local pTech = Players[me]:GetTechs()
@@ -832,8 +829,12 @@ def build_purchase_tile(city_id: int, x: int, y: int) -> str:
     """Buy a tile for a city with gold (InGame context)."""
     return f"""
 {_lua_get_city(city_id)}
+local plot = Map.GetPlot({x}, {y})
+if not plot or plot:GetX() ~= {x} or plot:GetY() ~= {y} or plot:GetOwner() ~= -1 then
+    {_bail("ERR:NOT_PURCHASABLE|Check get_purchasable_tiles for an unowned tile.")}
+end
 local cost = pCity:GetGold():GetPlotPurchaseCost({x}, {y})
-if cost <= 0 then {_bail(f"ERR:NOT_PURCHASABLE|Tile ({x},{y}) is not purchasable by this city")} end
+if not cost or cost <= 0 then {_bail(f"ERR:NOT_PURCHASABLE|Tile ({x},{y}) is not purchasable by this city")} end
 local balance = Players[me]:GetTreasury():GetGoldBalance()
 if balance < cost then
     {_bail_lua('"ERR:INSUFFICIENT_GOLD|Need " .. cost .. " gold, have " .. math.floor(balance)')}
@@ -842,8 +843,30 @@ local tParams = {{}}
 tParams[CityCommandTypes.PARAM_PLOT_PURCHASE] = 1
 tParams[CityCommandTypes.PARAM_X] = {x}
 tParams[CityCommandTypes.PARAM_Y] = {y}
-CityManager.RequestCommand(pCity, CityCommandTypes.PURCHASE, tParams)
-print("OK:TILE_PURCHASED|({x},{y})|cost:" .. cost)
+local plots = CityManager.GetCommandTargets(pCity, CityCommandTypes.PURCHASE, {{[CityCommandTypes.PARAM_PLOT_PURCHASE]=1}})
+local found = false
+for _, idx in pairs(plots and plots[CityCommandResults.PLOTS] or {{}}) do
+    if idx == plot:GetIndex() then found = true; break end
+end
+if not found then {_bail("ERR:NOT_PURCHASABLE|Check get_purchasable_tiles for current choices.")} end
+if CityManager.RequestCommand(pCity, CityCommandTypes.PURCHASE, tParams) == false then
+    {_bail("ERR:PURCHASE_REFUSED|Check get_purchasable_tiles.")}
+end
+print("OK:TILE_REQUESTED|{x},{y}|" .. math.floor(balance) .. "|" .. math.floor(cost))
+print("{SENTINEL}")
+"""
+
+
+def build_verify_tile_purchase(x: int, y: int) -> str:
+    """Only a local owner and an observed debit can confirm the purchase."""
+    return f"""
+local me = Game.GetLocalPlayer()
+local plot = Map.GetPlot({x},{y})
+if plot then
+    local owner=plot:GetOwner()
+    local state=owner == me and "OURS" or (owner == -1 and "FREE" or "OTHER")
+    print("TILE_STATE|" .. state .. "|" .. math.floor(Players[me]:GetTreasury():GetGoldBalance()))
+end
 print("{SENTINEL}")
 """
 

@@ -226,6 +226,7 @@ class UnitInfo:
     religion: str = ""
     # Currently visible tribal villages (x, y, hex distance) within four tiles.
     nearby_goody_huts: list[tuple[int, int, int]] = field(default_factory=list)
+    ready_to_move: bool | None = None
 
 
 @dataclass
@@ -1211,6 +1212,7 @@ class WorldCongressStatus:
     favor_costs: list[int]  # [0, 10, 30, 60, 100, 150]
     resolutions: list[CongressResolution]
     proposals: list[CongressProposal]
+    vote_status: str = ""
 
 
 # --- Scattered dataclasses (originally defined mid-file near their builders) ---

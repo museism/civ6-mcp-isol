@@ -262,8 +262,10 @@ if uName == "UNIT_GREAT_PROPHET" then
     if not canStart then
         {_bail_lua('"ERR:CANNOT_ACTIVATE|Great Prophet must be on a completed Holy Site with moves remaining (at " .. ux .. "," .. uy .. ")"')}
     end
-    UnitManager.RequestOperation(unit, opRow.Hash, params)
-    print("OK:GP_ACTIVATED|" .. Locale.Lookup(unit:GetName()) .. " (" .. uName .. ") founded religion at " .. ux .. "," .. uy)
+    if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+        {_bail("ERR:CANNOT_ACTIVATE|Check get_units and get_religion_spread.")}
+    end
+    print("OK:PROPHET_REQUESTED|Check get_religion_beliefs and found_religion. Founding is not yet verified.")
     print("{SENTINEL}"); return
 end
 
@@ -326,16 +328,12 @@ if not can then
     end)
     {_bail_lua('"ERR:CANNOT_ACTIVATE|" .. Locale.Lookup(unit:GetName()) .. " (" .. uName .. ")" .. classStr .. " at (" .. ux .. "," .. uy .. ") charges=" .. charges .. "." .. reqStr .. tilesStr .. classHint')}
 end
--- Track charges before activation to compute remaining.
--- GetActionCharges() is stale same-frame (async C++ activation), so we
--- compute remaining = chargesBefore - 1 rather than re-reading post-call.
-local chargesBefore = 1
-pcall(function() chargesBefore = unit:GetGreatPerson():GetActionCharges() or 1 end)
-UnitManager.RequestCommand(unit, cmdHash, {{}})
-local remCharges = chargesBefore - 1
-local chargeStr = ""
-if remCharges > 0 then chargeStr = " charges_remaining=" .. remCharges .. " — activate again to use next charge" end
-print("OK:GP_ACTIVATED|" .. Locale.Lookup(unit:GetName()) .. " (" .. uName .. ") at " .. ux .. "," .. uy .. chargeStr)
+local uid, charges = unit:GetID(), -1
+pcall(function() charges = unit:GetGreatPerson():GetActionCharges() or -1 end)
+if UnitManager.RequestCommand(unit, cmdHash, {{}}) == false then
+    {_bail("ERR:CANNOT_ACTIVATE|Check get_units.")}
+end
+print("OK:CHARGE_REQUESTED|GREAT_PERSON|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")")
 print("{SENTINEL}")
 """
 

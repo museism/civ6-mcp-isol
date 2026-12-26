@@ -10,6 +10,7 @@ from lupa import lua51
 from civ_mcp import load_screen, tuner_client
 from civ_mcp.binding import BindingError, GameKey, SaveScope, use_scope
 from civ_mcp.connection import GameConnection, WaitingForContinue
+from civ_mcp.orders import OrderPaused, OrderWindow, pin_order
 
 KEY = GameKey("china", -2147483648, 2147483647)
 SCOPE = SaveScope("thread", KEY, "run", "2026-12-21-23-41_")
@@ -63,9 +64,8 @@ class Wire:
     async def receive(self, reader, timeout):
         return self.messages.popleft() if self.messages else None
 
-    async def drain(self, reader, timeout):
-        self.messages.clear()
-        return []
+    def at_eof(self):
+        return False
 
 
 @pytest.fixture
@@ -79,7 +79,6 @@ def game(monkeypatch):
     )
     monkeypatch.setattr(tuner_client, "send_message", wire.send_message)
     monkeypatch.setattr(tuner_client, "recv_message_timeout", wire.receive)
-    monkeypatch.setattr(tuner_client, "drain_messages", wire.drain)
     return GameConnection(), wire
 
 
@@ -355,12 +354,7 @@ def test_complete_reply_survives_eof_after_sentinel(game, monkeypatch, bound, re
     else:
         monkeypatch.delenv("CIV_MCP_BIND_SESSION")
 
-    async def disconnect_after_command(reader, timeout):
-        if wire.sent:
-            raise asyncio.IncompleteReadError(b"", 8)
-        return []
-
-    monkeypatch.setattr(tuner_client, "drain_messages", disconnect_after_command)
+    monkeypatch.setattr(wire, "at_eof", lambda: bool(wire.sent))
     command = f'executed=executed+1; print("{reply}"); print("---END---")'
     assert asyncio.run(conn.execute_write(command)) == [reply]
     assert wire.lua.globals().executed == 1
@@ -371,23 +365,24 @@ def test_complete_reply_survives_eof_after_sentinel(game, monkeypatch, bound, re
         with pytest.raises(BindingError):
             asyncio.run(conn.execute_read(COMMAND))
         assert len(wire.writers) == 1
-        monkeypatch.setattr(tuner_client, "drain_messages", wire.drain)
+        monkeypatch.setattr(wire, "at_eof", lambda: False)
         assert asyncio.run(conn.read_game_key()) == KEY
         assert asyncio.run(conn.execute_read('print("fresh");print("---END---")')) == [
             "fresh"
         ]
 
 
-def test_cancelled_final_drain_is_not_a_successful_reply(game, monkeypatch):
+def test_cancelled_after_sentinel_is_not_a_successful_reply(game, monkeypatch):
     conn, wire = game
     conn.bound_scope = SCOPE
 
     async def cancel_after_command(reader, timeout):
-        if wire.sent:
-            raise asyncio.CancelledError
-        return []
+        msg = await wire.receive(reader, timeout)
+        if msg.payload.endswith("---END---"):
+            asyncio.current_task().cancel()
+        return msg
 
-    monkeypatch.setattr(tuner_client, "drain_messages", cancel_after_command)
+    monkeypatch.setattr(tuner_client, "recv_message_timeout", cancel_after_command)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(conn.execute_write(COMMAND))
     assert conn.binding_conflict and not conn.is_connected
@@ -398,12 +393,7 @@ def test_eof_after_identity_probe_cannot_authorize_a_dead_socket(game, monkeypat
     conn, wire = game
     conn.bound_scope = SCOPE
 
-    async def disconnect_after_command(reader, timeout):
-        if wire.sent:
-            raise ConnectionResetError("game switched")
-        return []
-
-    monkeypatch.setattr(tuner_client, "drain_messages", disconnect_after_command)
+    monkeypatch.setattr(wire, "at_eof", lambda: bool(wire.sent))
     with pytest.raises(ConnectionError):
         asyncio.run(conn.read_game_key())
     assert len(wire.sent) == len(wire.writers) == 1
@@ -424,7 +414,7 @@ def test_probe_fails_closed_when_map_is_not_ready(game, change):
 def test_partial_response_does_not_count_as_success(game, probe):
     conn, wire = game
     wire.lua.globals().print = lambda line: (
-        None if line == "---END---" else wire.output(line)
+        None if line.endswith("---END---") else wire.output(line)
     )
     conn.bound_scope = SCOPE
     with pytest.raises(BindingError):
@@ -467,7 +457,8 @@ def test_guard_does_not_return_unsolicited_output_as_success(game, monkeypatch):
 
 
 @pytest.mark.parametrize("strict", [True, False])
-def test_lost_socket_never_replays_a_bound_write(game, monkeypatch, strict):
+@pytest.mark.parametrize("index", [17, 21, 57])
+def test_lost_socket_never_replays_an_action(game, monkeypatch, strict, index):
     conn, wire = game
     if strict:
         conn.bound_scope = SCOPE
@@ -480,14 +471,10 @@ def test_lost_socket_never_replays_a_bound_write(game, monkeypatch, strict):
             raise ConnectionResetError("reply lost")
 
     monkeypatch.setattr(tuner_client, "send_message", lost_after_send)
-    if strict:
-        with pytest.raises(ConnectionError):
-            asyncio.run(conn.execute_write(COMMAND))
-        assert conn.binding_conflict and not conn.is_connected
-        assert wire.lua.globals().executed == len(wire.writers) == 1
-    else:
-        assert asyncio.run(conn.execute_write(COMMAND)) == ["西安"]
-        assert wire.sent == [(21, COMMAND), (21, COMMAND)]
+    with pytest.raises(ConnectionError, match="ACTION_UNCONFIRMED"):
+        asyncio.run(_execute(conn, index))
+    assert conn.binding_conflict is strict and not conn.is_connected
+    assert wire.lua.globals().executed == len(wire.writers) == 1
 
 
 def test_legacy_discovery_failure_is_not_a_command_retry(game, monkeypatch):
@@ -499,3 +486,31 @@ def test_legacy_discovery_failure_is_not_a_command_retry(game, monkeypatch):
         asyncio.run(conn.execute_read(COMMAND))
     connect.assert_awaited_once()
     assert not wire.sent
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("index", [17, 21, 57])
+def test_order_pin_runs_in_the_destination_vm_and_blocks_late_followups(
+    game, monkeypatch, strict, index
+):
+    conn, wire = game
+    if strict:
+        conn.bound_scope = SCOPE
+    else:
+        monkeypatch.delenv("CIV_MCP_BIND_SESSION")
+    wire.lua.execute("""
+        turn=20
+        Game.GetCurrentGameTurn=function() return turn end
+        Players={[2]={IsTurnActive=function() return true end}}
+        UI={HasSentTurnComplete=function() return false end}
+    """)
+    with pin_order(OrderWindow(turn=20, player=2)):
+        assert asyncio.run(_execute(conn, index)) == ["西安"]
+        wire.lua.execute("turn=21")
+        with pytest.raises(OrderPaused, match="TURN_CHANGED"):
+            asyncio.run(_execute(conn, index))
+        wire.lua.execute("turn=20")
+        with pytest.raises(OrderPaused, match="TURN_CHANGED"):
+            asyncio.run(_execute(conn, index))
+        assert len(wire.sent) == 2 and wire.lua.globals().executed == 1
+    assert asyncio.run(_execute(conn, index)) == ["西安"]

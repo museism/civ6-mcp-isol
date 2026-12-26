@@ -270,49 +270,49 @@ def raise_if_unsupported(lines: list[str]) -> None:
             raise ValueError(line[len(UNSUPPORTED_PREFIX) :])
 
 
-def _lua_close_diplo_session() -> str:
-    """Lua snippet: close any open diplomacy session with ``target``, restore UI.
+def _lookup_id(value: int, name: str, variable: str, lookup: str) -> str:
+    """Resolve a slot and verify the full generation ID in the action frame.
 
-    Expects ``me`` and ``target`` to be defined in scope.
+    Some internal tools still pass a bare slot. Keep supporting those, but
+    never silently downgrade a composite ID supplied by the player.
     """
+    expected = lua_int(value, f"{name.lower()} ID")
+    if not 0 <= expected <= 0xFFFFFFFF:
+        raise ValueError(f"Invalid {name.lower()} ID: {expected}")
+    check = ""
+    if expected >= 65536:
+        query = "get_units" if name == "UNIT" else "get_cities"
+        stale = _bail(
+            f"ERR:STALE_{name}|ID {expected} no longer matches. Refresh {query}."
+        )
+        check = f" if {variable}:GetID() ~= {expected} then {stale} end"
     return (
-        "for r = 1, 5 do "
-        "sid = DiplomacyManager.FindOpenSessionID(me, target) "
-        "if not sid or sid < 0 then break end "
-        'DiplomacyManager.AddResponse(sid, me, "NEGATIVE") '
-        "sid = DiplomacyManager.FindOpenSessionID(me, target) "
-        "if not sid or sid < 0 then break end "
-        "DiplomacyManager.CloseSession(sid) "
-        "end "
-        "LuaEvents.DiplomacyActionView_ShowIngameUI() "
-        "pcall(function() Events.HideLeaderScreen() end)"
+        "local me = Game.GetLocalPlayer() "
+        f"local {variable} = {lookup.format(index=expected % 65536)} "
+        f"if {variable} == nil then {_bail('ERR:' + name + '_NOT_FOUND')} end" + check
     )
 
 
 def _lua_get_unit(unit_index: int) -> str:
     """Lua snippet: look up a unit in InGame context or bail."""
-    return (
-        f"local me = Game.GetLocalPlayer() "
-        f"local unit = UnitManager.GetUnit(me, {unit_index}) "
-        f"if unit == nil then {_bail('ERR:UNIT_NOT_FOUND')} end"
-    )
+    return _lookup_id(unit_index, "UNIT", "unit", "UnitManager.GetUnit(me, {index})")
 
 
 def _lua_get_unit_gamecore(unit_index: int) -> str:
     """Lua snippet: look up a unit in GameCore context or bail."""
-    return (
-        f"local me = Game.GetLocalPlayer() "
-        f"local unit = Players[me]:GetUnits():FindID({unit_index}) "
-        f"if unit == nil then {_bail('ERR:UNIT_NOT_FOUND')} end"
+    return _lookup_id(
+        unit_index, "UNIT", "unit", "Players[me]:GetUnits():FindID({index})"
     )
 
 
 def _lua_get_city(city_id: int) -> str:
     """Lua snippet: look up a city in InGame context or bail."""
-    return (
-        f"local me = Game.GetLocalPlayer() "
-        f"local pCity = CityManager.GetCity(me, {city_id} % 65536) "
-        f"if pCity == nil then {_bail('ERR:CITY_NOT_FOUND')} end"
+    return _lookup_id(city_id, "CITY", "pCity", "CityManager.GetCity(me, {index})")
+
+
+def _lua_get_city_gamecore(city_id: int) -> str:
+    return _lookup_id(
+        city_id, "CITY", "pCity", "Players[me]:GetCities():FindID({index})"
     )
 
 

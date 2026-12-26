@@ -70,7 +70,7 @@ for i, u in Players[id]:GetUnits():Members() do
         local uid = u:GetID()
         local entry = GameInfo.Units[u:GetType()]
         local ut = entry and entry.UnitType or "UNKNOWN"
-        local nm = Locale.Lookup(u:GetName())
+        local nm = Locale.Lookup(u:GetName()):gsub("|","/")
         local cs = entry and entry.Combat or 0
         local rs = entry and entry.RangedCombat or 0
         local charges = u:GetBuildCharges() or 0
@@ -110,9 +110,10 @@ for i, u in Players[id]:GetUnits():Members() do
             local tgtList = {}
             for dy = -rng, rng do
                 for dx = -rng, rng do
-                    local tx, ty = x + dx, y + dy
-                    local d = Map.GetPlotDistance(x, y, tx, ty)
-                    if d >= 1 and d <= rng then
+                    local tile = Map.GetPlot(x + dx, y + dy)
+                    local tx, ty = tile and tile:GetX(), tile and tile:GetY()
+                    local d = tile and Map.GetPlotDistance(x, y, tx, ty)
+                    if d and d >= 1 and d <= rng and vis and vis:IsVisible(tx,ty) then
                         local plotUnits = Map.GetUnitsAt(tx, ty)
                         if plotUnits then
                             for other in plotUnits:Units() do
@@ -123,7 +124,7 @@ for i, u in Players[id]:GetUnits():Members() do
                                     -- Melee (d==1) doesn't need LOS.
                                     local losOK = true
                                     if rs > 0 and d > 1 then
-                                        local lp = {{}}
+                                        local lp = {}
                                         lp[UnitOperationTypes.PARAM_X] = tx
                                         lp[UnitOperationTypes.PARAM_Y] = ty
                                         losOK = UnitManager.CanStartOperation(u, UnitOperationTypes.RANGE_ATTACK, nil, lp)
@@ -142,14 +143,17 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #tgtList > 0 then targets = table.concat(tgtList, ";") end
         end
-        -- NOTE: promotion detection is intentionally omitted here.
-        -- GetExperiencePoints() >= GetExperienceForNextLevel() stays true after
-        -- SetPromotion() (level and XP are not consumed), so any mid-turn check
-        -- fires one turn early AND causes double-promotions when end_turn's
-        -- authoritative GameCore CanPromote check also fires.
-        -- All promotion handling is routed through the end_turn blocker (which
-        -- uses CanPromote in GameCore — the only correct check).
-        local promo = "0"
+        -- Use the same choices the game actually enables, including free promotions.
+        local promo, ready = "0", ""
+        pcall(function()
+            local can, result = UnitManager.CanStartCommand(u, UnitCommandTypes.PROMOTE, true, true)
+            local options = can and result and result[UnitCommandResults.PROMOTIONS]
+            if type(options) == "table" and next(options) ~= nil then promo = "1" end
+        end)
+        pcall(function()
+            local state = u:IsReadyToMove()
+            if type(state) == "boolean" then ready = tostring(state) end
+        end)
         -- Upgrade info (InGame only: CanStartCommand)
         local canUp, upName, upCost = "0", "", "0"
         local ok1, _ = pcall(function()
@@ -219,7 +223,7 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #meList > 0 then validImps = table.concat(meList, ";") end
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y))
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready)
     end
 end
 print("{SENTINEL}")
@@ -229,8 +233,13 @@ print("{SENTINEL}")
 def build_move_unit(unit_index: int, target_x: int, target_y: int) -> str:
     return f"""
 {_lua_get_unit(unit_index)}
+local fromX, fromY, uid = unit:GetX(), unit:GetY(), unit:GetID()
+if fromX == {target_x} and fromY == {target_y} then
+    {_bail(f"OK:ALREADY_AT|{target_x},{target_y}|now_at:{target_x},{target_y}")}
+end
+if not Map.GetPlot({target_x}, {target_y}) then {_bail("ERR:INVALID_TARGET|Outside the map.")} end
 if unit:GetMovesRemaining() <= 0 then
-    {_bail("ERR:NO_MOVES|Unit has no movement points remaining this turn. Use skip or wait until next turn.")}
+    {_bail("ERR:NO_MOVES|Unit has no movement points remaining. Wait until next turn.")}
 end
 if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true) then
     {_bail("ERR:CANNOT_MOVE|Unit cannot move (invalid state)")}
@@ -251,7 +260,6 @@ if tgtUnits then
         end
     end
 end
-local fromX, fromY = unit:GetX(), unit:GetY()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
 params[UnitOperationTypes.PARAM_Y] = {target_y}
@@ -259,15 +267,20 @@ params[UnitOperationTypes.PARAM_Y] = {target_y}
 local hasHostile = false
 if tgtUnits then
     for other in tgtUnits:Units() do
-        if other:GetOwner() ~= me then hasHostile = true end
+        local owner = other:GetOwner()
+        if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner)) then
+            hasHostile = true
+        end
     end
 end
 if hasHostile then
     params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
 end
-UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params)
+if UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params) == false then
+    {_bail("ERR:MOVE_REJECTED|The game rejected this move. Check get_units.")}
+end
 local tag = hasHostile and "OK:CAPTURE_MOVE|" or "OK:MOVING_TO|"
-print(tag .. {target_x} .. "," .. {target_y} .. "|from:" .. fromX .. "," .. fromY)
+print(tag .. {target_x} .. "," .. {target_y} .. "|from:" .. fromX .. "," .. fromY .. "|unit:" .. uid)
 print("{SENTINEL}")
 """
 
@@ -330,9 +343,8 @@ pcall(function()
 end)
 """
     return f"""
-local me = Game.GetLocalPlayer()
-local u = Players[me]:GetUnits():FindID({unit_index})
-if u then print("POS|" .. u:GetX() .. "|" .. u:GetY()) else print("POS|GONE") end
+{_lua_get_unit_gamecore(unit_index)}
+print("POS|" .. unit:GetX() .. "|" .. unit:GetY() .. "|" .. unit:GetMovesRemaining())
 {diag_block}print("{SENTINEL}")
 """
 
@@ -381,6 +393,7 @@ if enemyOwner ~= 63 then
 end
 local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
 local enemyMaxHP = enemy:GetMaxDamage()
+local targetKey = "|defender:" .. enemyOwner .. "," .. enemy:GetID()
 local myHP = unit:GetMaxDamage() - unit:GetDamage()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
@@ -404,8 +417,10 @@ if isRanged then
     losParams[UnitOperationTypes.PARAM_Y] = {target_y}
     local canRanged = UnitManager.CanStartOperation(unit, UnitOperationTypes.RANGE_ATTACK, nil, losParams)
     if canRanged then
-        UnitManager.RequestOperation(unit, UnitOperationTypes.RANGE_ATTACK, params)
-        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist)
+        if UnitManager.RequestOperation(unit, UnitOperationTypes.RANGE_ATTACK, params) == false then
+            {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
+        end
+        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. targetKey)
         print("{SENTINEL}"); return
     elseif dist <= 1 then
         -- Ranged failed at melee range: fall through to melee attack below
@@ -421,8 +436,10 @@ if isAir then
     if dist > rng then
         {_bail_lua('"ERR:OUT_OF_RANGE|Target at distance " .. dist .. " but air range is " .. rng .. ". Rebase closer first."')}
     end
-    UnitManager.RequestOperation(unit, UnitOperationTypes.AIR_ATTACK, params)
-    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist)
+    if UnitManager.RequestOperation(unit, UnitOperationTypes.AIR_ATTACK, params) == false then
+        {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
+    end
+    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. targetKey)
 else
     -- Melee: let CanStartOperation be the authority on adjacency/validity.
     -- Map.GetPlotDistance can misreport distance on offset hex grids, so we
@@ -441,31 +458,12 @@ else
     if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params) then
         {_bail_lua('"ERR:ATTACK_BLOCKED|Cannot attack " .. enemyName .. " at ({target_x},{target_y}) (map dist=" .. dist .. "). Unit not adjacent or blocked by popup/diplomacy."')}
     end
-    UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params)
-    -- Verify unit reached adjacency (MOVE_TO resolves synchronously for movement)
-    local newX, newY = unit:GetX(), unit:GetY()
-    local newDist = Map.GetPlotDistance(newX, newY, {target_x}, {target_y})
-    if newDist > 1 then
-        print("ERR:STOPPED_SHORT|Unit moved to (" .. newX .. "," .. newY .. ") but could not reach target at ({target_x},{target_y}) — " .. newDist .. " tiles away. Movement exhausted by terrain. Try again next turn from closer position.")
-        print("{SENTINEL}"); return
+    if UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params) == false then
+        {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
     end
-    -- Try to read post-combat state (may fail if units moved/died)
-    local myAfterHP = myHP
-    local ok1, _ = pcall(function() myAfterHP = unit:GetMaxDamage() - unit:GetDamage() end)
-    local enemyAfterHP = 0
-    local enemyAlive = false
-    local ok2, _ = pcall(function()
-        local d = enemy:GetDamage()
-        if d ~= nil then enemyAfterHP = enemy:GetMaxDamage() - d; enemyAlive = true end
-    end)
-    local report = "OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})"
-    if enemyAlive then
-        report = report .. "|enemy HP:" .. enemyHP .. " -> " .. enemyAfterHP .. "/" .. enemyMaxHP
-    else
-        report = report .. "|enemy HP:" .. enemyHP .. " -> KILLED"
-    end
-    report = report .. "|your HP:" .. myHP .. " -> " .. myAfterHP .. " CS:" .. myCS
-    print(report)
+    -- Either unit may already be invalid and animations may still be in
+    -- progress. Only use the values captured before dispatch in this frame.
+    print("OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your pre_hp:" .. myHP .. " CS:" .. myCS .. targetKey)
 end
 print("{SENTINEL}")
 """
@@ -482,42 +480,40 @@ def build_attack_followup_query(target_x: int, target_y: int) -> str:
     (GetDistricts, GetMaxDamage) are not available in GameCore.
     """
     return f"""
+local me = Game.GetLocalPlayer()
+local plot = Map.GetPlot({target_x}, {target_y})
+local vis = PlayersVisibility and PlayersVisibility[me]
+if not plot or not vis or vis:IsVisible(plot:GetIndex()) ~= true then
+    {_bail("UNSEEN")}
+end
+-- Inspect just the visible target tile, not every army and city on the map.
+local occupants = Map.GetUnitsAt({target_x}, {target_y})
 local found = false
-for i = 0, 63 do
-    if Players[i] and Players[i]:IsAlive() then
-        for _, u in Players[i]:GetUnits():Members() do
-            if u:GetX() == {target_x} and u:GetY() == {target_y} then
-                local hp = u:GetMaxDamage() - u:GetDamage()
-                local entry = GameInfo.Units[u:GetType()]
-                local name = entry and entry.UnitType or "UNKNOWN"
-                print("UNIT|" .. name .. "|" .. hp .. "/" .. u:GetMaxDamage() .. "|owner:" .. i)
-                found = true
-            end
-        end
-        pcall(function()
-            for _, c in Players[i]:GetCities():Members() do
-                if c:GetX() == {target_x} and c:GetY() == {target_y} then
-                    local ccIdx = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
-                    for _, d in c:GetDistricts():Members() do
-                        if d:GetType() == ccIdx then
-                            pcall(function()
-                                local wMax = d:GetMaxDamage(DefenseTypes.DISTRICT_OUTER) or 0
-                                local wHP = wMax - (d:GetDamage(DefenseTypes.DISTRICT_OUTER) or 0)
-                                local gMax = d:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON) or 0
-                                local gHP = gMax - (d:GetDamage(DefenseTypes.DISTRICT_GARRISON) or 0)
-                                if wMax > 0 or gMax > 0 then
-                                    print("CITY_DEF|wall:" .. wHP .. "/" .. wMax .. "|garrison:" .. gHP .. "/" .. gMax)
-                                end
-                            end)
-                            break
-                        end
-                    end
-                end
-            end
-        end)
+if occupants then
+    for u in occupants:Units() do
+        local hp = u:GetMaxDamage() - u:GetDamage()
+        local entry = GameInfo.Units[u:GetType()]
+        local name = entry and entry.UnitType or "UNKNOWN"
+        print("UNIT|" .. name .. "|" .. hp .. "/" .. u:GetMaxDamage() .. "|owner:" .. u:GetOwner() .. "|id:" .. u:GetID())
+        found = true
     end
 end
 if not found then print("EMPTY") end
+pcall(function()
+    local city = CityManager.GetCityAt({target_x}, {target_y})
+    if not city then return end
+    local cc = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
+    for _, district in city:GetDistricts():Members() do
+        if district:GetType() == cc then
+            local function health(kind)
+                local max = district:GetMaxDamage(kind) or 0
+                return tostring(max - (district:GetDamage(kind) or 0)) .. "/" .. max
+            end
+            print("CITY_DEF|wall:" .. health(DefenseTypes.DISTRICT_OUTER) .. "|garrison:" .. health(DefenseTypes.DISTRICT_GARRISON))
+            break
+        end
+    end
+end)
 print("{SENTINEL}")
 """
 
@@ -1037,8 +1033,11 @@ def build_delete_unit(unit_index: int) -> str:
 local unitInfo = GameInfo.Units[unit:GetType()]
 local uName = unitInfo and unitInfo.UnitType or "UNKNOWN"
 if UnitManager.CanStartCommand(unit, UnitCommandTypes.DELETE, true) then
-    UnitManager.RequestCommand(unit, UnitCommandTypes.DELETE)
-    print("OK:DELETED|" .. uName .. " at " .. unit:GetX() .. "," .. unit:GetY())
+    local x, y = unit:GetX(), unit:GetY()
+    if UnitManager.RequestCommand(unit, UnitCommandTypes.DELETE) == false then
+        {_bail("ERR:CANNOT_DELETE|Delete request rejected")}
+    end
+    print("OK:DELETE_REQUESTED|" .. uName .. " at " .. x .. "," .. y .. "|verify with get_units")
 else
     {_bail("ERR:CANNOT_DELETE|Unit cannot be deleted")}
 end
@@ -1086,36 +1085,16 @@ local params = {{}}
 params[UnitOperationTypes.PARAM_X] = unit:GetX()
 params[UnitOperationTypes.PARAM_Y] = unit:GetY()
 params[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = imp.Hash
-if plot:IsImprovementPillaged() then
-    local repairHash = GameInfo.UnitOperations["UNITOPERATION_REPAIR"] and GameInfo.UnitOperations["UNITOPERATION_REPAIR"].Hash
-    if repairHash then
-        local rParams = {{}}
-        rParams[UnitOperationTypes.PARAM_X] = unit:GetX()
-        rParams[UnitOperationTypes.PARAM_Y] = unit:GetY()
-        -- Include improvement type — REPAIR may need to know WHICH improvement to restore
-        local impType = plot:GetImprovementType()
-        if impType >= 0 then
-            local impRow = GameInfo.Improvements[impType]
-            if impRow then rParams[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = impRow.Hash end
-        end
-        local canRepair = UnitManager.CanStartOperation(unit, repairHash, nil, rParams)
-        if canRepair then
-            UnitManager.RequestOperation(unit, repairHash, rParams)
-            print("OK:REPAIRING|{improvement_name}|" .. unit:GetX() .. "," .. unit:GetY())
-            print("{SENTINEL}"); return
-        else
-            -- CanStartOperation is unreliable (stale InGame state) — attempt anyway
-            pcall(function() UnitManager.RequestOperation(unit, repairHash, rParams) end)
-            -- Check if it worked by re-reading pillage state next frame
-            print("WARN:REPAIR_ATTEMPTED|CanStartOperation=false but RequestOperation sent. Verify next turn.")
-            print("{SENTINEL}"); return
-        end
-    end
-end
 if unit:GetMovesRemaining() <= 0 then
-    print("ERR:CANNOT_IMPROVE|Builder has no moves remaining this turn")
-    print("{SENTINEL}"); return
+    {_bail("ERR:CANNOT_IMPROVE|Builder has no moves remaining this turn")}
 end
+if plot:IsImprovementPillaged() then
+    {_bail("ERR:PILLAGED|Use unit_action(action='repair') for the existing improvement.")}
+end
+if plot:GetImprovementType() == imp.Index then
+    {_bail("ERR:ALREADY_IMPROVED|The requested improvement already exists.")}
+end
+local ux, uy = unit:GetX(), unit:GetY()
 local canBuild, opResult = UnitManager.CanStartOperation(unit, UnitOperationTypes.BUILD_IMPROVEMENT, nil, params, true)
 if not canBuild then
     local reasons = {{}}
@@ -1165,8 +1144,10 @@ if not canBuild then
     print("ERR:CANNOT_IMPROVE|" .. reasonStr .. diagStr .. ". Builder at " .. unit:GetX() .. "," .. unit:GetY())
     print("{SENTINEL}"); return
 end
-UnitManager.RequestOperation(unit, UnitOperationTypes.BUILD_IMPROVEMENT, params)
-print("OK:IMPROVING|{improvement_name}|" .. unit:GetX() .. "," .. unit:GetY())
+if UnitManager.RequestOperation(unit, UnitOperationTypes.BUILD_IMPROVEMENT, params) == false then
+    {_bail("ERR:CANNOT_IMPROVE|Check get_builder_tasks.")}
+end
+print("OK:TILE_WORK|IMPROVED|" .. ux .. "|" .. uy .. "|" .. imp.Index .. "|{improvement_name}")
 print("{SENTINEL}")
 """
 
@@ -1200,8 +1181,11 @@ local canStart = UnitManager.CanStartOperation(unit, opRow.Hash, nil, params, tr
 if not canStart then
     {_bail_lua('"ERR:CANNOT_REMOVE|Cannot remove " .. fName .. " at (" .. unit:GetX() .. "," .. unit:GetY() .. ")"')}
 end
-UnitManager.RequestOperation(unit, opRow.Hash, params)
-print("OK:REMOVING_FEATURE|" .. fName .. " at " .. unit:GetX() .. "," .. unit:GetY())
+local ux, uy = unit:GetX(), unit:GetY()
+if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+    {_bail("ERR:CANNOT_REMOVE|Check get_map_area and get_units.")}
+end
+print("OK:TILE_WORK|FEATURE_REMOVED|" .. ux .. "|" .. uy .. "|" .. fType .. "|" .. fName)
 print("{SENTINEL}")
 """
 
@@ -1238,13 +1222,10 @@ rParams[UnitOperationTypes.PARAM_X] = ux
 rParams[UnitOperationTypes.PARAM_Y] = uy
 if impInfo then rParams[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = impInfo.Hash end
 local canRepair = UnitManager.CanStartOperation(unit, repairOp.Hash, nil, rParams)
-if canRepair then
-    UnitManager.RequestOperation(unit, repairOp.Hash, rParams)
-    print("OK:REPAIRING|" .. impName .. " at (" .. ux .. "," .. uy .. ")")
-else
-    pcall(function() UnitManager.RequestOperation(unit, repairOp.Hash, rParams) end)
-    print("WARN:REPAIR_ATTEMPTED|CanStartOperation=false but RequestOperation sent for " .. impName .. " at (" .. ux .. "," .. uy .. "). Verify next turn.")
+if not canRepair or UnitManager.RequestOperation(unit, repairOp.Hash, rParams) == false then
+    {_bail("ERR:CANNOT_REPAIR|Check get_builder_tasks and get_units.")}
 end
+print("OK:TILE_WORK|REPAIRED|" .. ux .. "|" .. uy .. "|" .. impType .. "|" .. impName)
 print("{SENTINEL}")
 """
 
@@ -1280,8 +1261,10 @@ local canStart = UnitManager.CanStartOperation(unit, opRow.Hash, nil, params, tr
 if not canStart then
     {_bail_lua('"ERR:CANNOT_REMOVE|Cannot remove " .. impName .. " at (" .. ux .. "," .. uy .. "). Builder must be on the tile with moves and charges."')}
 end
-UnitManager.RequestOperation(unit, opRow.Hash, params)
-print("OK:REMOVING_IMPROVEMENT|" .. impName .. " at (" .. ux .. "," .. uy .. ")")
+if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+    {_bail("ERR:CANNOT_REMOVE|Check get_map_area and get_units.")}
+end
+print("OK:TILE_WORK|IMPROVEMENT_REMOVED|" .. ux .. "|" .. uy .. "|" .. impType .. "|" .. impName)
 print("{SENTINEL}")
 """
 
@@ -1358,29 +1341,32 @@ if not can then
     local reasonStr = #reasons > 0 and table.concat(reasons, "; ") or "unknown"
     {_bail_lua('"ERR:CANNOT_SACRIFICE|" .. reasonStr .. ". Builder at (" .. ux .. "," .. uy .. ") on " .. dName .. " with " .. charges .. " charges, city building " .. producing')}
 end
--- Try with coordinate params first
+-- A builder may disappear on this frame. Preserve its identity and issue once.
+local uid = unit:GetID()
 local tParams = {{}}
 tParams[UnitCommandTypes.PARAM_X] = ux
 tParams[UnitCommandTypes.PARAM_Y] = uy
-UnitManager.RequestCommand(unit, cmdHash, tParams)
--- Verify charges were consumed
-local newCharges = unit:GetBuildCharges()
-if newCharges == charges then
-    -- Fallback: try with empty params
-    UnitManager.RequestCommand(unit, cmdHash, {{}})
-    newCharges = unit:GetBuildCharges()
+if UnitManager.RequestCommand(unit, cmdHash, tParams) == false then
+    {_bail("ERR:CANNOT_SACRIFICE|Review get_cities and get_units.")}
 end
-if newCharges == charges then
-    -- Second fallback: try RequestCommandImmediate
-    pcall(function() UnitManager.RequestCommandImmediate(unit, cmdHash, tParams) end)
-    newCharges = unit:GetBuildCharges()
-end
-if newCharges < charges then
-    local consumed = charges - newCharges
-    print("OK:SACRIFICED|" .. consumed .. " charges consumed for " .. producing .. " in " .. Locale.Lookup(cityOwner:GetName()) .. " at (" .. ux .. "," .. uy .. ") on " .. dName)
-else
-    print("WARN:SACRIFICE_UNCERTAIN|Command sent but charges unchanged (" .. charges .. "). Builder at (" .. ux .. "," .. uy .. ") on " .. dName .. ", city building " .. producing .. ". Ensure builder is on the exact district tile where the project's district is located.")
-end
+print("OK:CHARGE_REQUESTED|BUILDER|" .. uid .. "|" .. charges .. "|" .. producing .. " at (" .. ux .. "," .. uy .. ")")
+print("{SENTINEL}")
+"""
+
+
+def build_unit_charge_query(unit_id: int, kind: str) -> str:
+    """Inspect the same unit, without touching a successor reusing its slot."""
+    get = {
+        "BUILDER": "GetBuildCharges()",
+        "SPREAD": "GetSpreadCharges()",
+        "GREAT_PERSON": "GetGreatPerson():GetActionCharges()",
+    }.get(kind)
+    if not get:
+        return _bail("ERR:INVALID_CHARGE")
+    return f"""
+{_lua_get_unit(unit_id)}
+local charges = unit:{get}
+if type(charges) == "number" then print("CHARGES|" .. charges) end
 print("{SENTINEL}")
 """
 
@@ -1418,14 +1404,27 @@ if not canStart then
     end
     {_bail_lua('"ERR:CANNOT_BUILD_ROUTE|" .. reason .. " at (" .. x .. "," .. y .. ")"')}
 end
-UnitManager.RequestOperation(unit, opRow.Hash, params)
--- Read back route type (may be stale same-frame, but try)
-local newRoute = plot:GetRouteType()
-local routeName = "ROUTE"
-if newRoute == 4 then routeName = "RAILROAD"
-elseif newRoute >= 0 then routeName = "ROAD"
+local before = plot:GetRouteType()
+if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+    {_bail("ERR:CANNOT_BUILD_ROUTE|Check get_map_area and get_units.")}
 end
-print("OK:BUILT_" .. routeName .. "|" .. x .. "," .. y)
+print("OK:TILE_WORK|ROUTE|" .. x .. "|" .. y .. "|" .. before .. "|ROUTE")
+print("{SENTINEL}")
+"""
+
+
+def build_tile_work_query(x: int, y: int) -> str:
+    """Read the original plot after building, even if the last charge consumed the unit."""
+    return f"""
+local x,y = {lua_int(x)}, {lua_int(y)}
+local plot = Map.GetPlot(x,y)
+local vis = PlayersVisibility[Game.GetLocalPlayer()]
+if not plot or not vis or not vis:IsVisible(x,y) then {_bail("ERR:TILE_UNSEEN")} end
+local route = plot:GetRouteType()
+local def = GameInfo.Routes and GameInfo.Routes[route]
+local routeName = def and def.RouteType or "ROUTE"
+print(table.concat({{"TILE_WORK",plot:GetImprovementType(),tostring(plot:IsImprovementPillaged()),
+    plot:GetFeatureType(),route,routeName}},"|"))
 print("{SENTINEL}")
 """
 
@@ -1484,6 +1483,9 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 valid_improvements=valid_imps,
                 religion=religion,
                 nearby_goody_huts=nearby_goody_huts,
+                ready_to_move={"true": True, "false": False}.get(parts[18])
+                if len(parts) > 18
+                else None,
             )
         )
     return units
@@ -1561,7 +1563,7 @@ def build_fog_neighbor_query(positions: list[tuple[int, int]]) -> str:
 local me = Game.GetLocalPlayer()
 local pVis = PlayersVisibility[me]
 local dirNames = {{{names}}}
-function check(cx, cy)
+local function check(cx, cy)
     local plot = Map.GetPlot(cx, cy)
     if not plot then return end
     local fog = {{}}

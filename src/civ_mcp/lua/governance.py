@@ -97,12 +97,19 @@ def build_set_policies(assignments: dict[int, str]) -> str:
     Pre-checks run before UNLOCK_POLICIES because CanSlotPolicy is reliable there.
     It becomes stale same-frame after UNLOCK_POLICIES in the same Lua string.
     """
+    if not assignments:
+        raise ValueError("No policy assignments. Check get_policies.")
     pre_checks = []  # policy lookup + CanSlotPolicy + type check — BEFORE UNLOCK_POLICIES
     add_entries = []  # addList[slot] = hash — AFTER UNLOCK_POLICIES
     clear_entries = []  # clearList entries — only slots we're touching
 
     for slot_idx, policy_type in assignments.items():
         slot_idx = lua_int(slot_idx, "slot index")
+        if slot_idx < 0:
+            raise ValueError("Negative policy slot. Check get_policies.")
+        pre_checks.append(
+            f"if {slot_idx} >= numSlots then {_bail('ERR:INVALID_SLOT|Check get_policies.')} end"
+        )
         # Always clear the slot we're about to reassign (or explicitly clearing)
         clear_entries.append(f"table.insert(clearList, {slot_idx})")
 
@@ -147,12 +154,16 @@ if numSlots <= 0 then {_bail("ERR:NO_GOVERNMENT|No government selected")} end
 local slotNames = {{[0]="Economic", [1]="Military", [2]="Diplomatic", [3]="Wildcard", [4]="Wildcard"}}
 local slotTypeMap = {{SLOT_ECONOMIC=0, SLOT_MILITARY=1, SLOT_DIPLOMATIC=2, SLOT_WILDCARD=3, SLOT_GREAT_PERSON=4}}
 {pre_lua}
-UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}})
+if UI.RequestPlayerOperation(me, PlayerOperations.UNLOCK_POLICIES, {{}}) == false then
+    {_bail("ERR:POLICY_LOCKED|Check get_policies.")}
+end
 local clearList = {{}}
 {clear_lua}
 local addList = {{}}
 {add_lua}
-pCulture:RequestPolicyChanges(clearList, addList)
+if pCulture:RequestPolicyChanges(clearList, addList) == false then
+    {_bail("ERR:POLICY_REFUSED|Check get_policies.")}
+end
 print("OK:POLICIES_SET|Policies updated. Use get_policies to verify.")
 print("{SENTINEL}")
 """
@@ -323,56 +334,39 @@ print("{SENTINEL}")
 """
 
 
+_NATIVE_PROMOTIONS = """
+local function availablePromotions(unit)
+    local can, results = UnitManager.CanStartCommand(unit, UnitCommandTypes.PROMOTE, true, true)
+    if can == false then return {} end
+    if can ~= true or not results then return nil end
+    return results[UnitCommandResults.PROMOTIONS]
+end
+"""
+
+
 def build_unit_promotions_query(unit_index: int) -> str:
-    """List available promotions for a unit (GameCore context)."""
+    """Use the promotion indices from the native InGame promotion popup."""
     return f"""
-{_lua_get_unit_gamecore(unit_index)}
-local x, y = unit:GetX(), unit:GetY()
-if x == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
-local typeIdx = unit:GetType()
-if typeIdx == nil then {_bail("ERR:UNIT_NO_TYPE")} end
-local info = GameInfo.Units[typeIdx]
-local ut = info and info.UnitType or "UNKNOWN"
-local promClass = info and info.PromotionClass or ""
-print("UNIT|" .. {unit_index} .. "|" .. (unit:GetID() % 65536) .. "|" .. ut)
-local exp = unit:GetExperience()
-{_LUA_XP_THRESHOLD}
-print("XP|" .. xp .. "|" .. xpNeeded .. "|" .. xpPromoCount)
-if xp < xpNeeded then
-    print("{SENTINEL}")
-    return
-end
-local prereqMap = {{}}
-for row in GameInfo.UnitPromotionPrereqs() do
-    local pt = row.UnitPromotion
-    if not prereqMap[pt] then prereqMap[pt] = {{}} end
-    table.insert(prereqMap[pt], row.PrereqUnitPromotion)
-end
-for promo in GameInfo.UnitPromotions() do
-    if promo.PromotionClass == promClass then
-        if not exp:HasPromotion(promo.Index) then
-            local prereqs = prereqMap[promo.UnitPromotionType]
-            local prereqMet = true
-            if prereqs and #prereqs > 0 then
-                prereqMet = false
-                for _, reqType in ipairs(prereqs) do
-                    local reqInfo = GameInfo.UnitPromotions[reqType]
-                    if reqInfo and exp:HasPromotion(reqInfo.Index) then
-                        prereqMet = true
-                        break
-                    end
-                end
-            end
-            if prereqMet then
-                local canPromote = false
-                pcall(function() canPromote = exp:CanPromote(promo.Index) end)
-                if canPromote then
-                    local name = Locale.Lookup(promo.Name)
-                    local desc = Locale.Lookup(promo.Description):gsub("|","/"):gsub("\\n"," ")
-                    print("PROMO|" .. promo.UnitPromotionType .. "|" .. name:gsub("|","/") .. "|" .. desc)
-                end
-            end
-        end
+{_lua_get_unit(unit_index)}
+if unit:GetX() < 0 then {_bail("ERR:UNIT_CONSUMED")} end
+local info = GameInfo.Units[unit:GetType()]
+if not info then {_bail("ERR:UNIT_NO_TYPE")} end
+print("UNIT|" .. unit:GetID() .. "|" .. (unit:GetID() % 65536) .. "|" .. info.UnitType)
+{_NATIVE_PROMOTIONS}
+local ok, choices = pcall(availablePromotions,unit)
+if not ok or type(choices) ~= "table" then {_bail("ERR:PROMOTIONS_UNCONFIRMED|Check get_units and get_turn_status.")} end
+pcall(function()
+    local exp = unit:GetExperience()
+    local promClass = info.PromotionClass or ""
+    {_LUA_XP_THRESHOLD}
+    print("XP|" .. xp .. "|" .. xpNeeded .. "|" .. xpPromoCount)
+end)
+for _, index in pairs(choices) do
+    local promo = GameInfo.UnitPromotions[index]
+    if promo and promo.Index == index then
+        local name = Locale.Lookup(promo.Name)
+        local desc = Locale.Lookup(promo.Description):gsub("|","/"):gsub("\\n"," ")
+        print("PROMO|" .. promo.UnitPromotionType .. "|" .. name:gsub("|","/") .. "|" .. desc)
     end
 end
 print("{SENTINEL}")
@@ -380,46 +374,39 @@ print("{SENTINEL}")
 
 
 def build_promote_unit(unit_index: int, promotion_type: str) -> str:
-    """Apply a promotion to a unit (GameCore context).
-
-    Uses GameCore SetPromotion because InGame RequestCommand(PROMOTE)
-    silently fails (persistent bug across Games 1, 4, and 5).
-    """
+    """Send the same one command as UnitPromotionPopup.OnPromoteUnit."""
     lua_ident(promotion_type, "promotion_type")
     return f"""
-{_lua_get_unit_gamecore(unit_index)}
-local x, y = unit:GetX(), unit:GetY()
-if x == -9999 then {_bail("ERR:UNIT_CONSUMED")} end
+{_lua_get_unit(unit_index)}
+if unit:GetX() < 0 then {_bail("ERR:UNIT_CONSUMED")} end
 local promo = GameInfo.UnitPromotions["{promotion_type}"]
-if promo == nil then {_bail(f"ERR:PROMOTION_NOT_FOUND|{promotion_type}")} end
-local exp = unit:GetExperience()
-if exp == nil then {_bail("ERR:NO_EXPERIENCE|Unit has no experience object")} end
--- XP-threshold gate: prevent infinite promotions from SetPromotion desync.
-local ui = GameInfo.Units[unit:GetType()]
-local promClass = ui and ui.PromotionClass or ""
-{_LUA_XP_THRESHOLD}
-if xp < xpNeeded then {_bail_lua('"ERR:INSUFFICIENT_XP|Have " .. xp .. " XP, need " .. xpNeeded .. " for promotion " .. (xpPromoCount + 1) .. " (have " .. xpPromoCount .. " already)"')} end
-local canPromote = false
-pcall(function() canPromote = exp:CanPromote(promo.Index) end)
-if not canPromote then {_bail("ERR:CANNOT_PROMOTE|Unit cannot receive this promotion (wrong class, missing prereq, or insufficient XP)")} end
-if exp:HasPromotion(promo.Index) then {_bail(f"ERR:ALREADY_HAS_PROMOTION|{promotion_type}")} end
-exp:SetPromotion(promo.Index)
-if not exp:HasPromotion(promo.Index) then {_bail("ERR:PROMOTION_FAILED|SetPromotion did not apply")} end
--- Sync engine state: zero out stored promotions so the engine stops
--- generating ENDTURN_BLOCKING_UNIT_PROMOTION notifications.
--- ChangeStoredPromotions(-1) is insufficient when stored > 1 (e.g. unit
--- earned enough XP for two promotions). Read the current count and zero it.
-local stored = 0
-pcall(function() stored = exp:GetStoredPromotions() end)
-if stored > 0 then
-    pcall(function() exp:ChangeStoredPromotions(-stored) end)
+if not promo then {_bail(f"ERR:PROMOTION_NOT_FOUND|{promotion_type}")} end
+{_NATIVE_PROMOTIONS}
+local ok, choices = pcall(availablePromotions,unit)
+if not ok or type(choices) ~= "table" then {_bail("ERR:PROMOTIONS_UNCONFIRMED|Check get_unit_promotions.")} end
+local selected = false
+for _, index in pairs(choices) do
+    if index == promo.Index then selected = true; break end
 end
--- Verify: if stored is still > 0 after zeroing, log it for diagnostics
-local storedAfter = 0
-pcall(function() storedAfter = exp:GetStoredPromotions() end)
-pcall(function() unit:SetDamage(0) end)
-local promoName = Locale.Lookup(promo.Name)
-print("OK:PROMOTED|" .. promoName .. "|stored:" .. stored .. "->" .. storedAfter)
+if not selected then {_bail("ERR:CANNOT_PROMOTE|Check get_unit_promotions for this unit's current options.")} end
+local uid = unit:GetID()
+local params = {{[UnitCommandTypes.PARAM_PROMOTION_TYPE]=promo.Index}}
+if UnitManager.RequestCommand(unit, UnitCommandTypes.PROMOTE, params) == false then
+    {_bail("ERR:PROMOTION_REFUSED|Check get_unit_promotions.")}
+end
+print("OK:PROMOTION_REQUESTED|" .. uid)
+print("{SENTINEL}")
+"""
+
+
+def build_verify_promotion(unit_id: int, promotion_type: str) -> str:
+    """Read only the originally targeted unit, including its generation ID."""
+    lua_ident(promotion_type, "promotion_type")
+    return f"""
+{_lua_get_unit_gamecore(unit_id)}
+local promo = GameInfo.UnitPromotions["{promotion_type}"]
+local has = unit:GetExperience():HasPromotion(promo.Index)
+if has == true then print("PROMOTION_CONFIRMED") elseif has == false then print("PROMOTION_PENDING") end
 print("{SENTINEL}")
 """
 
@@ -469,17 +456,21 @@ def build_send_envoy(city_state_player_id: int) -> str:
     return f"""
 local me = Game.GetLocalPlayer()
 local pInfluence = Players[me]:GetInfluence()
-if pInfluence:GetTokensToGive() <= 0 then {_bail("ERR:NO_ENVOYS|No envoy tokens available")} end
+local available = pInfluence:GetTokensToGive()
+if available <= 0 then {_bail("ERR:NO_ENVOYS|No envoy tokens available")} end
 if not pInfluence:CanGiveTokensToPlayer({city_state_player_id}) then
     {_bail(f"ERR:CANNOT_SEND|Cannot send envoy to player {city_state_player_id}")}
 end
 local params = {{}}
 params[PlayerOperations.PARAM_PLAYER_ONE] = {city_state_player_id}
 params[PlayerOperations.PARAM_FLAGS] = 0
-UI.RequestPlayerOperation(me, PlayerOperations.GIVE_INFLUENCE_TOKEN, params)
+local before = Players[{city_state_player_id}]:GetInfluence():GetTokensReceived(me)
+if UI.RequestPlayerOperation(me, PlayerOperations.GIVE_INFLUENCE_TOKEN, params) == false then
+    {_bail("ERR:CANNOT_SEND|Envoy request rejected")}
+end
 local cfg = PlayerConfigurations[{city_state_player_id}]
 local name = cfg and Locale.Lookup(cfg:GetPlayerName()) or "Unknown"
-print("OK:ENVOY_SENT|" .. name)
+print("OK:ENVOY_REQUESTED|" .. name .. "|before:" .. available .. "," .. before)
 print("{SENTINEL}")
 """
 

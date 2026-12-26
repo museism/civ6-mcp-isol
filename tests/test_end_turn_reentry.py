@@ -119,7 +119,8 @@ def test_no_overview_does_not_rewrite_previous_turn(session):
     _submit(ctx)
     original = session.path.read_bytes()
     game.get_game_overview.side_effect = ConnectionError("unknown turn")
-    _submit(ctx, "未知回合")
+    assert "TURN_UNCONFIRMED" in _submit(ctx, "未知回合")
+    game.end_turn.assert_awaited_once()
     assert session.path.read_bytes() == original
 
 
@@ -132,6 +133,42 @@ def test_mismatched_ui_cannot_merge_stale_reflections(session):
     _submit(ctx, "等待界面同步")
     assert session.path.read_bytes() == original
     game.get_diary_snapshot.assert_awaited_once()
+    game.end_turn.assert_awaited_once()
+
+
+@pytest.mark.parametrize("repeat_notes", [True, False])
+def test_reconciliation_never_needs_or_updates_reflections(session, repeat_notes):
+    ctx, game = session.reopen()
+    _submit(ctx)
+    original = session.path.read_bytes()
+    game._pending_end_turn = True
+    game._pending_end_turn_from = 78
+    game.get_game_overview.side_effect = AssertionError("Do not start a new turn")
+    game.end_turn.return_value = "Turn paused — TURN_RETURNED"
+    result = (
+        _submit(ctx, "新消息") if repeat_notes else asyncio.run(server.end_turn(ctx))
+    )
+    assert "TURN_RETURNED" in result
+    game.end_turn.assert_awaited_with(expected_turn=78)
+    assert session.path.read_bytes() == original
+    game.get_diary_snapshot.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "supplied,observed", [(77, 78), (79, 78), (78, 77), (None, 77)]
+)
+def test_stale_request_cannot_end_a_different_turn_or_write_diary(
+    session, supplied, observed
+):
+    ctx, game = session.reopen()
+    game._observed_turn = observed
+    result = asyncio.run(
+        server.end_turn(ctx, "a", "b", "c", "d", "e", expected_turn=supplied)
+    )
+    assert "TURN_CHANGED" in result
+    game.end_turn.assert_not_called()
+    game.get_diary_snapshot.assert_not_called()
+    assert not session.path.exists()
 
 
 def test_existing_manual_notes_and_unrelated_bytes_survive_update(session):
@@ -200,7 +237,7 @@ def test_bound_congress_retries_never_vote_or_end_turn_implicitly(
     game.end_turn.return_value = "World Congress fires this turn"
     for _ in range(3):
         _submit(ctx)
-    assert game.submit_congress.await_count == (0 if strict else 1)
+    game.submit_congress.assert_not_awaited()
 
 
 @pytest.mark.parametrize("cancel", [False, True])

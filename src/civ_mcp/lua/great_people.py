@@ -11,6 +11,7 @@ from civ_mcp.lua._helpers import (
     lua_ident,
     lua_int,
 )
+from civ_mcp.lua.charges import watch_charge
 from civ_mcp.lua.models import GPAdvisorCity, GPAdvisorResult, GreatPersonInfo
 
 
@@ -337,10 +338,12 @@ if not can then
 end
 local uid, charges = unit:GetID(), -1
 pcall(function() charges = unit:GetGreatPerson():GetActionCharges() or -1 end)
+{watch_charge("GREAT_PERSON")}
 if UnitManager.RequestCommand(unit, cmdHash, {{}}) == false then
+    q.close()
     {_bail("ERR:CANNOT_ACTIVATE|Check get_units.")}
 end
-print("OK:CHARGE_REQUESTED|GREAT_PERSON|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")")
+print("OK:CHARGE_REQUESTED|GREAT_PERSON|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")" .. "|turn=" .. q.turn)
 print("{SENTINEL}")
 """
 

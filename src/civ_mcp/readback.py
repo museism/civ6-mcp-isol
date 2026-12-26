@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from civ_mcp import lua as lq
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.lua.charges import read_charge
 
 log = logging.getLogger(__name__)
 
@@ -213,7 +214,34 @@ async def check_charge(conn: GameConnection, result: str) -> str:
     if not receipt:
         return "CHARGE_UNCONFIRMED | Check get_units."
     kind, uid, before, label = receipt.groups()
-    if int(before) > 0:
+    tracked = re.fullmatch(r"(.+)\|turn=(\d{1,10})", label)
+    if tracked:
+        label = tracked[1]
+        for attempt, delay in enumerate((0.0, 0.12, 0.35, 0.7)):
+            if delay:
+                await asyncio.sleep(delay)
+            probe = read_charge(
+                int(uid), kind, int(before), int(tracked[2]), final=attempt == 3
+            )
+            rows = await observe(
+                lambda probe=probe: conn.execute_write(probe), lambda _: False
+            )
+            if len(rows) != 1:
+                break
+            if rows == ["PENDING"]:
+                continue
+            if rows == ["CONSUMED"]:
+                return (
+                    f"UNIT_CONSUMED|{kind} {label} id={uid}. Matching action observed and unit removed. "
+                    "Exact effect unavailable. Do not repeat."
+                )
+            if rows[0].startswith("EFFECT|") and len(rows[0]) > 7:
+                return f"CHARGE_EFFECT|{kind} {label} id={uid} | {rows[0][7:]}"
+            current = re.fullmatch(r"CHARGES\|(\d+)", rows[0])
+            if current and int(current[1]) < int(before):
+                return f"CHARGE_USED|{kind} {label} id={uid} charges={before}->{current[1]}"
+            break
+    elif int(before) > 0:
         script = lq.build_unit_charge_query(int(uid), kind)
         rows = await observe(
             lambda: conn.execute_write(script),

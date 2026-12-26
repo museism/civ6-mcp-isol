@@ -10,6 +10,7 @@ from civ_mcp.lua._helpers import (
     _lua_get_unit,
     lua_ident,
 )
+from civ_mcp.lua.charges import watch_charge
 from civ_mcp.lua.models import (
     BeliefInfo,
     CityReligionInfo,
@@ -290,10 +291,12 @@ if not canStart then
     {_bail_lua('"ERR:CANNOT_SPREAD|Cannot spread religion here (" .. ux .. "," .. uy .. "). Must be in or adjacent to a city with a different majority religion."')}
 end
 local uid = unit:GetID()
+{watch_charge("SPREAD")}
 if UnitManager.RequestOperation(unit, opRow.Hash, params) == false then
+    q.close()
     {_bail("ERR:CANNOT_SPREAD|Check get_units and get_religion_spread.")}
 end
-print("OK:CHARGE_REQUESTED|SPREAD|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")")
+print("OK:CHARGE_REQUESTED|SPREAD|" .. uid .. "|" .. charges .. "|" .. uName .. " at (" .. ux .. "," .. uy .. ")" .. "|turn=" .. q.turn)
 print("{SENTINEL}")
 """
 

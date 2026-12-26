@@ -13,6 +13,7 @@ from civ_mcp.lua._helpers import (
     lua_ident,
     lua_int,
 )
+from civ_mcp.lua.charges import watch_charge
 from civ_mcp.lua.models import (
     BuilderInfo,
     BuilderTask,
@@ -1346,10 +1347,12 @@ local uid = unit:GetID()
 local tParams = {{}}
 tParams[UnitCommandTypes.PARAM_X] = ux
 tParams[UnitCommandTypes.PARAM_Y] = uy
+{watch_charge("BUILDER")}
 if UnitManager.RequestCommand(unit, cmdHash, tParams) == false then
+    q.close()
     {_bail("ERR:CANNOT_SACRIFICE|Review get_cities and get_units.")}
 end
-print("OK:CHARGE_REQUESTED|BUILDER|" .. uid .. "|" .. charges .. "|" .. producing .. " at (" .. ux .. "," .. uy .. ")")
+print("OK:CHARGE_REQUESTED|BUILDER|" .. uid .. "|" .. charges .. "|" .. producing .. " at (" .. ux .. "," .. uy .. ")" .. "|turn=" .. q.turn)
 print("{SENTINEL}")
 """
 

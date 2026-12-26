@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from civ_mcp import lua as lq
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
+from civ_mcp.lua._helpers import MOVE_POINTS
 from civ_mcp.lua.turn_status import (
     build_turn_status_query,
     native_blocker,
@@ -89,7 +90,7 @@ async def inspect_turn(gs: GameState) -> TurnReading:
     if ui == core and status == "UNITS":
         candidates = [line for line in lines if line.startswith("READY_UNIT|")]
         if len(candidates) == 1 and re.fullmatch(
-            r"READY_UNIT(?:\|[0-9]{1,10}){5}(?:\.[0-9]{1,16})?", candidates[0]
+            rf"READY_UNIT(?:\|[0-9]{{1,10}}){{4}}\|{MOVE_POINTS}", candidates[0]
         ):
             _, turn, uid, x, y, moves = candidates[0].split("|")
             if int(turn) == core and float(moves) > 0:

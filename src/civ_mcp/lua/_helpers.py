@@ -6,6 +6,10 @@ import re
 
 SENTINEL = "---END---"
 
+# Roads and rails can leave fractional moves. Keep the protocol for
+# identifiers, turn numbers, HP and attack counts integer-only.
+MOVE_POINTS = r"[0-9]{1,10}(?:\.[0-9]{1,16})?"
+
 # The HUD and the natural wonder use different Lua contexts. Some rulesets
 # resolve the context by its short name, others via the WorldPopups parent.
 _LUA_WONDER_VISIBLE = """

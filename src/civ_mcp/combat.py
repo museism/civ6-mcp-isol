@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from civ_mcp.lua._helpers import SENTINEL, lua_int
+from civ_mcp.lua._helpers import MOVE_POINTS, SENTINEL, lua_int
 
 
 @dataclass(frozen=True)
@@ -79,18 +79,27 @@ class CombatOrigin(CombatFrame):
     x: int
     y: int
     hp: int
-    moves: int
+    moves: float
 
     @classmethod
     def parse(cls, order: str) -> CombatOrigin | None:
         found = re.search(
-            r"\|source:(\d+),(\d+),(\d+),(\d+)\|attacker:(\d+),(\d+),(\d+),(\d+)\|defender:\d+,\d+$",
+            rf"\|source:(\d+),(\d+),(\d+),({MOVE_POINTS})\|attacker:(\d+),(\d+),(\d+),(\d+)\|defender:\d+,\d+$",
             order,
         )
         if not found:
             return None
-        x, y, hp, moves, turn, player, uid, attacks = map(int, found.groups())
-        return cls(turn, player, uid, attacks, x, y, hp, moves)
+        x, y, hp, moves, turn, player, uid, attacks = found.groups()
+        return cls(
+            int(turn),
+            int(player),
+            int(uid),
+            int(attacks),
+            int(x),
+            int(y),
+            int(hp),
+            float(moves),
+        )
 
     def _actor_info(self) -> str:
         return f"""
@@ -107,29 +116,29 @@ class CombatOrigin(CombatFrame):
     end)
 """
 
-    def observation(self, lines: list[str]) -> tuple[int, int, int, int, int] | None:
+    def observation(self, lines: list[str]) -> tuple[int, int, int, float, int] | None:
         if not self.valid(lines):
             return None
         rows = [s for s in lines if s.startswith("CORE_ATTACKER|")]
         if len(rows) != 1:
             return None
         match = re.fullmatch(
-            r"CORE_ATTACKER\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(-?\d+)",
+            rf"CORE_ATTACKER\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|({MOVE_POINTS})\|(-?\d+)",
             rows[0],
         )
         if not match:
             return None
-        turn, owner, uid, x, y, hp, moves, left = map(int, match.groups())
-        if (turn, owner, uid) != (self.turn, self.player, self.uid):
+        turn, owner, uid, x, y, hp, moves, left = match.groups()
+        if (int(turn), int(owner), int(uid)) != (self.turn, self.player, self.uid):
             return None
-        return x, y, hp, moves, left
+        return int(x), int(y), int(hp), float(moves), int(left)
 
     def effect(self, lines: list[str], target_x: int, target_y: int) -> str | None:
         state = self.observation(lines)
         if state is None:
             return None
         x, y, hp, moves, left = state
-        pos = f"now_at:{x},{y}|HP:{hp}|moves_left:{moves}"
+        pos = f"now_at:{x},{y}|HP:{hp}|moves_left:{moves:g}"
         if 0 <= left < self.attacks:
             return f"ATTACK_USED|{pos}|attacks:{self.attacks}->{left}"
         if hp < self.hp:

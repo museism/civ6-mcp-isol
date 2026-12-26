@@ -232,7 +232,7 @@ def narrate_spies(spies: list[lq.SpyInfo]) -> str:
         )
         escape_tag = " ** [ESCAPING — needs escape route] **" if s.is_escaping else ""
         lines.append(
-            f"  id:{s.unit_id} [{rank_name}] {s.name} — at {loc} | moves:{s.moves}"
+            f"  id:{s.unit_id} [{rank_name}] {s.name} — at {loc} | moves:{s.moves:g}"
             f" | xp:{s.xp}{mission_tag} | ops: {ops}{escape_tag}"
         )
     lines.append("")
@@ -365,11 +365,7 @@ def narrate_units(
         upgrade_flag = ""
         if u.can_upgrade:
             upgrade_flag = f" **CAN UPGRADE to {u.upgrade_target} ({u.upgrade_cost}g)**"
-        moves_disp = (
-            f"{int(u.moves_remaining)}/{int(u.max_moves)}"
-            if u.moves_remaining == int(u.moves_remaining)
-            else f"{u.moves_remaining:g}/{u.max_moves:g}"
-        )
+        moves_disp = f"{u.moves_remaining:g}/{u.max_moves:g}"
         lines.append(
             f"  {u.name} ({u.unit_type}) at ({u.x},{u.y}) —{strength} "
             f"moves {moves_disp}{charges}{religion_flag}{status}{route_flag}{promo_flag}{upgrade_flag} "
@@ -417,7 +413,7 @@ def narrate_builder_tasks(
 ) -> str:
     if not builders:
         return "No builders with charges available."
-    idle = [b for b in builders if b.moves > 0]
+    idle = [b for b in builders if b.idle]
     lines = [f"=== BUILDER TASKS ({len(tasks)} tasks, {len(idle)} idle builders) ==="]
     if not tasks:
         lines.append("")
@@ -468,18 +464,26 @@ def narrate_builder_tasks(
 
 
 def _append_builder_list(lines: list[str], builders: list[lq.BuilderInfo]) -> None:
-    idle = [b for b in builders if b.moves > 0]
-    busy = [b for b in builders if b.moves <= 0]
+    idle = [b for b in builders if b.idle]
+    busy = [b for b in builders if not b.idle]
     lines.append(f"IDLE BUILDERS ({len(idle)}):")
     for b in idle:
         lines.append(
-            f"  id:{b.unit_id} at ({b.x},{b.y}) — {b.charges} charges, {b.moves:.0f} moves"
+            f"  id:{b.unit_id} at ({b.x},{b.y}) — {b.charges} charges, {b.moves:g} moves"
         )
     if busy:
-        lines.append(f"BUSY BUILDERS ({len(busy)}):")
+        lines.append(f"OTHER BUILDERS ({len(busy)}):")
         for b in busy:
+            if b.route and b.route != "NONE":
+                status = f"ROUTE_QUEUED → ({b.route})"
+            elif b.moves <= 0:
+                status = "no moves"
+            elif b.ready_to_move is False:
+                status = "not ready"
+            else:
+                status = "orders unverified, preserve route"
             lines.append(
-                f"  id:{b.unit_id} at ({b.x},{b.y}) — {b.charges} charges (no moves)"
+                f"  id:{b.unit_id} at ({b.x},{b.y}) — {b.charges} charges, {b.moves:g} moves [{status}]"
             )
 
 

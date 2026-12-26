@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 from civ_mcp.lua._helpers import (
+    MOVE_POINTS,
     SENTINEL,
     _bail,
     _bail_lua,
-    _int,
     _lua_get_unit,
     lua_ident,
     lua_str,
@@ -118,7 +120,9 @@ def parse_spies_response(lines: list[str]) -> list[SpyInfo]:
             y = int(parts[3])
             rank = int(parts[4])
             xp = int(parts[5])
-            moves = _int(parts[6])
+            if not re.fullmatch(MOVE_POINTS, parts[6]):
+                continue
+            moves = float(parts[6])
             city_name = parts[7]
             city_owner = int(parts[8])
             ops_str = parts[9].strip()

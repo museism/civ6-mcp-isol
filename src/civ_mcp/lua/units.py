@@ -1253,7 +1253,9 @@ def build_builder_tasks_query() -> str:
     Uses hardcoded resource mapping and terrain heuristics for improvement recommendations.
     Does NOT use CanStartOperation with remote tiles (corrupts engine state → crash).
     """
-    return """
+    return (
+        QUEUED_DESTINATION
+        + """
 local me = Game.GetLocalPlayer()
 local pCities = Players[me]:GetCities()
 
@@ -1264,7 +1266,14 @@ for _, u in Players[me]:GetUnits():Members() do
     if entry and entry.UnitType == "UNIT_BUILDER" and u:GetBuildCharges() > 0 then
         local bx, by = u:GetX(), u:GetY()
         if bx ~= -9999 then
-            table.insert(builders, {id=u:GetID(), idx=u:GetID() % 65536, x=bx, y=by, charges=u:GetBuildCharges(), moves=u:GetMovesRemaining()})
+            local goal = queuedGoal(u) or "?"
+            local ready = "?"
+            pcall(function()
+                local value=u:IsReadyToMove()
+                if type(value)=="boolean" then ready=tostring(value) end
+            end)
+            table.insert(builders, {id=u:GetID(), idx=u:GetID() % 65536, x=bx, y=by,
+                charges=u:GetBuildCharges(), moves=u:GetMovesRemaining(), goal=goal, ready=ready})
         end
     end
 end
@@ -1305,6 +1314,17 @@ local resImpMap = {
     RESOURCE_WHALES="IMPROVEMENT_FISHING_BOATS",
 }
 
+local function nearestIdle(px,py)
+    local id,distance=-1,999
+    for _,b in ipairs(builders) do
+        if b.ready=="true" and b.moves>0 and b.goal=="NONE" then
+            local d=Map.GetPlotDistance(b.x,b.y,px,py)
+            if d<distance then distance=d; id=b.id end
+        end
+    end
+    return id,distance
+end
+
 -- Scan city territory for tasks
 local seen = {}
 local normalCount = 0
@@ -1332,11 +1352,7 @@ for _, city in pCities:Members() do
                             local impInfo = GameInfo.Improvements[impIdx]
                             local impName = impInfo and impInfo.ImprovementType or "UNKNOWN"
                             -- Find nearest builder
-                            local nearId, nearDist = -1, 999
-                            for _, b in ipairs(builders) do
-                                local d = Map.GetPlotDistance(b.x, b.y, px, py)
-                                if d < nearDist then nearDist = d; nearId = b.id end
-                            end
+                            local nearId, nearDist = nearestIdle(px,py)
                             print("TASK|urgent|" .. px .. "," .. py .. "|REPAIR|" .. impName:gsub("IMPROVEMENT_", "") .. "|pillaged|" .. cityName .. "|" .. nearId .. "|" .. nearDist)
                         end
                     -- Check for unimproved resource tiles
@@ -1363,11 +1379,7 @@ for _, city in pCities:Members() do
                                 end
                             end
                             -- Find nearest builder
-                            local nearId, nearDist = -1, 999
-                            for _, b in ipairs(builders) do
-                                local d = Map.GetPlotDistance(b.x, b.y, px, py)
-                                if d < nearDist then nearDist = d; nearId = b.id end
-                            end
+                            local nearId, nearDist = nearestIdle(px,py)
                             local classShort = "bonus"
                             if resClass == "RESOURCECLASS_STRATEGIC" then classShort = "strategic"
                             elseif resClass == "RESOURCECLASS_LUXURY" then classShort = "luxury"
@@ -1399,11 +1411,7 @@ for _, city in pCities:Members() do
                             bestImp = "IMPROVEMENT_FARM"
                         end
                         if bestImp then
-                            local nearId, nearDist = -1, 999
-                            for _, b in ipairs(builders) do
-                                local d = Map.GetPlotDistance(b.x, b.y, px, py)
-                                if d < nearDist then nearDist = d; nearId = b.id end
-                            end
+                            local nearId, nearDist = nearestIdle(px,py)
                             print("TASK|normal|" .. px .. "," .. py .. "|" .. bestImp .. "||none|" .. cityName .. "|" .. nearId .. "|" .. nearDist)
                             normalCount = normalCount + 1
                         end
@@ -1416,10 +1424,11 @@ end
 
 -- Print builder info
 for _, b in ipairs(builders) do
-    print("BUILDER|" .. b.id .. "|" .. b.idx .. "|" .. b.x .. "," .. b.y .. "|" .. b.charges .. "|" .. string.format("%.1f", b.moves))
+    print("BUILDER|" .. b.id .. "|" .. b.idx .. "|" .. b.x .. "," .. b.y .. "|" .. b.charges .. "|" .. tostring(b.moves) .. "|" .. b.ready .. "|" .. b.goal)
 end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
+    )
 
 
 def parse_builder_tasks(
@@ -1470,6 +1479,12 @@ def parse_builder_tasks(
                         y=int(xy[1]),
                         charges=int(parts[4]),
                         moves=float(parts[5]),
+                        ready_to_move={"true": True, "false": False}.get(parts[6])
+                        if len(parts) > 6
+                        else None,
+                        route=parts[7]
+                        if len(parts) > 7 and re.fullmatch(r"NONE|\d+,\d+", parts[7])
+                        else "",
                     )
                 )
         except (ValueError, IndexError):

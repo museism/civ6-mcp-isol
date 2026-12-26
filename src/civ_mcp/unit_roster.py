@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from civ_mcp import lua as lq
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.lua._helpers import MOVE_POINTS
 from civ_mcp.lua.movement import QUEUED_DESTINATION
 
 # Combat can finish in GameCore while the animation still exposes the previous
@@ -71,7 +72,7 @@ def _parse_roster(rows: list[str], turn: int, player: int) -> dict[int, _Physica
         if not row.startswith("CORE_UNIT|"):
             continue
         match = re.fullmatch(
-            r"CORE_UNIT\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|(\d+(?:\.\d+)?)\|(-?\d+)", row
+            rf"CORE_UNIT\|(\d+)\|(\d+)\|(\d+)\|(\d+)\|({MOVE_POINTS})\|(-?\d+)", row
         )
         if not match or int(match[1]) in result:
             raise LuaError("UNIT_FRAME_UNCONFIRMED | Invalid or duplicate unit.")
@@ -144,7 +145,11 @@ def _core_queues(rows: list[str], current: dict[int, _Physical]) -> dict[int, st
 def _reconcile_unit(
     unit: lq.UnitInfo, state: _Physical, fields: list[str], prior: float | None
 ) -> None:
-    if len(fields) != 8 or fields[7] not in ("true", "false", "?"):
+    if (
+        len(fields) != 8
+        or fields[7] not in ("true", "false", "?")
+        or not re.fullmatch(MOVE_POINTS, fields[5])
+    ):
         return
     try:
         tile = (int(fields[2]), int(fields[3]), int(fields[4]))

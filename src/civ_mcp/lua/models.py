@@ -248,7 +248,7 @@ class SpyInfo:
     y: int
     rank: int  # 1=Recruit, 2=Agent, 3=Special Agent, 4=Senior Agent
     xp: int
-    moves: int
+    moves: float
     city_name: str  # city at current position, or "none"
     city_owner: int  # player ID of city owner, or -1
     available_ops: list[str]  # e.g. ["TRAVEL", "COUNTERSPY"]
@@ -1332,3 +1332,9 @@ class BuilderInfo:
     y: int
     charges: int
     moves: float
+    ready_to_move: bool | None = None
+    route: str = ""
+
+    @property
+    def idle(self) -> bool:
+        return self.moves > 0 and self.ready_to_move is True and self.route == "NONE"

@@ -532,3 +532,62 @@ def test_ranged_attack_checks_position_even_when_hp_changed(game, pos, stamp, ma
     game.conn.execute_write.assert_awaited_once()
     for conn in (game.conn.execute_read, game.conn.execute_write):
         assert "RequestOperation" not in conn.await_args.args[0]
+
+
+@pytest.mark.parametrize("moves", ["0.5", "1.25", "2.75", "3.5", "3.3333333333333"])
+def test_fractional_road_move_does_not_lose_receipt(game, moves):
+    game.conn.execute_write.return_value = ["OK:MOVING_TO|6,10|from:6,8|unit:131075"]
+    game.conn.execute_read.return_value = [f"POS|6|10|{moves}"]
+    result = asyncio.run(game.move_unit(131075, 6, 10))
+    assert "ARRIVED" in result and f"moves_left:{float(moves):g}" in result
+    game.conn.execute_write.assert_awaited_once()
+    game.conn.execute_read.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "row", ["6.5|10|1", "6|10.5|1", "6|10|inf", "6|10|-1", "6|10|NaN", "6|10|1abc"]
+)
+def test_fractional_moves_do_not_relax_tile_or_receipt_validation(game, row):
+    game.conn.execute_write.return_value = ["OK:MOVING_TO|6,10|from:6,8|unit:131075"]
+    game.conn.execute_read.return_value = [f"POS|{row}"]
+    result = asyncio.run(game.move_unit(131075, 6, 10))
+    assert "MOVE_UNCONFIRMED" in result
+    game.conn.execute_write.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "before,after,stamp,expected",
+    [
+        ("3.5", "76|42|100|2|0", "227|0", "SHOOTER_STATIONARY"),
+        ("3", "76|42|100|2.25|0", "227|0", "SHOOTER_STATIONARY"),
+        ("3.75", "75|42|100|2.5|1", "227|0", "UNEXPECTED_DISPLACEMENT"),
+        ("3.75", "75|42|100|2.5|1", "228|0", "SHOOTER_POSITION_UNCONFIRMED"),
+        ("3.75", "75.5|42|100|2.5|1", "227|0", "SHOOTER_POSITION_UNCONFIRMED"),
+        ("3.75", "75|42|100|2.5|0.5", "227|0", "SHOOTER_POSITION_UNCONFIRMED"),
+        ("?", "75|42|100|2.5|0", "227|0", "SHOOTER_POSITION_UNCONFIRMED"),
+    ],
+)
+def test_fractional_attack_keeps_shooter_verification(
+    game, before, after, stamp, expected
+):
+    order = f"RANGE_ATTACK|target:UNIT_KNIGHT|pre_hp:79/100|source:76,42,100,{before}|attacker:227,0,4980748,1|defender:7,3801089"
+    game.conn.execute_write.return_value = [
+        "UNIT|UNIT_KNIGHT|47/100|owner:7|id:3801089"
+    ]
+    game.conn.execute_read.return_value = [
+        f"CORE_ATTACKER|227|0|4980748|{after}",
+        f"COMBAT_FRAME|{stamp}",
+    ]
+    report = asyncio.run(check_attack(game.conn, order, 74, 43))
+    assert expected in report and "damage dealt:32" in report
+    assert game.conn.execute_read.await_count <= 1
+    game.conn.execute_write.assert_awaited_once()
+    if expected == "UNEXPECTED_DISPLACEMENT":
+        assert report.startswith(expected) and "moves_left=2.5" in report
+
+
+def test_spy_fractional_movement_is_preserved():
+    from civ_mcp.lua.espionage import parse_spies_response
+
+    units = parse_spies_response(["123|无名|3|1|0|0|0.75|A|0||none|idle"])
+    assert len(units) == 1 and units[0].moves == 0.75

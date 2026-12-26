@@ -12,6 +12,7 @@ from civ_mcp import lua as lq
 from civ_mcp.binding import BindingError
 from civ_mcp.combat import CombatFrame, CombatOrigin
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.lua._helpers import MOVE_POINTS
 from civ_mcp.lua.charges import read_charge
 from civ_mcp.lua.combat_events import CombatWatch
 from civ_mcp.lua.movement import queued_move_query
@@ -45,15 +46,15 @@ async def observe(
 class Position:
     x: int
     y: int
-    moves: int
+    moves: float
 
 
 def _position(lines: list[str]) -> Position | None:
     positions = [line for line in lines if line.startswith("POS|")]
     if len(positions) != 1 or any(line.startswith("ERR:") for line in lines):
         return None
-    match = re.fullmatch(r"POS\|([0-9]+)\|([0-9]+)\|([0-9]+)", positions[0])
-    return Position(*map(int, match.groups())) if match else None
+    match = re.fullmatch(rf"POS\|([0-9]+)\|([0-9]+)\|({MOVE_POINTS})", positions[0])
+    return Position(int(match[1]), int(match[2]), float(match[3])) if match else None
 
 
 async def check_move(
@@ -111,7 +112,7 @@ async def check_move(
                     None,
                 )
             lines = late
-    result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves}"
+    result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves:g}"
     if (point.x, point.y) == (old_x, old_y):
         if frame:
             state = queue
@@ -294,6 +295,8 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         if city:
             summary += f"|city walls:{city[1]}, garrison:{city[2]}"
             break
+    if origin is None and order.startswith("RANGE_ATTACK|") and "|source:" in order:
+        summary += "|SHOOTER_POSITION_UNCONFIRMED"
     if stationary and origin:
         if observed is None:
             summary += "|SHOOTER_POSITION_UNCONFIRMED"
@@ -301,7 +304,7 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             return (
                 f"UNEXPECTED_DISPLACEMENT | turn={origin.turn} unit_id={origin.uid} "
                 f"requested=RANGE_ATTACK from=({origin.x},{origin.y}) "
-                f"now_at=({observed[0]},{observed[1]}) moves_left={observed[3]}. "
+                f"now_at=({observed[0]},{observed[1]}) moves_left={observed[3]:g}. "
                 "Stop and report this order. Do not retry, redirect, or move another unit to compensate.\n"
                 + order
                 + summary

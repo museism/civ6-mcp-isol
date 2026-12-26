@@ -243,3 +243,57 @@ def test_t238_road_moves_keep_native_ready_state(
         assert f"moves {confirm}/4" in msg
     else:
         assert "[READY]" not in msg
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [
+        ("", "ROUTE_QUEUED → (59,32)"),
+        ("UnitManager.GetQueuedDestination=nil", "orders unverified"),
+        ("goal=nil; ready=false", "not ready"),
+        ("goal=nil; moves=0", "no moves"),
+    ],
+)
+def test_queued_builder_at_center_is_not_recommended_for_other_work(state, expected):
+    from civ_mcp.narrate import narrate_builder_tasks
+
+    vm = lua51.LuaRuntime()
+    lines = []
+    vm.globals().print = lines.append
+    vm.execute("""
+        goal,ready,moves=100,true,2
+        Game={GetLocalPlayer=function()return 0 end}
+        GameInfo={Units={[1]={UnitType="UNIT_BUILDER"}}, Improvements={[3]={ImprovementType="IMPROVEMENT_MINE"}}}
+        Locale={Lookup=function(v)return v end}
+        local function worker(id,x)
+            return {GetID=function()return id end,GetType=function()return 1 end,GetX=function()return x end,
+                GetY=function()return 33 end,GetBuildCharges=function()return 2 end,
+                GetMovesRemaining=function()return x==57 and moves or 0.75 end,
+                IsReadyToMove=function()if x==57 then return ready end return true end}
+        end
+        local center=worker(7012380,57)
+        local idle=worker(131075,55)
+        local city={GetX=function()return 57 end,GetY=function()return 33 end,GetName=function()return "波尔西帕" end}
+        Players={[0]={GetUnits=function()return {Members=function()return ipairs({center,idle})end}end,
+            GetCities=function()return {Members=function()return ipairs({city})end}end}}
+        local tile={GetOwner=function()return 0 end,IsWater=function()return false end,
+           IsMountain=function()return false end,GetDistrictType=function()return -1 end,
+           GetImprovementType=function()return 3 end,GetResourceType=function()return -1 end,IsImprovementPillaged=function()return true end}
+        Map={GetPlotByIndex=function()return {GetX=function()return 59 end,GetY=function()return 32 end}end,
+            GetPlot=function(x,y) if x==58 and y==33 then return tile end end,
+            GetPlotDistance=function(x,y,px,py)return math.abs(px-x)end}
+        UnitManager={GetQueuedDestination=function(u) if u==center then return goal end end}
+    """)
+    vm.execute(state)
+    script = lq.build_builder_tasks_query()
+    assert "RequestOperation" not in script and "FinishMoves" not in script
+    vm.execute(script)
+    assert lines.pop() == lq.SENTINEL
+    tasks, builders = lq.parse_builder_tasks(lines)
+    assert len(tasks) == 1 and not builders[0].idle
+    text = narrate_builder_tasks(tasks, builders)
+    assert expected in text and "0.75 moves" in text
+    assert tasks[0].nearest_builder_id == (
+        -1 if state.startswith("UnitManager") else 131075
+    )
+    assert "nearest builder id:7012380" not in text

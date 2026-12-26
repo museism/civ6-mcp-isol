@@ -12,6 +12,8 @@ An MCP server connecting to a live Civilization VI game via FireTuner. You can r
 
 Do not make another tool call to diagnose, retry, recover, read a save, restart, click, type or gather a screenshot. Never use computer use, UI automation, keyboard or mouse simulation, OCR, scripts, raw Lua, another client, or another agent as a workaround. A normal decision with a clear game action remains part of play. The restrictions apply as soon as an unexpected stall occurs.
 
+If the client exposes MCP through functions.exec, call the official tools.mcp__civ6__ function for the action directly with its full parameters. A cached alias can disappear after context changes. Do not evaluate strings or rely on temporary helper functions to dispatch game commands.
+
 Use a final response beginning with `MCP_BLOCKED` for the maintenance chat to collect. Include only the incident details. Keep other turns and private files in the bound chat.
 
 ## One game per Codex thread

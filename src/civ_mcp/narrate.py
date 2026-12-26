@@ -6,6 +6,7 @@ All functions are pure: data in, string out. No side effects, no I/O.
 from __future__ import annotations
 
 from civ_mcp import lua as lq
+from civ_mcp.turn_panels import panel_guidance
 
 _VICTORY_NAMES = {
     "VICTORY_TECHNOLOGY": ("Science", "科技"),
@@ -83,7 +84,10 @@ def narrate_overview(ov: lq.GameOverview, *, zh: bool = False) -> str:
             f"{name} ×{count}" if zh else f"{count} {name}" for name, count in units
         )
     lines = [header, gold, progress, empire]
-    if ov.natural_wonder_visible:
+    if ov.visible_panel and ov.core_turn == ov.turn:
+        status = f"PANEL|{ov.visible_panel}"
+        lines.insert(1, f"{status} | {panel_guidance(status, zh=zh)}")
+    elif ov.natural_wonder_visible:
         lines.insert(
             1,
             "发现自然奇观的弹窗仍在显示。调用 dismiss_popup 关闭并核对回合，不要重复提交。"
@@ -282,6 +286,8 @@ def narrate_units(
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
+        if u.queued_destination:
+            status += f" [ROUTE_QUEUED → ({u.queued_destination})]"
         if u.from_simulation:
             status += (
                 " [已按模拟层更新，界面仍在同步]"
@@ -537,23 +543,34 @@ def narrate_cities(
 def narrate_pathing_estimate(est: lq.PathingEstimate) -> str:
     if est.turns == -2:
         return "Unit has no moves remaining this turn."
+    if est.turns == -3:
+        return "PATH_UNCONFIRMED | The game returned no usable route data."
     if est.turns < 0:
-        return (
-            "Unreachable — no path found. Destination may be in fog, "
-            "behind foreign borders, or blocked by impassable terrain."
-        )
+        return "NO_PATH | The game found no route to this destination. Cause unknown."
+    if not est.total_tiles:
+        return "ALREADY_AT | Unit is on the destination tile."
     if est.turns == 0:
-        return f"Reachable this turn ({est.total_tiles} tiles in path, all within movement range)."
-    wp_str = ""
-    if est.waypoints and len(est.waypoints) > 2:
-        wp_str = f"\n  Path: {est.waypoints[0]} -> ... -> {est.waypoints[-1]}"
+        return f"Reachable this turn ({est.total_tiles} tiles)."
+    now = est.reachable_this_turn
+    waypoint = est.waypoints[now - 1] if now and len(est.waypoints) >= now else "none"
+    if not now and est.native:
+        return f"NO_STEP_THIS_TURN | First step lies on a later turn, {est.total_tiles} tiles. No move available on this route this turn."
+    if not now:
+        return "PATH_UNCONFIRMED | No confirmed first step this turn."
+    source = "Native path" if est.native else "Estimated path"
     return (
-        f"~{est.turns} turns ({est.total_tiles} tiles total, "
-        f"{est.reachable_this_turn} reachable this turn){wp_str}"
+        f"{source} | {est.turns} additional turn(s), {est.total_tiles} tiles. "
+        f"{now} reachable this turn, last reachable={waypoint}."
     )
 
 
 def narrate_combat_estimate(est: lq.CombatEstimate) -> str:
+    if est.native_mode:
+        return (
+            f"Pre-combat preview ({est.native_mode}, estimated HP loss only) | "
+            f"{est.attacker_type} CS:{est.attacker_cs} ~{est.est_damage_to_attacker}/{est.attacker_hp}, "
+            f"{est.defender_type} CS:{est.defender_cs} ~{est.est_damage_to_defender}/{est.defender_hp}"
+        )
     atk_type = "Ranged" if est.is_ranged else "Melee"
     mods_str = ", ".join(est.modifiers) if est.modifiers else "none"
     lines = [

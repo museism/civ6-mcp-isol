@@ -1,0 +1,161 @@
+"""Replay the same target check through the unit list, preview and command."""
+
+import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
+from lupa import lua51
+
+from civ_mcp import lua as lq
+from civ_mcp.game_state import GameState
+from civ_mcp.narrate import narrate_combat_estimate
+
+
+@pytest.fixture()
+def battlefield():
+    vm = lua51.LuaRuntime()
+    lines = []
+    vm.globals().print = lines.append
+    vm.execute("""
+        Game={GetLocalPlayer=function()return 0 end,GetCurrentGameTurn=function()return 203 end}
+        Locale={Lookup=function(text)return text end}
+        GameInfo={Units={[1]={UnitType="UNIT_KNIGHT",Combat=50,Range=1},
+            [2]={UnitType="UNIT_SLINGER",Combat=5},[3]={UnitType="UNIT_SETTLER"}}}
+        attacks,moves,targets,zoc,visible,mayStart=1,4,{35},false,true,true
+        ranged,air,orders,sims=false,false,0,0
+        local function num(n) return function()return n end end
+        knight={GetID=num(2490384),GetType=num(1),GetName=num("骑士"),GetComponentID=num(7),
+            GetX=num(119),GetY=num(52),GetMaxDamage=num(100),GetDamage=num(51),GetMaxMoves=num(4),
+            GetAttacksRemaining=function()return attacks end,GetMovesRemaining=function()return moves end,
+            GetBuildCharges=num(0),GetGreatPerson=function()end,HasMovedIntoZOC=function()return zoc end}
+        foe={GetID=num(5308439),GetType=num(2),GetMaxDamage=num(100),GetDamage=num(0),
+            GetOwner=num(63),GetComponentID=num(9)}
+        civilian={GetOwner=num(63),GetType=num(3),GetID=num(4)}
+        Players={[0]={GetUnits=function()return {Members=function()return ipairs({knight}) end} end,
+            GetDiplomacy=function()return {IsAtWarWith=function()return false end} end}}
+        PlayersVisibility={[0]={IsRevealed=num(true),IsVisible=function(_,i)assert(i==35);return visible end}}
+        local tile={GetX=num(118),GetY=num(53),GetIndex=num(35),GetImprovementType=num(-1)}
+        Map={GetPlot=function(x,y)if x==118 and y==53 then return tile end end,
+            GetPlotDistance=num(1),
+            GetUnitsAt=function(x,y)
+                assert(visible and x==118 and y==53)
+                local i=0
+                return {Units=function()return function()
+                    i=i+1
+                    if i==1 then return civilian elseif i==2 then return foe end
+                end end}
+            end}
+        UnitOperationTypes={PARAM_X=1,PARAM_Y=2,PARAM_MODIFIERS=3,MOVE_TO=4,RANGE_ATTACK=5,AIR_ATTACK=6}
+        UnitOperationMoveModifiers={ATTACK=7}
+        UnitManager={GetUnit=num(knight),GetReachableTargets=function()return targets end,
+            CanStartOperation=function(_,op,unused,params)
+                assert(params[1]==118 and params[2]==53)
+                return mayStart and (op==4 and params[3]==7 or op==5 and ranged or op==6 and air)
+            end,
+            RequestOperation=function(u,op,params)
+                assert(params[1]==118 and params[2]==53)
+                assert(orders==0 and u==knight)
+                orders,dispatched=orders+1,op
+                return not rejected
+            end}
+        CombatTypes={MELEE=1,RANGED=2,BOMBARD=3,AIR=4}
+        CombatResultParameters={COMBAT_TYPE=1,ATTACKER=2,DEFENDER=3,COMBAT_STRENGTH=4,STRENGTH_MODIFIER=5,DAMAGE_TO=6}
+        CombatManager={SimulateAttackVersus=function(a,d,mode)
+            assert(a==7 and d==9)
+            sims=sims+1
+            return {mode, {[4]=50,[5]=-5,[6]=mode==1 and 5 or 0}, {[4]=5,[5]=1,[6]=120}}
+        end}
+    """)
+
+    def run(script):
+        lines.clear()
+        vm.execute(script)
+        assert lines.pop() == lq.SENTINEL
+        return lines.copy()
+
+    return vm, run
+
+
+@pytest.mark.parametrize(
+    "state,allowed,kind",
+    [
+        ("", True, "MELEE_ATTACK"),
+        ("targets={}", False, "ATTACK_BLOCKED"),
+        ("targets=nil", False, "ATTACK_BLOCKED"),
+        ("targets={36}", False, "ATTACK_BLOCKED"),
+        ("attacks=0", False, "NO_ATTACKS"),
+        ("zoc=true", False, "ZOC"),
+        ("moves=0", False, "NO_MOVES"),
+        ("visible=false", False, "TARGET_UNSEEN"),
+        ("mayStart=false", False, "ATTACK_BLOCKED"),
+        (
+            "targets={};ranged=true;GameInfo.Units[1].RangedCombat=35",
+            True,
+            "RANGE_ATTACK",
+        ),
+        (
+            'targets={};air=true;GameInfo.Units[1].Domain="DOMAIN_AIR"',
+            True,
+            "AIR_ATTACK",
+        ),
+        (
+            "foe.GetOwner=function()return 4 end;civilian.GetOwner=foe.GetOwner",
+            False,
+            "NO_ENEMY",
+        ),
+    ],
+)
+def test_same_target_in_list_and_dispatch(battlefield, state, allowed, kind):
+    vm, run = battlefield
+    vm.execute(state)
+    units = lq.parse_units_response(run(lq.build_units_query()))
+    assert units[0].targets == (["UNIT_SLINGER@118,53(100hp)"] if allowed else [])
+    preview = run(lq.build_combat_estimate_query(2490384, 118, 53))
+    assert vm.globals().orders == 0
+    result = run(lq.build_attack_unit(2490384, 118, 53))
+    assert vm.globals().orders == int(allowed)
+    assert any(
+        row.startswith(("OK:" if allowed else "ERR:") + kind + "|") for row in result
+    )
+    if allowed:
+        assert preview[0] == result[0]
+        assert "defender:63,5308439" in result[-1]
+        assert "source:119,52,49,4|attacker:203,0,2490384,1" in result[-1]
+        estimate = lq.parse_combat_estimate(result, 0, 0)
+        assert estimate and estimate.est_damage_to_defender == 100
+        assert estimate.est_damage_to_attacker == (5 if kind == "MELEE_ATTACK" else 0)
+        assert (estimate.attacker_cs, estimate.defender_cs) == (45, 6)
+        assert "KILL" not in narrate_combat_estimate(estimate)
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_unavailable_preview_does_not_issue_an_extra_request(battlefield, preview):
+    vm, run = battlefield
+    if not preview:
+        vm.execute("CombatManager=nil")
+    conn = AsyncMock()
+
+    def engine(code):
+        if "RequestOperation" in code:
+            return run(code)
+        return ["ATTACKS_LEFT|203|0|2490384|0", "EMPTY"]
+
+    conn.execute_write.side_effect = engine
+    game = GameState(conn)
+    game.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    result = asyncio.run(game.attack_unit(2490384, 118, 53))
+    assert result.startswith("MELEE_ATTACK|") and "ATTACK_USED" in result
+    assert ("Pre-combat preview" in result) is preview
+    assert vm.globals().orders == 1 and conn.execute_write.await_count == 2
+
+
+def test_refused_action_never_displays_a_prediction_as_a_result(battlefield):
+    vm, run = battlefield
+    vm.execute("rejected=true")
+    conn = AsyncMock()
+    conn.execute_write.side_effect = run
+    game = GameState(conn)
+    game.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    text = asyncio.run(game.attack_unit(2490384, 118, 53))
+    assert "ATTACK_REJECTED" in text and "preview" not in text
+    assert vm.globals().orders == 1 and conn.execute_write.await_count == 1

@@ -246,6 +246,13 @@ from civ_mcp.lua.models import (  # noqa: F401
     WonderPlacement,
     WorldCongressStatus,
 )
+from civ_mcp.lua.movement import (  # noqa: F401
+    build_move_unit,
+    build_pathing_estimate_query,
+    build_unit_position_query,
+    parse_blocked_diagnostic,
+    parse_pathing_estimate,
+)
 from civ_mcp.lua.notifications import (  # noqa: F401
     BLOCKING_TOOL_MAP,
     NOTIFICATION_TOOL_MAP,
@@ -287,22 +294,22 @@ from civ_mcp.lua.tech import (  # noqa: F401
     build_tech_civics_query,
     parse_tech_civics_response,
 )
-from civ_mcp.lua.units import (  # noqa: F401
-    build_alert_unit,
+from civ_mcp.lua.unit_combat import (  # noqa: F401
     build_attack_followup_query,
     build_attack_unit,
+    build_combat_estimate_query,
+)
+from civ_mcp.lua.units import (  # noqa: F401
+    build_alert_unit,
     build_automate_explore,
     build_build_route,
     build_builder_tasks_query,
-    build_combat_estimate_query,
     build_delete_unit,
     build_fog_neighbor_query,
     build_fortify_remaining_units,
     build_fortify_unit,
     build_heal_unit,
     build_improve_tile,
-    build_move_unit,
-    build_pathing_estimate_query,
     build_post_move_visibility_query,
     build_remove_feature,
     build_remove_improvement,
@@ -314,14 +321,11 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_threat_scan_query,
     build_tile_work_query,
     build_unit_charge_query,
-    build_unit_position_query,
     build_units_query,
     diff_threats,
-    parse_blocked_diagnostic,
     parse_builder_tasks,
     parse_combat_estimate,
     parse_fog_neighbor_response,
-    parse_pathing_estimate,
     parse_post_move_visibility,
     parse_threat_scan_response,
     parse_units_response,

@@ -377,18 +377,16 @@ class GameState:
     async def attack_unit(self, unit_index: int, target_x: int, target_y: int) -> str:
         if blocked := await self._before_unit_order():
             return blocked
-        estimate = ""
-        try:
-            query = lq.build_combat_estimate_query(unit_index, target_x, target_y)
-            est = lq.parse_combat_estimate(await self.conn.execute_write(query), 0, 0)
-            if est:
-                estimate = narrate_combat_estimate(est) + "\n"
-        except (LuaError, ValueError, IndexError):
-            log.debug("Combat estimate failed", exc_info=True)
-        lua = lq.build_attack_unit(unit_index, target_x, target_y)
-        result = _action_result(await self.conn.execute_write(lua))
+        rows = await self.conn.execute_write(
+            lq.build_attack_unit(unit_index, target_x, target_y)
+        )
+        result = _action_result(rows)
         if result.startswith(("RANGE_ATTACK|", "MELEE_ATTACK|", "AIR_ATTACK|")):
-            return estimate + await check_attack(self.conn, result, target_x, target_y)
+            verified = await check_attack(self.conn, result, target_x, target_y)
+            preview = lq.parse_combat_estimate(rows, 0, 0)
+            if preview:
+                return verified + "\n" + narrate_combat_estimate(preview)
+            return verified
         return result
 
     async def city_attack(self, city_id: int, target_x: int, target_y: int) -> str:

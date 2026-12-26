@@ -132,7 +132,10 @@ def test_read_only_tools_then_close_overview_with_portrait(screen, path, monkeyp
     async def logged(ctx, tool, params, callback, **kwargs):
         return await callback()
 
-    monkeypatch.setattr(server, "_logged", logged)
+    from civ_mcp.tools import diplomacy, turn
+
+    monkeypatch.setattr(diplomacy, "_logged", logged)
+    monkeypatch.setattr(turn, "_logged", logged)
     ctx = SimpleNamespace(
         request_context=SimpleNamespace(lifespan_context=SimpleNamespace(game=game))
     )

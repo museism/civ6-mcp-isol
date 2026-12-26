@@ -13,6 +13,7 @@ from civ_mcp.binding import BindingError
 from civ_mcp.combat import CombatOrigin
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.lua.charges import read_charge
+from civ_mcp.lua.movement import queued_move_query
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +65,9 @@ async def check_move(
     old_x, old_y, observed_id = map(int, origin.groups())
     if unit_id >= 65536 and observed_id != unit_id:
         return order + "|STALE_UNIT: refresh get_units.", None
-    query = lq.build_unit_position_query(observed_id, x, y)
+    stamp = re.search(r"\|frame:(\d+),(\d+)\|from:", order)
+    frame = (int(stamp[1]), int(stamp[2])) if stamp else None
+    query = lq.build_unit_position_query(observed_id, x, y, frame=frame)
 
     def in_progress(lines: list[str]) -> bool:
         point = _position(lines)
@@ -88,6 +91,23 @@ async def check_move(
         )
     result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves}"
     if (point.x, point.y) == (old_x, old_y):
+        if frame:
+            probe = queued_move_query(observed_id, *frame)
+            state = await observe(
+                lambda: conn.execute_write(probe), lambda _: False, delays=()
+            )
+            if state == [f"MOVE_QUEUE|{x},{y}"]:
+                return (
+                    result
+                    + "|ROUTE_QUEUED | Destination confirmed in the game queue. Still at origin. Do not resend or redirect.",
+                    None,
+                )
+            if state == ["MOVE_FRAME_CHANGED"]:
+                return (
+                    result
+                    + "|TURN_CHANGED | No further movement. Check get_game_overview.",
+                    None,
+                )
         hint = next((s.split("|", 2)[-1] for s in lines if s.startswith("DIAG|")), "")
         return (
             result + f"|NO_DISPLACEMENT {hint} | Do not repeat or redirect this move.",

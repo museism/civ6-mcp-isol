@@ -16,12 +16,12 @@ from civ_mcp.end_turn import (
     _world_popup,
     describe_turn_status,
     inspect_turn,
-    panel_guidance,
 )
 from civ_mcp.game_lifecycle import dismiss_popup
 from civ_mcp.lua.congress_ui import CONGRESS_PANELS
 from civ_mcp.lua.popup import NOTICE_POPUPS
 from civ_mcp.settings import simplified_chinese
+from civ_mcp.turn_panels import LEADER_PANELS, panel_guidance
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 # couple of frames for controls to settle, then back off and give control
 # to the caller. The MCP middleware also bounds slow or missing Lua replies.
 _DELAYS = (0.0, 0.5, 1.0, 2.5, 4.0)
-_LEADER = {"DiplomacyActionView", "LeaderScene", "DiplomacyDealView"}
 
 
 async def _leader(gs: GameState, turn: int, name: str) -> tuple[str, bool]:
@@ -135,7 +134,7 @@ async def _recover(gs: GameState, history: list[str]) -> str:
                     return f"{status} | {reading.details} | {message}"
                 attempted.add(key)
                 history.append(message)
-            elif name in _LEADER:
+            elif name in LEADER_PANELS:
                 message, requested = await _leader(gs, ui, name)
                 if not requested:
                     return (

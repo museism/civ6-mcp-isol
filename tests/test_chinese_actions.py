@@ -9,6 +9,7 @@ from lupa import lua51
 from civ_mcp import lua as lq
 from civ_mcp import server
 from civ_mcp.game_state import GameState
+from civ_mcp.tools import government
 
 
 @pytest.mark.parametrize("category,label", [("科技", "制陶术"), ("市政", "法典")])
@@ -18,8 +19,8 @@ def test_research_mcp_dispatches_chinese_categories(monkeypatch, category, label
     async def run(ctx, tool, params, fn):
         return await fn()
 
-    monkeypatch.setattr(server, "_get_game", lambda ctx: game)
-    monkeypatch.setattr(server, "_logged", run)
+    monkeypatch.setattr(government, "_get_game", lambda ctx: game)
+    monkeypatch.setattr(government, "_logged", run)
     asyncio.run(server.set_research(None, label, category))
     handler = game.set_research if category == "科技" else game.set_civic
     handler.assert_awaited_once_with(label)

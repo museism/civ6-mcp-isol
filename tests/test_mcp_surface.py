@@ -363,3 +363,64 @@ def test_every_player_order_respects_turn_ownership_and_new_panels(simulation): 
                 assert engine.lua.eval("mutations==0 and requests==0")
 
     asyncio.run(run())
+
+
+def test_new_diplomacy_is_visible_before_dispatch(simulation, monkeypatch):  # noqa: F811
+    from civ_mcp import lua as lq
+    from civ_mcp.game_state import GameState
+
+    engine, _, thread = simulation
+    choice = lq.DiplomacySession(
+        13, 1, "文明", "领袖", [], buttons="欢迎;拒绝", phase="ACTIVE"
+    )
+    review = AsyncMock(return_value=[choice])
+    move = AsyncMock()
+    answer = AsyncMock()
+    monkeypatch.setattr(GameState, "get_diplomacy_sessions", review)
+    monkeypatch.setattr(GameState, "move_unit", move)
+    monkeypatch.setattr(GameState, "diplomacy_respond", answer)
+
+    async def run():
+        async with Client(server.mcp) as client:
+
+            def invoke(name):
+                return client.call_tool(
+                    name, EXAMPLES[name], meta={"thread_id": thread}
+                )
+
+            assert not (await invoke("get_game_overview")).is_error
+            engine.lua.execute("""
+                function ContextPtr:LookUpControl(path)
+                    if path==overlay then return {IsHidden=function()return false end} end
+                end
+                overlay="/InGame/Diplomacy/DiplomacyActionView"
+            """)
+            overview = (await invoke("get_game_overview")).content[0].text
+            assert (
+                "PANEL|DiplomacyActionView" in overview
+                and "get_pending_diplomacy" in overview
+            )
+            reply = await invoke("unit_action")
+            text = reply.content[0].text
+            assert not reply.is_error and text.startswith("DIPLOMACY_REVIEW"), text
+            assert (
+                "未下令" in text
+                and "欢迎;拒绝" in text
+                and "get_pending_trades" in text
+            )
+            assert "recover_turn" not in text
+            choice.panels_hidden = True
+            blocked = await invoke("unit_action")
+            assert blocked.is_error and "欢迎" not in blocked.content[0].text
+            engine.lua.execute('overlay="/InGame/WorldCrisisPopup"')
+            crisis = (await invoke("get_game_overview")).content[0].text
+            assert "PANEL|WorldCrisisPopup" in crisis and "get_world_congress" in crisis
+            engine.lua.execute('overlay="/InGame/PopupDialog"')
+            unknown = await invoke("unit_action")
+            assert unknown.is_error and "recover_turn" not in unknown.content[0].text
+            assert "PANEL|PopupDialog" in unknown.content[0].text
+            move.assert_not_awaited()
+            answer.assert_not_awaited()
+            assert engine.lua.eval("requests==0")
+
+    asyncio.run(run())

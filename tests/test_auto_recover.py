@@ -272,10 +272,30 @@ class TestEndTurnHang:
     def test_opt_in_restarts_and_retries(self, harness):
         harness.enable()
         (harness.tmp / "0_MCP_0057.Civ6Save").touch()
+        harness.game._game_identity = ("china", 17)
+        harness.game.get_game_identity = AsyncMock(return_value=("china", 17))
         harness.game.end_turn.side_effect = [self.HANG, "Turn 57 -> 58"]
         result = self.end_turn(harness)
         assert harness.calls == [("restart_and_load", "0_MCP_0057")]
         assert result == "Turn 57 -> 58"
+
+    def test_opt_in_never_restarts_without_a_known_game(self, harness):
+        harness.enable()
+        (harness.tmp / "0_MCP_0057.Civ6Save").touch()
+        harness.game.end_turn.return_value = self.HANG
+        assert "Missing game identity" in self.end_turn(harness)
+        assert harness.calls == []
+        harness.game.end_turn.assert_awaited_once()
+
+    def test_opt_in_never_resubmits_in_a_different_game(self, harness):
+        harness.enable()
+        (harness.tmp / "0_MCP_0057.Civ6Save").touch()
+        harness.game._game_identity = ("china", 17)
+        harness.game.get_game_identity = AsyncMock(return_value=("china", 33))
+        harness.game.end_turn.return_value = self.HANG
+        assert "Could not verify" in self.end_turn(harness)
+        assert harness.calls == [("restart_and_load", "0_MCP_0057")]
+        harness.game.end_turn.assert_awaited_once()
 
     def test_opt_in_without_the_save_is_unchanged(self, harness):
         harness.enable()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from civ_mcp.lua._helpers import (
     _LUA_RES_VISIBLE,
     HEX_DIRECTIONS,
@@ -18,16 +20,20 @@ from civ_mcp.lua.models import (
     BuilderInfo,
     BuilderTask,
     CombatEstimate,
-    PathingEstimate,
     ThreatInfo,
     UnitInfo,
 )
+from civ_mcp.lua.movement import QUEUED_DESTINATION
 from civ_mcp.lua.popup import TURN_POPUP_PROBE
+from civ_mcp.lua.unit_combat import ATTACK_TARGETS
 
 
 def build_units_query() -> str:
     """InGame context: lists all units with upgrade and builder improvement info."""
-    return """
+    return (
+        ATTACK_TARGETS
+        + QUEUED_DESTINATION
+        + """
 local id = Game.GetLocalPlayer()
 -- Auto-exploration does not go through move_unit. Recheck visible villages
 -- even for units with no remaining moves. Cache only within this query.
@@ -104,37 +110,30 @@ for i, u in Players[id]:GetUnits():Members() do
                 if row.Index == rIdx then relName = row.ReligionType; break end
             end
         end
-        -- Scan for attackable enemies if unit has moves
+        -- Preview the same operation and primary defender the order will use.
         local targets = ""
-        if u:GetMovesRemaining() > 0 and (cs > 0 or rs > 0) then
-            local rng = (rs > 0) and (entry and entry.Range or 1) or 1
-            local tgtList = {}
-            for dy = -rng, rng do
-                for dx = -rng, rng do
-                    local tile = Map.GetPlot(x + dx, y + dy)
-                    local tx, ty = tile and tile:GetX(), tile and tile:GetY()
-                    local d = tile and Map.GetPlotDistance(x, y, tx, ty)
-                    if d and d >= 1 and d <= rng and vis and vis:IsVisible(tx,ty) then
-                        local plotUnits = Map.GetUnitsAt(tx, ty)
-                        if plotUnits then
-                            for other in plotUnits:Units() do
-                                local otherOwner = other:GetOwner()
-                                if otherOwner ~= id and (otherOwner == 63 or Players[id]:GetDiplomacy():IsAtWarWith(otherOwner)) then
-                                    -- LOS check for ranged units (d>1): verify the
-                                    -- game engine agrees we can actually fire there.
-                                    -- Melee (d==1) doesn't need LOS.
-                                    local losOK = true
-                                    if rs > 0 and d > 1 then
-                                        local lp = {}
-                                        lp[UnitOperationTypes.PARAM_X] = tx
-                                        lp[UnitOperationTypes.PARAM_Y] = ty
-                                        losOK = UnitManager.CanStartOperation(u, UnitOperationTypes.RANGE_ATTACK, nil, lp)
-                                    end
-                                    if losOK then
-                                        local eInfo = GameInfo.Units[other:GetType()]
-                                        local eName = eInfo and eInfo.UnitType or "UNKNOWN"
-                                        local eHP = other:GetMaxDamage() - other:GetDamage()
-                                        table.insert(tgtList, eName .. "@" .. tx .. "," .. ty .. "(" .. eHP .. "hp)")
+        if vis and u:GetMovesRemaining()>0 and entry and (cs>0 or rs>0 or
+            (entry.Bombard or 0)>0 or (entry.BombardCombat or 0)>0) then
+            local rng=math.max(1,entry.Range or 1)
+            local seen,tgtList={},{}
+            local valid,reachable=pcall(nativeTargets,u)
+            if valid then
+                for dy=-rng,rng do
+                    for dx=-rng,rng do
+                        local tile=Map.GetPlot(x+dx,y+dy)
+                        if tile and not seen[tile:GetIndex()] and vis:IsVisible(tile:GetIndex()) then
+                            seen[tile:GetIndex()]=true
+                            local tx,ty=tile:GetX(),tile:GetY()
+                            local d=Map.GetPlotDistance(x,y,tx,ty)
+                            if d>=1 and d<=rng then
+                                local other=defenderAt(id,tile)
+                                if other then
+                                    local ok,mode=pcall(attackMode,u,tile,reachable)
+                                    if ok and mode then
+                                        local info=GameInfo.Units[other:GetType()]
+                                        local name=info and info.UnitType or "UNKNOWN"
+                                        local hp=other:GetMaxDamage()-other:GetDamage()
+                                        table.insert(tgtList,name.."@"..tx..","..ty.."("..hp.."hp)")
                                     end
                                 end
                             end
@@ -142,7 +141,7 @@ for i, u in Players[id]:GetUnits():Members() do
                     end
                 end
             end
-            if #tgtList > 0 then targets = table.concat(tgtList, ";") end
+            targets=table.concat(tgtList,";")
         end
         -- Use the same choices the game actually enables, including free promotions.
         local promo, ready = "0", ""
@@ -224,7 +223,7 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #meList > 0 then validImps = table.concat(meList, ";") end
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready)
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or ""))
     end
 end
 if Game.GetCurrentGameTurn then
@@ -232,539 +231,39 @@ if Game.GetCurrentGameTurn then
 end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
-
-
-# WorldInput uses GetMoveToPathEx. Reading a path must never issue a
-# movement, finish a unit's moves, or silently redirect it to a waypoint.
-_MOVE_PATH = """
-local function movePath(unit,goal)
-    local dest=goal:GetIndex()
-    if UnitManager.GetMoveToPathEx then
-        local ok,data=pcall(UnitManager.GetMoveToPathEx,unit,dest)
-        if ok and type(data)=="table" and type(data.plots)=="table" then
-            return data.plots,data.turns
-        end
-    end
-    if UnitManager.GetMoveToPath then
-        local ok,path=pcall(UnitManager.GetMoveToPath,unit,dest)
-        if ok and type(path)=="table" then return path,nil end
-    end
-end
-"""
-
-
-def build_move_unit(unit_index: int, target_x: int, target_y: int) -> str:
-    return f"""
-{_lua_get_unit(unit_index)}
-local fromX, fromY, uid = unit:GetX(), unit:GetY(), unit:GetID()
-if fromX == {target_x} and fromY == {target_y} then
-    {_bail(f"OK:ALREADY_AT|{target_x},{target_y}|now_at:{target_x},{target_y}")}
-end
-if not Map.GetPlot({target_x}, {target_y}) then {_bail("ERR:INVALID_TARGET|Outside the map.")} end
-if unit:GetMovesRemaining() <= 0 then
-    {_bail("ERR:NO_MOVES|Unit has no movement points remaining. Wait until next turn.")}
-end
-if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true) then
-    {_bail("ERR:CANNOT_MOVE|Unit cannot move (invalid state)")}
-end
--- Pre-check: stacking conflict at target tile
-local unitInfo = GameInfo.Units[unit:GetType()]
-local formation = unitInfo and unitInfo.FormationClass
-local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
-    for other in tgtUnits:Units() do
-        if other:GetOwner() == me then
-            local otherInfo = GameInfo.Units[other:GetType()]
-            if formation and otherInfo and formation==otherInfo.FormationClass then
-                local otherName = otherInfo and otherInfo.UnitType or "unit"
-                {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
-            end
-        end
-    end
-end
-local params = {{}}
-params[UnitOperationTypes.PARAM_X] = {target_x}
-params[UnitOperationTypes.PARAM_Y] = {target_y}
--- Add ATTACK modifier if hostile unit on target tile (needed for civilian capture)
-local hasHostile = false
-if tgtUnits then
-    for other in tgtUnits:Units() do
-        local owner = other:GetOwner()
-        if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner)) then
-            hasHostile = true
-        end
-    end
-end
-{_MOVE_PATH}
-if hasHostile then
-    params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
-else
-    local dest=Map.GetPlot({target_x},{target_y})
-    local ok,path,turns=pcall(movePath,unit,dest)
-    if ok and path then
-        if #path==0 or path[#path]~=dest:GetIndex() then
-            {_bail("ERR:NO_PATH|No native route to this destination. No movement requested.")}
-        end
-        if #path>1 and type(turns)=="table" and turns[2] and turns[2]>1
-            and Map.GetPlot(fromX,fromY):GetIndex()==path[1] then
-            {_bail("ERR:NO_STEP_THIS_TURN|The native route starts on a later turn. No movement requested.")}
-        end
-    end
-end
-if UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params) == false then
-    {_bail("ERR:MOVE_REJECTED|The game rejected this move. Check get_units.")}
-end
-local tag = hasHostile and "OK:CAPTURE_MOVE|" or "OK:MOVING_TO|"
-print(tag .. {target_x} .. "," .. {target_y} .. "|from:" .. fromX .. "," .. fromY .. "|unit:" .. uid)
-print("{SENTINEL}")
-"""
-
-
-def build_unit_position_query(
-    unit_index: int,
-    move_target_x: int | None = None,
-    move_target_y: int | None = None,
-) -> str:
-    """GameCore: read a unit's current position.
-
-    When *move_target_x/y* are provided, also diagnoses why a blocked move
-    failed (water, mountain, foreign border) so the caller doesn't need a
-    second round-trip.
-    """
-    diag_block = ""
-    if move_target_x is not None and move_target_y is not None:
-        diag_block = f"""
--- Diagnose blocked move target
-pcall(function()
-    local plot = Map.GetPlot({move_target_x}, {move_target_y})
-    if not plot then print("DIAG|UNKNOWN|tile does not exist"); return end
-    local vis=PlayersVisibility and PlayersVisibility[me]
-    if not vis or not vis:IsRevealed(plot:GetIndex()) then
-        print("DIAG|UNKNOWN|destination not revealed");return
-    end
-    -- Location alone cannot establish the cause of a failed move.
-    -- Missionaries, for example, can enter foreign lands without a treaty.
-    local terrain=plot:IsMountain() and "mountain" or plot:IsWater() and "water" or "land"
-    local owner=plot:GetOwner()
-    local info=GameInfo.Units[unit:GetType()]
-    local kind=info and info.UnitType or "unit"
-    print("DIAG|TARGET|"..kind.." target="..terrain.." owner="..tostring(owner)..". Path restriction not established.")
-end)
-"""
-    return f"""
-{_lua_get_unit_gamecore(unit_index)}
-print("POS|" .. unit:GetX() .. "|" .. unit:GetY() .. "|" .. unit:GetMovesRemaining())
-{diag_block}print("{SENTINEL}")
-"""
-
-
-def build_attack_unit(unit_index: int, target_x: int, target_y: int) -> str:
-    return f"""
-{_lua_get_unit(unit_index)}
-local ux, uy = unit:GetX(), unit:GetY()
-local dist = Map.GetPlotDistance(ux, uy, {target_x}, {target_y})
--- Find hostile unit on target tile (prefer military over civilian)
-local enemy = nil
-local enemyName = "unknown"
-local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
-    local fallback = nil
-    local fallbackName = "unknown"
-    for other in tgtUnits:Units() do
-        if other:GetOwner() ~= me then
-            local eInfo = GameInfo.Units[other:GetType()]
-            local eName = eInfo and eInfo.UnitType or "UNKNOWN"
-            local eCombat = eInfo and eInfo.Combat or 0
-            if eCombat > 0 then
-                enemy = other
-                enemyName = eName
-                break
-            elseif fallback == nil then
-                fallback = other
-                fallbackName = eName
-            end
-        end
-    end
-    if enemy == nil and fallback then enemy = fallback; enemyName = fallbackName end
-end
-if enemy == nil then
-    {_bail(f"ERR:NO_ENEMY|No hostile unit at ({target_x},{target_y})")}
-end
--- Check diplomatic status — can only attack units you're at war with (barbarians always attackable)
-local enemyOwner = enemy:GetOwner()
-if enemyOwner ~= 63 then
-    local pDiplo = Players[me]:GetDiplomacy()
-    if not pDiplo:IsAtWarWith(enemyOwner) then
-        local ownerCfg = PlayerConfigurations[enemyOwner]
-        local ownerName = ownerCfg and Locale.Lookup(ownerCfg:GetCivilizationDescription()) or ("player " .. enemyOwner)
-        {_bail_lua('"ERR:NOT_AT_WAR|Cannot attack " .. enemyName .. " — you are at peace with " .. ownerName .. ". Declare war first or target a different unit."')}
-    end
-end
-local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
-local enemyMaxHP = enemy:GetMaxDamage()
-local targetKey = "|defender:" .. enemyOwner .. "," .. enemy:GetID()
--- A defeated unit can leave no HP on the target tile. Capture our own
--- attack allowance before dispatch as an independent, turn-scoped signal.
-pcall(function()
-    local n=unit:GetAttacksRemaining()
-    if type(n)=="number" and n>0 then
-        local start="|source:"..ux..","..uy..","..(unit:GetMaxDamage()-unit:GetDamage())..","..unit:GetMovesRemaining()
-        targetKey=start.."|attacker:"..Game.GetCurrentGameTurn()..","..me..","..unit:GetID()..","..n..targetKey
-    end
-end)
-local myHP = unit:GetMaxDamage() - unit:GetDamage()
-local params = {{}}
-params[UnitOperationTypes.PARAM_X] = {target_x}
-params[UnitOperationTypes.PARAM_Y] = {target_y}
--- Determine attack type
-local unitInfo = GameInfo.Units[unit:GetType()]
-local isRanged = UnitManager.CanStartOperation(unit, UnitOperationTypes.RANGE_ATTACK, nil, true)
-local isAir = (not isRanged) and UnitManager.CanStartOperation(unit, UnitOperationTypes.AIR_ATTACK, nil, params)
-if isRanged then
-    if unit:GetMovesRemaining() <= 0 then
-        {_bail("ERR:NO_MOVES|Unit has no movement points for ranged attack. Ranged attacks require movement. Move and attack on separate turns, or attack before moving.")}
-    end
-    local rng = unitInfo and unitInfo.Range or 1
-    if dist > rng then
-        {_bail_lua('"ERR:OUT_OF_RANGE|Target at distance " .. dist .. " but range is " .. rng .. ". Move closer first."')}
-    end
-    -- LOS check: CanStartOperation with target params is authoritative;
-    -- GetOperationTargets returns empty for some valid targets (naval units, etc.)
-    local losParams = {{}}
-    losParams[UnitOperationTypes.PARAM_X] = {target_x}
-    losParams[UnitOperationTypes.PARAM_Y] = {target_y}
-    local canRanged = UnitManager.CanStartOperation(unit, UnitOperationTypes.RANGE_ATTACK, nil, losParams)
-    if canRanged then
-        if UnitManager.RequestOperation(unit, UnitOperationTypes.RANGE_ATTACK, params) == false then
-            {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
-        end
-        print("OK:RANGE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. targetKey)
-        print("{SENTINEL}"); return
-    elseif dist <= 1 then
-        -- Ranged failed at melee range: fall through to melee attack below
-        isRanged = false
-    else
-        {_bail_lua(f'"ERR:NO_LOS|Cannot ranged-attack target at ({target_x},{target_y}) from (" .. ux .. "," .. uy .. "). LOS blocked or unit already attacked this turn."')}
-    end
-end
-if isAir then
-    -- Air units (jet bombers, jet fighters, bombers, fighters): use AIR_ATTACK operation.
-    -- Combat resolves asynchronously in the UI so post-combat HP reads may be stale.
-    local rng = unitInfo and unitInfo.Range or 1
-    if dist > rng then
-        {_bail_lua('"ERR:OUT_OF_RANGE|Target at distance " .. dist .. " but air range is " .. rng .. ". Rebase closer first."')}
-    end
-    if UnitManager.RequestOperation(unit, UnitOperationTypes.AIR_ATTACK, params) == false then
-        {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
-    end
-    print("OK:AIR_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|bomber HP:" .. myHP .. "|range:" .. rng .. " dist:" .. dist .. targetKey)
-else
-    -- Melee: let CanStartOperation be the authority on adjacency/validity.
-    -- Map.GetPlotDistance can misreport distance on offset hex grids, so we
-    -- do not use it as a gate here — only as a diagnostic in the error message.
-    local myCS = unitInfo and unitInfo.Combat or 0
-    -- Movement check: melee attack requires movement points (ranged does not)
-    if unit:GetMovesRemaining() <= 0 then
-        {_bail("ERR:NO_MOVES|Unit has no movement points for melee attack. Melee requires movement to close distance. Wait until next turn.")}
-    end
-    -- ZOC check: if unit entered enemy ZOC this turn, it cannot attack until next turn.
-    -- CanStartOperation returns true but RequestOperation silently queues for next turn.
-    if unit:HasMovedIntoZOC() then
-        {_bail_lua('"ERR:ZOC|Unit entered Zone of Control this turn — cannot attack until next turn. End turn and attack from current position next turn."')}
-    end
-    params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
-    if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params) then
-        {_bail_lua('"ERR:ATTACK_BLOCKED|Cannot attack " .. enemyName .. " at ({target_x},{target_y}) (map dist=" .. dist .. "). Unit not adjacent or blocked by popup/diplomacy."')}
-    end
-    if UnitManager.RequestOperation(unit, UnitOperationTypes.MOVE_TO, params) == false then
-        {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
-    end
-    -- Either unit may already be invalid and animations may still be in
-    -- progress. Only use the values captured before dispatch in this frame.
-    print("OK:MELEE_ATTACK|target:" .. enemyName .. " at ({target_x},{target_y})|pre_hp:" .. enemyHP .. "/" .. enemyMaxHP .. "|your pre_hp:" .. myHP .. " CS:" .. myCS .. targetKey)
-end
-print("{SENTINEL}")
-"""
-
-
-def build_attack_followup_query(
-    target_x: int, target_y: int, *, attacker: tuple[int, int, int] | None = None
-) -> str:
-    """InGame context: get actual HP of units at target tile after combat.
-
-    Also checks for city defenses (walls/garrison) at the target — when
-    attacking a walled city, damage goes to walls first so the garrison
-    unit's HP stays unchanged even though the attack succeeded.
-
-    Runs in InGame context because enemy city district APIs
-    (GetDistricts, GetMaxDamage) are not available in GameCore.
-    """
-    probe = ""
-    if attacker:
-        turn, owner, uid = (lua_int(v) for v in attacker)
-        probe = f"""
-if Game.GetCurrentGameTurn()~={turn} or me~={owner} then {_bail("COMBAT_CHANGED")} end
-pcall(function()
-    local attacker=UnitManager.GetUnit(me,{uid % 65536})
-    if attacker and attacker:GetID()=={uid} then
-        local left=attacker:GetAttacksRemaining()
-        if type(left)=="number" and left>=0 then
-            print("ATTACKS_LEFT|"..Game.GetCurrentGameTurn().."|"..me.."|"..attacker:GetID().."|"..left)
-        end
-    end
-end)
-"""
-    return f"""
-local me = Game.GetLocalPlayer()
-{probe}
-local plot = Map.GetPlot({target_x}, {target_y})
-local vis = PlayersVisibility and PlayersVisibility[me]
-if not plot or not vis or vis:IsVisible(plot:GetIndex()) ~= true then
-    {_bail("UNSEEN")}
-end
--- Inspect just the visible target tile, not every army and city on the map.
-local occupants = Map.GetUnitsAt({target_x}, {target_y})
-local found = false
-if occupants then
-    for u in occupants:Units() do
-        local hp = u:GetMaxDamage() - u:GetDamage()
-        local entry = GameInfo.Units[u:GetType()]
-        local name = entry and entry.UnitType or "UNKNOWN"
-        print("UNIT|" .. name .. "|" .. hp .. "/" .. u:GetMaxDamage() .. "|owner:" .. u:GetOwner() .. "|id:" .. u:GetID())
-        found = true
-    end
-end
-if not found then print("EMPTY") end
-pcall(function()
-    local city = CityManager.GetCityAt({target_x}, {target_y})
-    if not city then return end
-    local cc = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
-    for _, district in city:GetDistricts():Members() do
-        if district:GetType() == cc then
-            local function health(kind)
-                local max = district:GetMaxDamage(kind) or 0
-                return tostring(max - (district:GetDamage(kind) or 0)) .. "/" .. max
-            end
-            print("CITY_DEF|wall:" .. health(DefenseTypes.DISTRICT_OUTER) .. "|garrison:" .. health(DefenseTypes.DISTRICT_GARRISON))
-            break
-        end
-    end
-end)
-print("{SENTINEL}")
-"""
-
-
-def parse_blocked_diagnostic(lines: list[str]) -> str:
-    """Extract human-readable block reason from diagnostic Lua output."""
-    for line in lines:
-        if line.startswith("DIAG|"):
-            parts = line.split("|", 2)
-            if len(parts) >= 3:
-                return parts[2]
-    return "unit did not move — impassable terrain, border, or no path"
-
-
-def build_combat_estimate_query(unit_index: int, target_x: int, target_y: int) -> str:
-    """InGame context: gather combat stats for damage estimation (no attack executed).
-
-    Includes: base CS, promotions, fortification, terrain (hills, forest/jungle),
-    river crossing, flanking bonus, and support bonus.
-    """
-    return f"""
-{_lua_get_unit(unit_index)}
-local ux, uy = unit:GetX(), unit:GetY()
-local dist = Map.GetPlotDistance(ux, uy, {target_x}, {target_y})
-local unitInfo = GameInfo.Units[unit:GetType()]
-local attType = unitInfo and unitInfo.UnitType or "UNKNOWN"
-local attCS = unitInfo and unitInfo.Combat or 0
-local attRS = unitInfo and unitInfo.RangedCombat or 0
-local isRanged = attRS > 0 and dist > 1
-local effAttCS = isRanged and attRS or attCS
--- Find defender
-local enemy = nil
-local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
-    for other in tgtUnits:Units() do
-        if other:GetOwner() ~= me then
-            local eInfo = GameInfo.Units[other:GetType()]
-            local eCombat = eInfo and eInfo.Combat or 0
-            if eCombat > 0 or enemy == nil then enemy = other end
-            if eCombat > 0 then break end
-        end
-    end
-end
-if enemy == nil then {_bail(f"ERR:NO_ENEMY|No hostile unit at ({target_x},{target_y})")} end
--- Check diplomatic status — estimates for units at peace are misleading
-local enemyOwner = enemy:GetOwner()
-if enemyOwner ~= 63 then
-    local pDiplo = Players[me]:GetDiplomacy()
-    if not pDiplo:IsAtWarWith(enemyOwner) then
-        local ownerCfg = PlayerConfigurations[enemyOwner]
-        local ownerName = ownerCfg and Locale.Lookup(ownerCfg:GetCivilizationDescription()) or ("player " .. enemyOwner)
-        local eInfo2 = GameInfo.Units[enemy:GetType()]
-        local eName = eInfo2 and eInfo2.UnitType or "UNKNOWN"
-        {_bail_lua('"ERR:NOT_AT_WAR|Cannot attack " .. eName .. " — you are at peace with " .. ownerName .. ". Declare war first."')}
-    end
-end
-local eInfo = GameInfo.Units[enemy:GetType()]
-local defType = eInfo and eInfo.UnitType or "UNKNOWN"
-local defCS = eInfo and eInfo.Combat or 0
-local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
-local myHP = unit:GetMaxDamage() - unit:GetDamage()
--- Build promotion -> CS bonus lookup table
-local promoBonuses = {{}}
-pcall(function()
-    for pm in GameInfo.UnitPromotionModifiers() do
-        local mod = GameInfo.Modifiers[pm.ModifierId]
-        if mod and mod.ModifierType == "MODIFIER_UNIT_ADJUST_COMBAT_STRENGTH" then
-            for arg in GameInfo.ModifierArguments() do
-                if arg.ModifierId == pm.ModifierId and arg.Name == "Amount" then
-                    local val = tonumber(arg.Value) or 0
-                    if val ~= 0 then
-                        if not promoBonuses[pm.UnitPromotionType] then
-                            promoBonuses[pm.UnitPromotionType] = {{}}
-                        end
-                        table.insert(promoBonuses[pm.UnitPromotionType], {{
-                            amount = val,
-                            name = pm.ModifierId
-                        }})
-                    end
-                end
-            end
-        end
-    end
-end)
--- Sum promotion bonuses for a unit
-local function getPromoBonuses(u)
-    local total = 0
-    local parts = {{}}
-    local exp = u:GetExperience()
-    for promoType, infos in pairs(promoBonuses) do
-        local promoRow = GameInfo.UnitPromotions[promoType]
-        if promoRow then
-            local ok, has = pcall(function() return exp:HasPromotion(promoRow.Index) end)
-            if ok and has then
-                for _, info in ipairs(infos) do
-                    total = total + info.amount
-                    local short = info.name:gsub("MODIFIER_", "")
-                    table.insert(parts, short .. " " .. (info.amount > 0 and "+" or "") .. info.amount)
-                end
-            end
-        end
-    end
-    return total, parts
-end
--- Gather modifiers
-local mods = {{}}
-local defModTotal = 0
-local attModTotal = 0
--- Attacker promotion bonuses
-local attPromoBonus, attPromoMods = getPromoBonuses(unit)
-if attPromoBonus ~= 0 then
-    attModTotal = attModTotal + attPromoBonus
-    for _, m in ipairs(attPromoMods) do table.insert(mods, "att " .. m) end
-end
--- Defender promotion bonuses
-local defPromoBonus, defPromoMods = getPromoBonuses(enemy)
-if defPromoBonus ~= 0 then
-    defModTotal = defModTotal + defPromoBonus
-    for _, m in ipairs(defPromoMods) do table.insert(mods, "def " .. m) end
-end
--- Defender fortified?
-local ok1, ft = pcall(function() return enemy:GetFortifyTurns() end)
-if ok1 and ft and ft > 0 then
-    local bonus = math.min(ft * 3, 6)
-    table.insert(mods, "fortified +" .. bonus)
-    defModTotal = defModTotal + bonus
-end
--- Defender on hills?
-local tgtPlot = Map.GetPlot({target_x}, {target_y})
-if tgtPlot and tgtPlot:IsHills() then
-    table.insert(mods, "hills +3")
-    defModTotal = defModTotal + 3
-end
--- Forest/jungle defense bonus
-if tgtPlot then
-    local feat = tgtPlot:GetFeatureType()
-    if feat >= 0 then
-        local fInfo = GameInfo.Features[feat]
-        if fInfo and (fInfo.FeatureType == "FEATURE_FOREST" or fInfo.FeatureType == "FEATURE_JUNGLE") then
-            table.insert(mods, fInfo.FeatureType:gsub("FEATURE_",""):lower() .. " +3")
-            defModTotal = defModTotal + 3
-        end
-    end
-end
--- River crossing penalty (attacker crosses river for melee)
-if not isRanged and tgtPlot then
-    local attPlot = Map.GetPlot(ux, uy)
-    if attPlot and tgtPlot:IsRiverCrossingToPlot(attPlot) then
-        table.insert(mods, "river -2")
-        attModTotal = attModTotal - 2
-    end
-end
--- Flanking: count our units adjacent to defender (excluding attacker)
-local flankBonus = 0
-if not isRanged then
-    local enemyOwner = enemy:GetOwner()
-    for dy = -1, 1 do for dx = -1, 1 do
-        if dx ~= 0 or dy ~= 0 then
-            local fx, fy = {target_x} + dx, {target_y} + dy
-            if not (fx == ux and fy == uy) then
-                local adjUnits = Map.GetUnitsAt(fx, fy)
-                if adjUnits then
-                    for adjU in adjUnits:Units() do
-                        if adjU:GetOwner() == me then
-                            local adjInfo = GameInfo.Units[adjU:GetType()]
-                            if adjInfo and (adjInfo.Combat or 0) > 0 then
-                                flankBonus = flankBonus + 2
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end end
-    if flankBonus > 0 then
-        table.insert(mods, "flank +" .. flankBonus)
-        attModTotal = attModTotal + flankBonus
-    end
-end
--- Support: count defender's adjacent friendlies
-local supportBonus = 0
-if not isRanged then
-    local enemyOwner = enemy:GetOwner()
-    for dy = -1, 1 do for dx = -1, 1 do
-        if dx ~= 0 or dy ~= 0 then
-            local sx, sy = {target_x} + dx, {target_y} + dy
-            local adjUnits = Map.GetUnitsAt(sx, sy)
-            if adjUnits then
-                for adjU in adjUnits:Units() do
-                    if adjU:GetOwner() == enemyOwner and adjU ~= enemy then
-                        local adjInfo = GameInfo.Units[adjU:GetType()]
-                        if adjInfo and (adjInfo.Combat or 0) > 0 then
-                            supportBonus = supportBonus + 2
-                        end
-                    end
-                end
-            end
-        end
-    end end
-    if supportBonus > 0 then
-        table.insert(mods, "support +" .. supportBonus)
-        defModTotal = defModTotal + supportBonus
-    end
-end
-local effDefCS = defCS + defModTotal
-effAttCS = effAttCS + attModTotal
-print("ESTIMATE|" .. attType .. "|" .. defType .. "|" .. effAttCS .. "|" .. effDefCS .. "|" .. (isRanged and "1" or "0") .. "|" .. table.concat(mods, ";") .. "|" .. myHP .. "|" .. enemyHP)
-print("{SENTINEL}")
-"""
+    )
 
 
 def parse_combat_estimate(
     lines: list[str], att_cs: int, def_cs: int
 ) -> CombatEstimate | None:
-    """Parse ESTIMATE line and compute damage using Civ 6 formula."""
+    """Parse a native preview or an older server's estimate."""
+    native = [row for row in lines if row.startswith("PREVIEW|")]
+    if native:
+        if len(native) != 1:
+            return None
+        p = native[0].split("|")
+        if len(p) != 10 or p[5] not in {"MELEE_ATTACK", "RANGE_ATTACK", "AIR_ATTACK"}:
+            return None
+        try:
+            att, defense, ahp, dhp, aloss, dloss = map(int, (p[3], p[4], *p[6:]))
+        except ValueError:
+            return None
+        if min(att, defense, ahp, dhp, aloss, dloss) < 0 or aloss > ahp or dloss > dhp:
+            return None
+        return CombatEstimate(
+            attacker_type=p[1],
+            defender_type=p[2],
+            attacker_cs=att,
+            defender_cs=defense,
+            is_ranged=p[5] != "MELEE_ATTACK",
+            modifiers=[],
+            est_damage_to_defender=dloss,
+            est_damage_to_attacker=aloss,
+            defender_hp=dhp,
+            attacker_hp=ahp,
+            native_mode=p[5].removesuffix("_ATTACK").title(),
+        )
     for line in lines:
         if line.startswith("ESTIMATE|"):
             p = line.split("|")
@@ -796,8 +295,8 @@ def parse_combat_estimate(
                 defender_cs=eff_def,
                 is_ranged=is_ranged,
                 modifiers=mods,
-                est_damage_to_defender=int(round(dmg_to_def)),
-                est_damage_to_attacker=int(round(dmg_to_att)),
+                est_damage_to_defender=min(enemy_hp, round(dmg_to_def)),
+                est_damage_to_attacker=min(my_hp, round(dmg_to_att)),
                 defender_hp=enemy_hp,
                 attacker_hp=my_hp,
             )
@@ -1521,6 +1020,9 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 valid_improvements=valid_imps,
                 religion=religion,
                 nearby_goody_huts=nearby_goody_huts,
+                queued_destination=parts[19]
+                if len(parts) > 19 and re.fullmatch(r"\d+,\d+", parts[19])
+                else None,
                 ready_to_move={"true": True, "false": False}.get(parts[18])
                 if len(parts) > 18
                 else None,
@@ -1670,83 +1172,6 @@ def diff_threats(
 
     new_threats = [t for i, t in enumerate(after) if i not in after_matched]
     return disappeared, new_threats, moved
-
-
-def build_pathing_estimate_query(unit_index: int, target_x: int, target_y: int) -> str:
-    """InGame context: estimate turns for a unit to reach a destination.
-
-    Uses UnitManager.GetMoveToPath for the full path and
-    UnitManager.GetReachableMovement for this-turn reachable tiles.
-    """
-    return f"""
-{_lua_get_unit(unit_index)}
--- Guard: GetMoveToPath returns degenerate paths for units with 0 moves
-if unit:GetMovesRemaining() <= 0 then
-    print("PATH|-2|0|0")
-    print("WAYPOINTS|")
-    print("{SENTINEL}")
-    return
-end
-local targetPlot = Map.GetPlot({target_x}, {target_y})
-if not targetPlot then {_bail(f"ERR:INVALID_TARGET|Target ({target_x},{target_y}) is out of bounds")} end
-local path = UnitManager.GetMoveToPath(unit, targetPlot:GetIndex())
-if not path or #path == 0 then
-    print("PATH|-1|0|0")
-    print("WAYPOINTS|")
-    print("{SENTINEL}")
-    return
-end
--- Validate path reaches destination (GetMoveToPath returns garbage for unreachable targets)
-local lastPlot = Map.GetPlotByIndex(path[#path])
-if lastPlot:GetX() ~= {target_x} or lastPlot:GetY() ~= {target_y} then
-    print("PATH|-1|" .. #path .. "|0")
-    print("WAYPOINTS|")
-    print("{SENTINEL}")
-    return
-end
-local reach = UnitManager.GetReachableMovement(unit)
-local reachSet = {{}}
-if reach then
-    for _, pIdx in ipairs(reach) do reachSet[pIdx] = true end
-end
--- Count how many path tiles are reachable this turn
-local reachCount = 0
-for _, pIdx in ipairs(path) do
-    if reachSet[pIdx] then reachCount = reachCount + 1 end
-end
-local totalTiles = #path
-local tilesPerTurn = math.max(reachCount, 1)
-local turnsNeeded
-if reachCount >= totalTiles then
-    turnsNeeded = 0
-else
-    turnsNeeded = math.ceil((totalTiles - reachCount) / tilesPerTurn)
-end
-print("PATH|" .. turnsNeeded .. "|" .. totalTiles .. "|" .. reachCount)
--- Emit waypoints for context (first tile, last reachable, destination)
-local waypoints = {{}}
-for i, pIdx in ipairs(path) do
-    local plot = Map.GetPlotByIndex(pIdx)
-    waypoints[#waypoints + 1] = "(" .. plot:GetX() .. "," .. plot:GetY() .. ")"
-end
-print("WAYPOINTS|" .. table.concat(waypoints, ";"))
-print("{SENTINEL}")
-"""
-
-
-def parse_pathing_estimate(lines: list[str]) -> PathingEstimate:
-    """Parse PATH| and WAYPOINTS| output."""
-    est = PathingEstimate(turns=0, total_tiles=0, reachable_this_turn=0, waypoints=[])
-    for line in lines:
-        if line.startswith("PATH|"):
-            parts = line.split("|")
-            if len(parts) >= 4:
-                est.turns = int(parts[1])
-                est.total_tiles = int(parts[2])
-                est.reachable_this_turn = int(parts[3])
-        elif line.startswith("WAYPOINTS|"):
-            est.waypoints = line.split("|", 1)[1].split(";")
-    return est
 
 
 # ── Post-move visibility ────────────────────────────────────────────────

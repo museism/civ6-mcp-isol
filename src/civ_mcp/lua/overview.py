@@ -19,12 +19,12 @@ from civ_mcp.lua.models import (
     RivalSnapshot,
     ScoreEntry,
 )
-from civ_mcp.lua.popup import POPUP_VISIBILITY
+from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
 
 
 def build_overview_query() -> str:
     return (
-        POPUP_VISIBILITY
+        TURN_POPUP_PROBE
         + """
 local id = Game.GetLocalPlayer()
 local p = Players[id]
@@ -187,10 +187,12 @@ end
 if #vEnabled < #vtypes then
     print("VENABLED|" .. table.concat(vEnabled, ","))
 end
-local okPopup, visible = pcall(naturalWonderVisible)
-if okPopup and visible then print("NATURAL_WONDER_VISIBLE") end
-local okDisaster, disaster = pcall(naturalDisasterVisible)
-if okDisaster and disaster then print("NATURAL_DISASTER_VISIBLE") end
+local okPopup, visible = pcall(turnPopup)
+if okPopup and visible then
+    if visible=="NATURAL_WONDER" then print("NATURAL_WONDER_VISIBLE")
+    elseif visible=="PANEL|NaturalDisasterPopup" then print("NATURAL_DISASTER_VISIBLE")
+    else print(visible) end
+end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
     )
@@ -524,6 +526,14 @@ def parse_overview_response(lines: list[str]) -> GameOverview:
         turn=int(parts[0]),
         natural_wonder_visible="NATURAL_WONDER_VISIBLE" in lines,
         natural_disaster_visible="NATURAL_DISASTER_VISIBLE" in lines,
+        visible_panel=next(
+            (
+                name
+                for name in (*PROTECTED_POPUPS, *NOTICE_POPUPS)
+                if "PANEL|" + name in lines
+            ),
+            None,
+        ),
         player_id=int(parts[1]),
         civ_name=parts[2],
         leader_name=parts[3],

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from civ_mcp.lua._helpers import SENTINEL
 from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, TURN_POPUP_PROBE
 from civ_mcp.settings import simplified_chinese
+from civ_mcp.turn_panels import panel_guidance
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -61,6 +62,20 @@ class OrderPaused(RuntimeError):
     """Control is uncertain or belongs to a different turn."""
 
 
+class PanelBeforeOrder(OrderPaused):
+    """A screen preempted a command before it reached a handler."""
+
+    def __init__(self, status: str, turn: int):
+        self.status = status
+        self.turn = turn
+        hint = (
+            "未下令，勿重发。"
+            if simplified_chinese()
+            else "No order submitted. Do not resend."
+        )
+        super().__init__(f"ORDER_PAUSED | {status} | {hint} {panel_guidance(status)}")
+
+
 @dataclass
 class OrderWindow:
     turn: int
@@ -94,7 +109,7 @@ local function check()
     local p = Players[me]
     if not p or not ContextPtr or not UI then return end
     local panel = turnPopup()
-    if panel then return panel end
+    if panel then return panel .. "|" .. turn .. "|" .. me end
     if p:IsTurnActive() ~= true or UI.HasSentTurnComplete() ~= false
         or (p.CanUnreadyTurn and p:CanUnreadyTurn() ~= false) then return "INACTIVE" end
     if (UI.IsProcessingMessages and UI.IsProcessingMessages() ~= false)
@@ -159,13 +174,15 @@ async def authorize_order(gs: GameState) -> OrderWindow:
                 f"TURN_CHANGED | GameCore={turn}, InGame={match[1]}. Check get_game_overview."
             )
         return OrderWindow(turn, int(match[2]))
-    if result.startswith("PANEL|") or result == "NATURAL_WONDER":
-        hint = (
-            "未下令。先用 recover_turn 检查并处理窗口，再检查回合。"
-            if simplified_chinese()
-            else "No order submitted. Use recover_turn and verify the turn."
-        )
-        raise OrderPaused(f"ORDER_PAUSED | {result} | {hint}")
+    panel = re.fullmatch(
+        r"(PANEL\|[a-zA-Z_]+|NATURAL_WONDER)\|([0-9]{1,10})\|([0-9]{1,2})", result
+    )
+    if panel:
+        if int(panel[2]) != turn or busy_player not in (None, int(panel[3])):
+            raise OrderPaused(
+                "TURN_CHANGED | Check get_game_overview. No order submitted."
+            )
+        raise PanelBeforeOrder(panel[1], turn)
     raise OrderPaused(
         f"ORDER_PAUSED | {result} | Check get_turn_status. No order submitted."
     )

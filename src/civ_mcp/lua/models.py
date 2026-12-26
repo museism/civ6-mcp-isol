@@ -199,6 +199,7 @@ class GameOverview:
     enabled_victories: set[str] = field(default_factory=set)
     natural_wonder_visible: bool = False
     natural_disaster_visible: bool = False
+    visible_panel: str | None = None
     core_turn: int | None = None
 
 
@@ -228,6 +229,7 @@ class UnitInfo:
     nearby_goody_huts: list[tuple[int, int, int]] = field(default_factory=list)
     ready_to_move: bool | None = None
     from_simulation: bool = False
+    queued_destination: str | None = None
 
 
 @dataclass
@@ -542,6 +544,7 @@ class CombatEstimate:
     est_damage_to_attacker: int  # 0 for ranged
     defender_hp: int
     attacker_hp: int
+    native_mode: str = ""
 
 
 @dataclass
@@ -552,6 +555,7 @@ class PathingEstimate:
     total_tiles: int
     reachable_this_turn: int
     waypoints: list[str] = field(default_factory=list)  # ["(x,y)", ...]
+    native: bool = False
 
 
 @dataclass

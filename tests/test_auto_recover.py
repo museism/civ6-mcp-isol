@@ -64,7 +64,6 @@ def harness(monkeypatch, tmp_path):
     monkeypatch.setattr("civ_mcp.autosave._IS_LINUX", False)
     monkeypatch.setattr(server.heartbeat, "write", lambda *a, **k: None)
     monkeypatch.delenv(AUTO_RECOVER_ENV, raising=False)
-    monkeypatch.setattr(server._logged, "_conn_errors", 0, raising=False)
 
     async def no_sleep(_):
         return None
@@ -291,3 +290,13 @@ class TestHangHelp:
         text = server._hang_help("HANG:9:AutoSave_0009|whatever", True)
         assert 'restart_and_load("AutoSave_0009")' in text
         assert "turn is still 9" in text
+
+
+def test_failures_from_independent_game_contexts_never_add_up(harness):
+    original = harness.ctx.request_context.lifespan_context
+    other = SimpleNamespace(**vars(original))
+    failing_read(harness, 4)
+    harness.ctx.request_context.lifespan_context = other
+    failing_read(harness, 1)
+    assert original.connection_errors == 4 and other.connection_errors == 1
+    assert not harness.calls

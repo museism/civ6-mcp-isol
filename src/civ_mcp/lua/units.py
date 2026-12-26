@@ -395,6 +395,14 @@ end
 local enemyHP = enemy:GetMaxDamage() - enemy:GetDamage()
 local enemyMaxHP = enemy:GetMaxDamage()
 local targetKey = "|defender:" .. enemyOwner .. "," .. enemy:GetID()
+-- A defeated unit can leave no HP on the target tile. Capture our own
+-- attack allowance before dispatch as an independent, turn-scoped signal.
+pcall(function()
+    local n=unit:GetAttacksRemaining()
+    if type(n)=="number" and n>0 then
+        targetKey="|attacker:"..Game.GetCurrentGameTurn()..","..me..","..unit:GetID()..","..n..targetKey
+    end
+end)
 local myHP = unit:GetMaxDamage() - unit:GetDamage()
 local params = {{}}
 params[UnitOperationTypes.PARAM_X] = {target_x}
@@ -470,7 +478,9 @@ print("{SENTINEL}")
 """
 
 
-def build_attack_followup_query(target_x: int, target_y: int) -> str:
+def build_attack_followup_query(
+    target_x: int, target_y: int, *, attacker: tuple[int, int, int] | None = None
+) -> str:
     """InGame context: get actual HP of units at target tile after combat.
 
     Also checks for city defenses (walls/garrison) at the target — when
@@ -480,8 +490,24 @@ def build_attack_followup_query(target_x: int, target_y: int) -> str:
     Runs in InGame context because enemy city district APIs
     (GetDistricts, GetMaxDamage) are not available in GameCore.
     """
+    probe = ""
+    if attacker:
+        turn, owner, uid = (lua_int(v) for v in attacker)
+        probe = f"""
+if Game.GetCurrentGameTurn()~={turn} or me~={owner} then {_bail("COMBAT_CHANGED")} end
+pcall(function()
+    local attacker=UnitManager.GetUnit(me,{uid % 65536})
+    if attacker and attacker:GetID()=={uid} then
+        local left=attacker:GetAttacksRemaining()
+        if type(left)=="number" and left>=0 then
+            print("ATTACKS_LEFT|"..Game.GetCurrentGameTurn().."|"..me.."|"..attacker:GetID().."|"..left)
+        end
+    end
+end)
+"""
     return f"""
 local me = Game.GetLocalPlayer()
+{probe}
 local plot = Map.GetPlot({target_x}, {target_y})
 local vis = PlayersVisibility and PlayersVisibility[me]
 if not plot or not vis or vis:IsVisible(plot:GetIndex()) ~= true then

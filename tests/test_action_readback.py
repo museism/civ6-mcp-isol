@@ -332,3 +332,112 @@ def test_delayed_governor_readback_never_spends_a_second_title(monkeypatch):
         )
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    "after,confirmed",
+    [
+        (["ATTACKS_LEFT|88|1|65537|0", "EMPTY"], True),
+        (["ATTACKS_LEFT|88|1|65537|0", "UNSEEN"], True),
+        (["ATTACKS_LEFT|88|1|65537|0", "UNIT|UNIT_ARCHER|70/100|owner:7|id:123"], True),
+        (["ATTACKS_LEFT|88|1|65537|1", "EMPTY"], False),
+        (["ATTACKS_LEFT|89|1|65537|0", "EMPTY"], False),
+        (["ATTACKS_LEFT|88|2|65537|0", "EMPTY"], False),
+        (["ATTACKS_LEFT|88|1|131073|0", "EMPTY"], False),
+        (["ATTACKS_LEFT|88|1|65537|0"] * 2, False),
+        (["ATTACKS_LEFT|88|1|65537|0", "COMBAT_CHANGED"], False),
+        (["EMPTY"], False),
+    ],
+)
+def test_combat_tracks_the_action_separately_from_unit_damage(game, after, confirmed):
+    order = "RANGE_ATTACK|target:UNIT_ARCHER|pre_hp:70/100|attacker:88,1,65537,1|defender:7,123"
+    game.conn.execute_write.return_value = after
+    report = asyncio.run(check_attack(game.conn, order, 5, 6))
+    assert ("ATTACK_USED" if confirmed else "COMBAT_UNCONFIRMED") in report
+    assert all(
+        s not in report.lower() for s in ("killed", "eliminated", "damage dealt:")
+    )
+    assert all(
+        "RequestOperation" not in c.args[0]
+        for c in game.conn.execute_write.await_args_list
+    )
+
+
+def test_followup_is_read_only_and_tracks_same_generation():
+    vm = lua51.LuaRuntime()
+    lines = []
+    vm.globals().print = lines.append
+    vm.execute("""
+        turn,id=88,65537
+        Game={GetCurrentGameTurn=function()return turn end,GetLocalPlayer=function()return 1 end}
+        UnitManager={GetUnit=function(owner,slot)
+            assert(owner==1 and slot==1)
+            return {GetID=function()return id end,GetAttacksRemaining=function()return 0 end}
+        end}
+        Map={GetPlot=function() return nil end}
+    """)
+    query = lq.build_attack_followup_query(5, 6, attacker=(88, 1, 65537))
+    vm.execute(query)
+    assert lines == ["ATTACKS_LEFT|88|1|65537|0", "UNSEEN", lq.SENTINEL]
+    lines.clear()
+    vm.execute("id=131073")
+    vm.execute(query)
+    assert lines == ["UNSEEN", lq.SENTINEL]
+    lines.clear()
+    vm.execute("turn=89")
+    vm.execute(query)
+    assert lines == ["COMBAT_CHANGED", lq.SENTINEL]
+
+
+@pytest.mark.parametrize(
+    "select", ["full", "enumerate", "unavailable", "stale", "gone"]
+)
+def test_shared_lookup_handles_full_ids_without_acting_on_reused_slots(select):
+    vm = lua51.LuaRuntime()
+    lines = []
+    vm.globals().print = lines.append
+    vm.globals().selectCase = select
+    vm.execute("""
+        Game={GetLocalPlayer=function() return 0 end}
+        local first={GetID=function()return 65539 end}
+        local original={GetID=function()return 327683 end,
+            GetX=function()return 24 end,GetY=function()return 3 end,
+            GetMovesRemaining=function()return 2 end}
+        local roster={
+            FindID=function(_,id)
+                if selectCase=="unavailable" then error("unsupported FindID") end
+                if id==3 and selectCase=="stale" then return first end
+                if id==327683 and selectCase=="full" then return original end
+            end,
+            Members=function()
+                if selectCase=="gone" then return ipairs({first}) end
+                return ipairs({original})
+            end
+        }
+        Players={[0]={GetUnits=function()return roster end}}
+    """)
+    vm.execute(lq.build_unit_position_query(327683))
+    assert lines[-1] == lq.SENTINEL
+    if select in {"full", "enumerate", "unavailable"}:
+        assert lines[0] == "POS|24|3|2"
+    else:
+        assert lines[0].startswith(
+            "ERR:STALE_UNIT" if select == "stale" else "ERR:UNIT_NOT_FOUND"
+        )
+
+
+def test_t191_knight_late_result_never_repeats_the_attack(game):
+    old = [
+        "ATTACKS_LEFT|191|0|2490384|1",
+        "UNIT|UNIT_WARRIOR|100/100|owner:63|id:6488151",
+    ]
+    consumed = ["ATTACKS_LEFT|191|0|2490384|0", "EMPTY"]
+    order = "MELEE_ATTACK|target:UNIT_WARRIOR at (111,59)|pre_hp:100/100|your pre_hp:100 CS:50|attacker:191,0,2490384,1|defender:63,6488151"
+    game.conn.execute_write.side_effect = [old, old, old, old, consumed]
+    report = asyncio.run(check_attack(game.conn, order, 111, 59))
+    assert "ATTACK_USED" in report and "COMBAT_UNCONFIRMED" not in report
+    assert "killed" not in report.lower()
+    assert all(
+        "RequestOperation" not in call.args[0]
+        for call in game.conn.execute_write.await_args_list
+    )

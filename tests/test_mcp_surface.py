@@ -320,3 +320,46 @@ def test_congress_through_bound_mcp_and_framed_tuner(simulation, monkeypatch):  
             assert engine.lua.eval("seen==1 and accepts==1")
 
     asyncio.run(run())
+
+
+def test_every_player_order_respects_turn_ownership_and_new_panels(simulation):  # noqa: F811
+    """An allowed HUD flag alone must never override a different active UI."""
+    engine, _, thread = simulation
+
+    async def run():
+        async with Client(server.mcp) as client:
+
+            def invoke(name):
+                return client.call_tool(
+                    name, EXAMPLES[name], meta={"thread_id": thread}
+                )
+
+            assert not (await invoke("get_game_overview")).is_error
+            engine.lua.execute("""
+                function ContextPtr:LookUpControl(path)
+                    if path==overlay then return {IsHidden=function()return false end} end
+                end
+                mutations=0
+                local function forbidden() mutations=mutations+1; error("unexpected mutating call") end
+                for _,m in ipairs({UI,CityManager,DealManager,DiplomacyManager}) do
+                    for _,op in ipairs({"RequestAction","RequestPlayerOperation","RequestOperation",
+                                        "RequestCommand","SendWorkingDeal","RequestSession"}) do m[op]=forbidden end
+                end
+            """)
+            for change, reason in (
+                (
+                    'overlay="/InGame/Diplomacy/WorldCongressPopup"',
+                    "PANEL|WorldCongressPopup",
+                ),
+                ('overlay="/InGame/WorldCrisisPopup"', "PANEL|WorldCrisisPopup"),
+                ("overlay=nil;submitted=true", "INACTIVE"),
+                ("submitted=false;turn=24", "TURN_CHANGED"),
+            ):
+                engine.lua.execute(change)
+                for name in sorted(server.PLAYER_ORDERS | {"city_action"}):
+                    reply = await invoke(name)
+                    msg = reply.content[0].text
+                    assert reply.is_error and reason in msg, (name, change, msg)
+                assert engine.lua.eval("mutations==0 and requests==0")
+
+    asyncio.run(run())

@@ -95,6 +95,7 @@ class AppContext:
     watchdog: GameOverWatchdog
     ending_turn: bool = False
     active_order: str | None = None
+    connection_errors: int = 0
 
     def start_watchers(self) -> None:
         self.camera.start()
@@ -988,16 +989,19 @@ async def _logged(
         # the game has likely crashed. With CIV_MCP_AUTO_RECOVER set,
         # auto-restart from autosave; otherwise say how to recover and
         # leave the game process alone.
-        _logged._conn_errors = getattr(_logged, "_conn_errors", 0) + 1
-        if _logged._conn_errors >= _CONN_ERROR_THRESHOLD:
+        app = ctx.request_context.lifespan_context
+        app.connection_errors = getattr(app, "connection_errors", 0) + 1
+        if app.connection_errors >= _CONN_ERROR_THRESHOLD:
             if not auto_recover_enabled():
-                return _connection_lost_help(result, _logged._conn_errors, logger._turn)
+                return _connection_lost_help(
+                    result, app.connection_errors, logger._turn
+                )
             log.error(
                 "CONNECTION RECOVERY: %d consecutive connection failures "
                 "— triggering restart_and_load",
-                _logged._conn_errors,
+                app.connection_errors,
             )
-            _logged._conn_errors = 0
+            app.connection_errors = 0
             try:
                 from civ_mcp.autosave import get_autosave_for_turn, get_latest_autosave
 
@@ -1027,7 +1031,7 @@ async def _logged(
         await logger.log_error(tool_name, result)
         return result
     # Success — reset connection error counter + refresh heartbeat
-    _logged._conn_errors = 0
+    ctx.request_context.lifespan_context.connection_errors = 0
     phase = (
         "waiting_for_user"
         if result.startswith(("WAITING_FOR_USER|", "Turn paused — WAITING_FOR_USER|"))

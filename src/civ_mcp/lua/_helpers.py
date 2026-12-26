@@ -286,10 +286,40 @@ def _lookup_id(value: int, name: str, variable: str, lookup: str) -> str:
             f"ERR:STALE_{name}|ID {expected} no longer matches. Refresh {query}."
         )
         check = f" if {variable}:GetID() ~= {expected} then {stale} end"
+    resolved = lookup.format(index=expected % 65536)
+    primary = f"local {variable} = {resolved} "
+    if expected >= 65536:
+        primary = (
+            f"local {variable} = nil; pcall(function() {variable} = {resolved} end); "
+        )
+    # Managers traditionally take the low slot. Some core rosters only
+    # resolve full IDs. Permit a read-only resolution fallback when the slot
+    # is absent, never when an object with a different generation was found.
+    fallback = ""
+    if expected >= 65536:
+        roster = "GetCities" if name == "CITY" else "GetUnits"
+        fallback = f"""
+if {variable}==nil then
+    pcall(function()
+        local roster=Players[me]:{roster}()
+        if roster.FindID then
+            local ok,exact=pcall(function() return roster:FindID({expected}) end)
+            if ok and exact and exact:GetID()=={expected} then {variable}=exact; return end
+        end
+        if roster.Members then
+            for _,candidate in roster:Members() do
+                if candidate:GetID()=={expected} then {variable}=candidate; return end
+            end
+        end
+    end)
+end
+"""
     return (
         "local me = Game.GetLocalPlayer() "
-        f"local {variable} = {lookup.format(index=expected % 65536)} "
-        f"if {variable} == nil then {_bail('ERR:' + name + '_NOT_FOUND')} end" + check
+        + primary
+        + fallback
+        + f"if {variable} == nil then {_bail('ERR:' + name + '_NOT_FOUND')} end"
+        + check
     )
 
 

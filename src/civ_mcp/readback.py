@@ -120,17 +120,39 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         return order + "|COMBAT_UNCONFIRMED: refresh get_units and get_map_area."
     pre_hp, max_hp = map(int, before.groups())
     owner, unit_id = map(int, target.groups())
-    query = lq.build_attack_followup_query(x, y)
+    actor = re.search(r"\|attacker:(\d+),(\d+),(\d+),(\d+)\|defender:", order)
+    attacker = (int(actor[1]), int(actor[2]), int(actor[3])) if actor else None
+    query = lq.build_attack_followup_query(x, y, attacker=attacker)
 
-    def pending(lines: list[str]) -> bool:
-        return (
-            "UNSEEN" not in lines
-            and _defender_hp(lines, owner, unit_id, max_hp) == pre_hp
+    def spent(lines: list[str]) -> bool:
+        if (
+            not actor
+            or "COMBAT_CHANGED" in lines
+            or any(s.startswith("ERR:") for s in lines)
+        ):
+            return False
+        rows = [s for s in lines if s.startswith("ATTACKS_LEFT|")]
+        if len(rows) != 1:
+            return False
+        match = re.fullmatch(r"ATTACKS_LEFT\|(\d+)\|(\d+)\|(\d+)\|(\d+)", rows[0])
+        return bool(
+            match
+            and match.groups()[:3] == actor.groups()[:3]
+            and int(match[4]) < int(actor[4])
         )
 
-    lines = await observe(
-        lambda: conn.execute_write(query), pending, delays=(0.1, 0.25, 0.45)
-    )
+    def pending(lines: list[str]) -> bool:
+        if "COMBAT_CHANGED" in lines or any(s.startswith("ERR:") for s in lines):
+            return False
+        hp = _defender_hp(lines, owner, unit_id, max_hp)
+        if actor and hp is None:
+            return not spent(lines)
+        return hp == pre_hp
+
+    # Combat animation can outlast the initial 800 ms. On the newer
+    # receipt, allow a few more frames for either identity-checked signal.
+    delays = (0.1, 0.25, 0.45, 0.9, 1.5) if actor else (0.1, 0.25, 0.45)
+    lines = await observe(lambda: conn.execute_write(query), pending, delays=delays)
     post_hp = _defender_hp(lines, owner, unit_id, max_hp)
     if post_hp is not None and post_hp < pre_hp:
         summary = f"|damage dealt:{pre_hp - post_hp}|defender_hp:{post_hp}/{max_hp}"
@@ -144,7 +166,10 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             if post_hp == pre_hp
             else "no matching observation"
         )
-        summary = f"|COMBAT_UNCONFIRMED ({reason}). Check get_units and get_map_area before a new order."
+        if spent(lines):
+            summary = f"|ATTACK_USED ({reason}). Damage and outcome unknown. Do not repeat the attack."
+        else:
+            summary = f"|COMBAT_UNCONFIRMED ({reason}). Check get_units and get_map_area before a new order."
     for line in lines:
         city = re.fullmatch(r"CITY_DEF\|wall:(\d+/\d+)\|garrison:(\d+/\d+)", line)
         if city:

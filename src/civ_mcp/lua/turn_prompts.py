@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, lua_int, lua_str
+from civ_mcp.lua.congress_ui import _STAGE
 from civ_mcp.lua.espionage import build_spy_escape_route
 from civ_mcp.lua.notifications import NATIVE_BLOCKER
 from civ_mcp.lua.popup import TURN_POPUP_PROBE
@@ -68,6 +69,29 @@ local current,note=currentBlocker(me)
 if current~={lua_str(kind)} then {_bail("NOT_CURRENT")} end
 """
     )
+    if kind == "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK":
+        # The native ClosePopup acknowledges this advisory between meetings.
+        # Only mark it as reviewed. No vote, proposal, pass or dismissal.
+        return (
+            guard
+            + _STAGE
+            + f"""
+local wc=Game.GetWorldCongress()
+local identity=congressIdentity()
+if not identity or congressStage()~=0 or not wc or wc:IsInSession()~=false
+    or not PlayerOperations or not PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE then
+    {_bail("PROMPT_CHANGED")}
+end
+local marker=identity.."|"..me.."|"..Game.GetCurrentGameTurn()
+if __civmcp_reviewed_agenda==marker then {_bail("REVIEW_PENDING")} end
+__civmcp_reviewed_agenda=marker
+if UI.RequestPlayerOperation(me,PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE,{{}})==false then
+    {_bail("REVIEW_REFUSED")}
+end
+print("ACKNOWLEDGED")
+print("{SENTINEL}")
+"""
+        )
     if kind == "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE":
         # The native escape accessor must only run for a live escape prompt.
         return guard + build_spy_escape_route()

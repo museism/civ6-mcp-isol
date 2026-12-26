@@ -20,6 +20,7 @@ from civ_mcp.lua.turn_prompts import (
     read_tokens,
     verify_prompt,
 )
+from civ_mcp.readback import observe
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
@@ -36,6 +37,7 @@ _STUDY = {"ENDTURN_BLOCKING_RESEARCH", "ENDTURN_BLOCKING_CIVIC"}
 _ADVISORIES = {
     "ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE",
     "ENDTURN_BLOCKING_GOVERNOR_IDLE",
+    "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK",
     "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE",
 }
 
@@ -120,8 +122,17 @@ async def _inspect(gs: GameState, kind: str, msg: str) -> tuple[str, bool]:
 
 async def _review(gs: GameState, turn: int) -> str | None:
     acknowledged: set[str] = set()
+    probe = lq.build_end_turn_blocking_query()
     for _ in range(3):
-        rows = await gs.conn.execute_write(lq.build_end_turn_blocking_query())
+        if acknowledged:
+            rows = await observe(
+                lambda: gs.conn.execute_write(probe),
+                lambda r: any(
+                    key in acknowledged for key, _ in lq.parse_end_turn_blocking(r)
+                ),
+            )
+        else:
+            rows = await gs.conn.execute_write(probe)
         if rows == ["NONE"]:
             return None
         if not rows or not all(s.startswith("BLOCKING|") for s in rows):
@@ -163,6 +174,8 @@ async def _review(gs: GameState, turn: int) -> str | None:
             rows = await gs.conn.execute_write(verify_prompt(turn, kind))
             if rows == ["NOT_CURRENT"]:
                 continue
+            if rows in (["REVIEW_PENDING"], ["REVIEW_REFUSED"]):
+                return "WC_LOOK_UNCONFIRMED | Review get_world_congress. No vote or turn submitted. Do not resend."
             if rows == ["ACKNOWLEDGED"] or (
                 len(rows) == 1 and rows[0].startswith("OK:ESCAPE_ROUTE|")
             ):

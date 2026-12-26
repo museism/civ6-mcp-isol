@@ -94,3 +94,26 @@ def test_missing_individual_does_not_invent_an_industrial_zone(engineer):
     result = check(29)
     assert result.gp_class == "GREAT_PERSON_CLASS_ENGINEER"
     assert result.can_activate_here is None and not result.cities
+
+
+def test_sanitized_text_keeps_utf8_bytes_and_removes_wire_delimiters(engineer):
+    vm, check = engineer
+    vm.execute(r"""actor.GetName=function()return "米马尔·希南|大工程师\n已招募" end""")
+    assert check(29).gp_name == "米马尔·希南 大工程师 已招募"
+
+
+def test_lua_text_filters_never_treat_high_utf8_bytes_as_control_characters():
+    # Lua 5.1's %c depends on the Windows locale. Unit names can contain
+    # UTF-8 continuation bytes which appear to be control characters.
+    from pathlib import Path
+
+    root = Path(lq.__file__).parent.parent
+    unsafe = [
+        str(path.relative_to(root))
+        for path in root.rglob("*.py")
+        if any(
+            "gsub" in line and "%c" in line
+            for line in path.read_text(encoding="utf8").splitlines()
+        )
+    ]
+    assert unsafe == []

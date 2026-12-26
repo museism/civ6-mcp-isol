@@ -214,3 +214,59 @@ def test_no_unproven_or_disabled_stance_suggestions(battlefield):
     assert run(lq.build_heal_unit(2490384))[0].startswith("ERR:FULL_HP")
     assert run(lq.build_alert_unit(2490384))[0].startswith("ERR:UNIT_ORDER_UNAVAILABLE")
     assert vm.globals().orders == 0
+
+
+@pytest.mark.parametrize(
+    "activity,ready,previous,should_submit,label",
+    [
+        (0, True, 3, True, "AWAKE"),
+        (0, False, 3, True, "AWAKE"),
+        (1, True, 2, True, "AWAKE"),
+        (1, False, 2, False, "FORTIFIED"),
+        (2, False, 2, True, "SLEEP"),
+        (3, False, 2, True, "HOLD"),
+        (4, False, 1, True, "HEAL"),
+        (5, False, 1, True, "SENTRY"),
+        (1, False, 0, True, ""),
+    ],
+)
+def test_healed_knight_uses_current_activity_instead_of_bonus_turns(
+    battlefield, activity, ready, previous, should_submit, label
+):
+    vm, run = battlefield
+    vm.globals().activity = activity
+    vm.globals().ready = ready
+    vm.globals().previous = previous
+    vm.execute("""
+        Game.GetCurrentGameTurn=function()return 222 end
+        knight.GetX=function()return 91 end
+        knight.GetY=function()return 36 end
+        knight.GetDamage=function()return 0 end
+        knight.GetFortifyTurns=function()return previous end
+        knight.IsReadyToMove=function()return ready end
+        ActivityTypes={ACTIVITY_AWAKE=0,ACTIVITY_SLEEP=2,ACTIVITY_HOLD=3,ACTIVITY_HEAL=4,ACTIVITY_SENTRY=5}
+        UnitManager.GetActivityType=function()return activity end
+        GameInfo.UnitOperations={UNITOPERATION_FORTIFY={Hash=52}}
+        UnitManager.CanStartOperation=function(u,k)return k==52 end
+        UnitManager.RequestOperation=function(u,k)
+            assert(u==knight and k==52)
+            orders=orders+1
+        end
+    """)
+    unit = lq.parse_units_response(run(lq.build_units_query()))[0]
+    assert unit.activity == label and unit.ready_to_move == ready
+    assert unit.fortify_turns == previous
+    if label == "SENTRY":
+        from civ_mcp.narrate import narrate_units
+
+        text = narrate_units([unit], zh=True)
+        assert "[activity=SENTRY]" in text and "[fortify_turns=1]" in text
+        assert (
+            "[ALERT]" not in text and "无需新指令" in text and "可原地执行" not in text
+        )
+    assert ("fortify" in unit.stationary_actions) == should_submit
+    assert vm.globals().orders == 0
+    rows = run(lq.build_fortify_unit(2490384))
+    assert ("FORTIFY_REQUESTED" in rows[0]) == should_submit
+    assert ("ALREADY_FORTIFIED" in rows[0]) != should_submit
+    assert vm.globals().orders == int(should_submit)

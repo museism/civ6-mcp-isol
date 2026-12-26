@@ -313,11 +313,23 @@ def narrate_units(
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
+        if u.activity and u.activity != "AWAKE":
+            status += f" [activity={u.activity}]"
+        if u.fortify_turns is not None and (
+            u.fortify_turns > 0 or u.activity == "SENTRY"
+        ):
+            status += f" [fortify_turns={u.fortify_turns}]"
+        if u.activity == "SENTRY" and u.ready_to_move is False:
+            status += " [无需新指令]" if zh else " [no new order needed]"
         if u.can_excavate:
             status += " [可发掘 excavate]" if zh else " [can excavate]"
         if u.embarked:
             status += " [已登船]" if zh else " [embarked]"
-        if u.stationary_actions is not None and not u.queued_destination:
+        if (
+            u.stationary_actions is not None
+            and not u.queued_destination
+            and u.ready_to_move is not False
+        ):
             options = ", ".join(u.stationary_actions) or ("无" if zh else "none")
             status += f" [可原地执行 {options}]" if zh else f" [in place: {options}]"
         if u.queued_destination:

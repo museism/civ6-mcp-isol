@@ -216,7 +216,7 @@ BLOCKING_TOOL_MAP: dict[str, str] = {
     "ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE": "Consider Changing Governments",
     "ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE": "Use get_dedications() then choose_dedication(dedication_index=...)",
     "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION": "Use get_world_congress() to review resolutions, then queue_wc_votes() for your choices",
-    "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK": "Use get_world_congress() to review results",
+    "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK": "Review get_world_congress(). Between meetings, end_turn acknowledges this notice without voting.",
     "ENDTURN_BLOCKING_WORLD_CONGRESS_SPECIAL_SESSION": "Use get_world_congress() to review the special session",
     "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY": "Use city_action(city_id=..., action='keep') or 'raze'/'liberate_founder'/'liberate_previous'",
     "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY": "Use city_action(city_id=..., action='keep') or 'reject'",

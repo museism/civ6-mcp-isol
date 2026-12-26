@@ -233,6 +233,8 @@ class UnitInfo:
     stationary_actions: list[str] | None = None
     embarked: bool = False
     can_excavate: bool = False
+    activity: str = ""
+    fortify_turns: int | None = None
 
 
 @dataclass

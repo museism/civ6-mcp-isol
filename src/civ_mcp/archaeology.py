@@ -49,10 +49,10 @@ local function describe()
     local state,key,a,b,id,eraIndex=artifact()
     if state~="CHOICE" then print(state);return end
     local function name(player)
-        return Locale.Lookup(PlayerConfigurations[player]:GetPlayerName()):gsub("[|%c]"," ")
+        return Locale.Lookup(PlayerConfigurations[player]:GetPlayerName()):gsub("[|%z\\001-\\031]"," ")
     end
     local era=GameInfo.Eras and GameInfo.Eras[eraIndex]
-    local label=era and Locale.Lookup(era.Name):gsub("[|%c]"," ") or ""
+    local label=era and Locale.Lookup(era.Name):gsub("[|%z\\001-\\031]"," ") or ""
     print("ARTIFACT_CHOICE|"..key.."|"..label.."|"..name(a).."|"..(b and name(b) or ""))
 end
 local ok=pcall(describe)

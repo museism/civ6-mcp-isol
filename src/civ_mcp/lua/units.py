@@ -232,7 +232,7 @@ for i, u in Players[id]:GetUnits():Members() do
                 if op and UnitManager.CanStartOperation(u,op.Hash,nil,false,false)==true then excavate="EXCAVATE" end
             end)
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate)
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate .. "|" .. stance(u) .. "|" .. fortificationTurns(u))
     end
 end
 if Game.GetCurrentGameTurn then
@@ -964,6 +964,14 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 else None,
                 embarked=len(parts) > 21 and parts[21] == "EMBARKED",
                 can_excavate=len(parts) > 22 and parts[22] == "EXCAVATE",
+                fortify_turns=int(parts[24])
+                if len(parts) > 24 and parts[24].isdigit()
+                else None,
+                activity=parts[23]
+                if len(parts) > 23
+                and parts[23]
+                in {"AWAKE", "SLEEP", "HOLD", "HEAL", "ALERT", "SENTRY", "FORTIFIED"}
+                else "",
                 queued_destination=parts[19]
                 if len(parts) > 19 and re.fullmatch(r"\d+,\d+", parts[19])
                 else None,

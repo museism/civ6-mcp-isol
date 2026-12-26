@@ -434,3 +434,70 @@ def test_official_winner_after_preflight_stops_end_turn(unit_turn):
     vm.execute("Game.GetWinningTeam=function()return 0,4 end")
     assert run(build_checked_end_turn(28, None, "CLEAR")) == ["TURN_BLOCKED|GAME_OVER"]
     assert vm.globals().submissions == 0
+
+
+def _notice(vm):
+    vm.execute("""
+        first=307; EndTurnBlockingTypes.ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK=307
+        EndTurnBlockingTypes.ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION=308
+        PlayerOperations={WORLD_CONGRESS_LOOKED_AT_AVAILABLE=93}
+        GameConfiguration={GetValue=function()return 14 end}
+        MapConfiguration={GetValue=function()return 29 end}
+        DB={MakeHash=function()return -20 end}
+        viewed,segment=0,0
+        Game.GetWorldCongress=function()
+            return {IsInSession=function()return meeting or false end}
+        end
+        Game.GetCurrentTurnSegment=function()return segment end
+        UI.RequestPlayerOperation=function(id,op,params)
+            assert(op==93 and id==0 and next(params)==nil)
+            viewed=viewed+1
+            if not slow then first=0 end
+        end
+    """)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "meeting=true",
+        "turn=29",
+        "segment=-20",
+        "first=308",
+        "dismissed=true",
+        "busy=true",
+        "PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE=nil",
+        'ContextPtr.LookUpControl=function(_,p)if p=="/InGame/WorldCrisisPopup" then return {IsHidden=function()return false end} end end',
+        'ContextPtr.LookUpControl=function(_,p)if p=="/InGame/WorldCongressPopup" then return {IsHidden=function()return false end} end end',
+    ],
+)
+def test_agenda_review_cannot_run_during_a_decision(unit_turn, change):
+    from civ_mcp.lua.turn_prompts import verify_prompt
+
+    vm, run = unit_turn
+    _notice(vm)
+    vm.execute(change)
+    reply = run(verify_prompt(28, "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK"))
+    assert reply in (["PROMPT_CHANGED"], ["NOT_CURRENT"])
+    assert vm.eval("viewed==0 and submissions==0")
+
+
+@pytest.mark.parametrize("slow", [True, False])
+def test_agenda_review_is_single_use_and_requires_readback(unit_turn, slow):
+    vm, run = unit_turn
+    _notice(vm)
+    vm.globals().slow = slow
+    gs = GameState(AsyncMock())
+    gs.conn.execute_write.side_effect = run
+    gs.get_core_turn = AsyncMock(return_value=28)
+    gs.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    gs.get_world_congress = AsyncMock(return_value=SimpleNamespace(is_in_session=False))
+    result = asyncio.run(end_turn._resolve_local_blockers(gs, 28))
+    if slow:
+        assert result
+        assert "WC_LOOK_UNCONFIRMED" in asyncio.run(
+            end_turn._resolve_local_blockers(gs, 28)
+        )
+    else:
+        assert result is None
+    assert vm.eval("viewed==1 and submissions==0")

@@ -15,14 +15,40 @@ local function operationFor(unit,key)
     if UnitManager.CanStartOperation(unit,hash,nil,false,false)==true then return hash end
     return false
 end
+-- A healed unit can retain its fortification bonus after waking up.
+-- UnitPanel checks current activity before drawing the defense icon.
+local function stance(unit)
+    local ok,value=pcall(function()
+        local activity=UnitManager.GetActivityType(unit)
+        if activity==nil or not ActivityTypes or ActivityTypes.ACTIVITY_AWAKE==nil then return "" end
+        if activity==ActivityTypes.ACTIVITY_AWAKE or
+            (unit.IsReadyToMove and unit:IsReadyToMove()==true) then return "AWAKE" end
+        if activity==ActivityTypes.ACTIVITY_SLEEP then return "SLEEP" end
+        if activity==ActivityTypes.ACTIVITY_HOLD then return "HOLD" end
+        if activity==ActivityTypes.ACTIVITY_HEAL then return "HEAL" end
+        if activity==ActivityTypes.ACTIVITY_SENTRY then return "SENTRY" end
+        if activity==ActivityTypes.ACTIVITY_ALERT then return "ALERT" end
+        if unit:GetFortifyTurns()>0 then return "FORTIFIED" end
+        return ""
+    end)
+    return ok and value or ""
+end
+local function fortificationTurns(unit)
+    local ok,turns=pcall(function() return unit:GetFortifyTurns() end)
+    if ok and type(turns)=="number" and turns>=0 then return tostring(turns) end
+    return ""
+end
 local function inPlace(unit)
     if unit:GetMovesRemaining()<=0 then return "" end
     local available,known={},false
+    local active=stance(unit)
     for _,name in ipairs({"ALERT","FORTIFY","HEAL","SLEEP","SKIP_TURN"}) do
         local ok,hash=pcall(operationFor,unit,name)
         if ok and hash~=nil then
             known=true
-            if hash then available[#available+1]=name=="SKIP_TURN" and "skip" or string.lower(name) end
+            if hash and not (name=="FORTIFY" and active=="FORTIFIED") then
+                available[#available+1]=name=="SKIP_TURN" and "skip" or string.lower(name)
+            end
         end
     end
     if #available==0 then return known and "NONE" or "" end
@@ -52,8 +78,8 @@ def _order(unit_index: int, action: str) -> str:
         + f"""
 {_lua_get_unit(unit_index)}
 local key="{action}"
-if key=="FORTIFY" and unit.GetFortifyTurns and unit:GetFortifyTurns()>0 then
-    {_bail("OK:ALREADY_FORTIFIED")}
+if key=="FORTIFY" and stance(unit)=="FORTIFIED" then
+    {_bail("OK:ALREADY_FORTIFIED|Native activity confirmed. No new order sent.")}
 end
 if key=="HEAL" and unit:GetDamage()<=0 then
     {_bail("ERR:FULL_HP|Unit already at full health. No order sent.")}
@@ -69,7 +95,9 @@ local at=unit:GetX()..","..unit:GetY()
 if UnitManager.RequestOperation(unit,hash,{{}})==false then
     {_bail("ERR:UNIT_ORDER_REFUSED|Game declined the order. No alternative selected.")}
 end
-print("OK:"..key.."_REQUESTED|"..at.."|verify with get_units")
+local extra=""
+if key=="FORTIFY" then extra="|The game may show SENTRY after this command. Check readiness and fortify_turns." end
+print("OK:"..key.."_REQUESTED|"..at.."|verify with get_units"..extra)
 print("{SENTINEL}")
 """
     )

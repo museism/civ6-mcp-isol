@@ -440,7 +440,7 @@ if not class or class=="" then
     print("{SENTINEL}");return
 end
 local function clean(value)
-    return tostring(value or ""):gsub("[|%c]"," ")
+    return tostring(value or ""):gsub("[|%z\\001-\\031]"," ")
 end
 local x,y=unit:GetX(),unit:GetY()
 local charges=-1

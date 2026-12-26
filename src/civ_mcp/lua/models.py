@@ -560,6 +560,7 @@ class PathingEstimate:
     reachable_this_turn: int
     waypoints: list[str] = field(default_factory=list)  # ["(x,y)", ...]
     native: bool = False
+    blocked_by: str | None = None
 
 
 @dataclass

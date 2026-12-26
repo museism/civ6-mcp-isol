@@ -103,7 +103,59 @@ end
 """
 
 
+# Civ6Common.RequestMoveOperation sets the exploration modifier on MOVE_TO.
+# Do not call the UI dispatcher directly. It may choose a raid, a unit swap,
+# an automatic ranged attack or a declaration-of-war prompt instead of a move.
+_MOVE_OPTIONS = """
+local function moveOptions(unit,me,dest,x,y)
+    local params={[UnitOperationTypes.PARAM_X]=x,[UnitOperationTypes.PARAM_Y]=y}
+    local vis=PlayersVisibility and PlayersVisibility[me]
+    local visible=vis and vis.IsVisible and vis:IsVisible(dest:GetIndex())==true
+    local capture=false
+    if visible then
+        if CombatManager and CombatManager.IsAttackChangeWarState and unit.GetComponentID then
+            local enemies=CombatManager.IsAttackChangeWarState(unit:GetComponentID(),x,y)
+            if enemies and #enemies>0 then return nil,"WAR_CONFIRMATION_REQUIRED" end
+        end
+        local row=GameInfo.Units[unit:GetType()]
+        local formation=row and row.FormationClass
+        local occupants=Map.GetUnitsAt(x,y)
+        if occupants then
+            for other in occupants:Units() do
+                local owner=other:GetOwner()
+                local info=GameInfo.Units[other:GetType()]
+                if owner==me then
+                    if info and formation and formation==info.FormationClass then
+                        return nil,"STACKING_CONFLICT"
+                    end
+                elseif owner==63 or Players[me]:GetDiplomacy():IsAtWarWith(owner) then
+                    if not info or (info.Combat or 0)>0 or (info.RangedCombat or 0)>0 then
+                        return nil,"ATTACK_REQUIRED"
+                    end
+                    capture=true
+                end
+            end
+        end
+    end
+    local key=UnitOperationTypes.PARAM_MODIFIERS
+    local flags=UnitOperationMoveModifiers
+    if key and flags then
+        local fog=flags.MOVE_IGNORE_UNEXPLORED_DESTINATION or 0
+        params[key]=(capture and flags.ATTACK or flags.NONE or 0)+fog
+    elseif capture then
+        return nil,"CAPTURE_UNAVAILABLE"
+    end
+    -- The visibility-only form checks the unit, not this destination.
+    if UnitManager.CanStartOperation(unit,UnitOperationTypes.MOVE_TO,nil,params)~=true then
+        return nil,"MOVE_NOT_AVAILABLE"
+    end
+    return params,capture and "CAPTURE" or "MOVE"
+end
+"""
+
+
 def build_move_unit(unit_index: int, target_x: int, target_y: int) -> str:
+    target_x, target_y = lua_int(target_x), lua_int(target_y)
     return f"""
 {_lua_get_unit(unit_index)}
 {QUEUED_DESTINATION}
@@ -111,49 +163,23 @@ local fromX, fromY, uid = unit:GetX(), unit:GetY(), unit:GetID()
 if fromX == {target_x} and fromY == {target_y} then
     {_bail(f"OK:ALREADY_AT|{target_x},{target_y}|now_at:{target_x},{target_y}")}
 end
-if not Map.GetPlot({target_x}, {target_y}) then {_bail("ERR:INVALID_TARGET|Outside the map.")} end
+local dest=Map.GetPlot({target_x},{target_y})
+if not dest then {_bail("ERR:INVALID_TARGET|Outside the map.")} end
 if unit:GetMovesRemaining() <= 0 then
     {_bail("ERR:NO_MOVES|Unit has no movement points remaining. Wait until next turn.")}
 end
 if queuedGoal(unit)=="{target_x},{target_y}" then
     {_bail("OK:ROUTE_QUEUED|Destination already queued. No new order submitted.")}
 end
-if not UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, true) then
-    {_bail("ERR:CANNOT_MOVE|Unit cannot move (invalid state)")}
-end
--- Pre-check: stacking conflict at target tile
-local unitInfo = GameInfo.Units[unit:GetType()]
-local formation = unitInfo and unitInfo.FormationClass
-local tgtUnits = Map.GetUnitsAt({target_x}, {target_y})
-if tgtUnits then
-    for other in tgtUnits:Units() do
-        if other:GetOwner() == me then
-            local otherInfo = GameInfo.Units[other:GetType()]
-            if formation and otherInfo and formation==otherInfo.FormationClass then
-                local otherName = otherInfo and otherInfo.UnitType or "unit"
-                {_bail_lua(f'"ERR:STACKING_CONFLICT|Friendly " .. otherName .. " already on ({target_x},{target_y}). Cannot stack same formation class."')}
-            end
-        end
-    end
-end
-local params = {{}}
-params[UnitOperationTypes.PARAM_X] = {target_x}
-params[UnitOperationTypes.PARAM_Y] = {target_y}
--- Add ATTACK modifier if hostile unit on target tile (needed for civilian capture)
-local hasHostile = false
-if tgtUnits then
-    for other in tgtUnits:Units() do
-        local owner = other:GetOwner()
-        if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner)) then
-            hasHostile = true
-        end
-    end
-end
 {_MOVE_PATH}
-if hasHostile then
-    params[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK
-else
-    local dest=Map.GetPlot({target_x},{target_y})
+{_MOVE_OPTIONS}
+local active,params,mode=pcall(moveOptions,unit,me,dest,{target_x},{target_y})
+if not active then {_bail("ERR:MOVE_CHECK_FAILED|Could not verify the destination. No order sent.")} end
+if not params then
+    {_bail_lua('"ERR:"..mode.."|This move is unavailable. No order sent."')}
+end
+local hasHostile=mode=="CAPTURE"
+if not hasHostile then
     local ok,path=pcall(movePath,unit,dest)
     if not ok or not path then
         {_bail("ERR:PATH_UNCONFIRMED|No usable route. No movement requested.")}
@@ -243,6 +269,15 @@ if unit:GetMovesRemaining()<=0 then {_bail("PATH|-2|0|0")} end
 local ok,path=pcall(movePath,unit,dest)
 if not ok or not path then {_bail("PATH|-3|0|0")} end
 if path.status=="NO_PATH" then {_bail("PATH|-1|0|0")} end
+{_MOVE_OPTIONS}
+if path.now>0 then
+    local ok,params,reason=pcall(moveOptions,unit,me,dest,{lua_int(target_x)},{lua_int(target_y)})
+    if not ok then {_bail("PATH|-3|0|0")} end
+    if not params then
+        print("MOVEMENT_BLOCK|"..reason)
+        {_bail("PATH|-4|0|0")}
+    end
+end
 local points={{}}
 for i,id in ipairs(path.steps) do
     local plot=Map.GetPlotByIndex(id)
@@ -280,5 +315,17 @@ def parse_pathing_estimate(lines: list[str]) -> PathingEstimate:
     ):
         raise ValueError("PATH_UNCONFIRMED | Route and waypoints disagree.")
     return PathingEstimate(
-        turns, total, now, points, native="PATH_SOURCE|NATIVE" in lines
+        turns,
+        total,
+        now,
+        points,
+        native="PATH_SOURCE|NATIVE" in lines,
+        blocked_by=next(
+            (
+                r.partition("|")[2]
+                for r in lines
+                if re.fullmatch(r"MOVEMENT_BLOCK\|[A-Z_]+", r)
+            ),
+            None,
+        ),
     )

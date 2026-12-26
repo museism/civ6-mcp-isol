@@ -577,6 +577,9 @@ def narrate_cities(
 
 
 def narrate_pathing_estimate(est: lq.PathingEstimate) -> str:
+    if est.turns == -4:
+        reason = est.blocked_by or "UNAVAILABLE"
+        return f"MOVE_NOT_AVAILABLE | {reason}. A path exists, but the destination failed the command check. No order sent."
     if est.turns == -2:
         return "Unit has no moves remaining this turn."
     if est.turns == -3:

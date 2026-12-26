@@ -90,13 +90,31 @@ async def check_move(
             order + f"|MOVE_UNCONFIRMED {detail} | Refresh get_units. Do not resend.",
             None,
         )
+    queue = None
+    if frame and (point.x, point.y) == (old_x, old_y) and point.moves > 0:
+        # The destination can be enqueued before the first animation. If
+        # neither side has acknowledged movement, sample the core once more.
+        probe = queued_move_query(observed_id, *frame)
+        queue = await observe(
+            lambda: conn.execute_write(probe), lambda _: False, delays=()
+        )
+        if queue == ["MOVE_QUEUE|NONE"]:
+            await asyncio.sleep(0.8)
+            late = await observe(
+                lambda: conn.execute_read(query), in_progress, delays=(1.2,)
+            )
+            point = _position(late)
+            if not point:
+                return (
+                    order
+                    + "|MOVE_UNCONFIRMED | No reliable final position. Do not resend.",
+                    None,
+                )
+            lines = late
     result = order + f"|now_at:{point.x},{point.y}|moves_left:{point.moves}"
     if (point.x, point.y) == (old_x, old_y):
         if frame:
-            probe = queued_move_query(observed_id, *frame)
-            state = await observe(
-                lambda: conn.execute_write(probe), lambda _: False, delays=()
-            )
+            state = queue
             if state == [f"MOVE_QUEUE|{x},{y}"]:
                 return (
                     result
@@ -111,7 +129,8 @@ async def check_move(
                 )
         hint = next((s.split("|", 2)[-1] for s in lines if s.startswith("DIAG|")), "")
         return (
-            result + f"|NO_DISPLACEMENT {hint} | Do not repeat or redirect this move.",
+            result
+            + f"|NO_DISPLACEMENT {hint} | queue={'empty' if queue == ['MOVE_QUEUE|NONE'] else 'unconfirmed'}. Do not repeat or redirect this move.",
             None,
         )
     result += f"|(moved dx:{point.x - old_x:+d} dy:{point.y - old_y:+d})"

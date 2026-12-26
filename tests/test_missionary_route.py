@@ -228,3 +228,96 @@ def test_preview_always_identifies_the_exact_unit_and_target(
     assert ("NO_PATH" in result) == (turns == -1)
     fake.get_pathing_estimate.assert_awaited_once_with(1572873, x, 32)
     fake.move_unit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "status,reason",
+    [
+        ("", None),
+        ("allowed=false", "MOVE_NOT_AVAILABLE"),
+        ("visible=true;forcesWar=true", "WAR_CONFIRMATION_REQUIRED"),
+        ("visible=true;occupied=true", "STACKING_CONFLICT"),
+        ("visible=true;enemy=true", "ATTACK_REQUIRED"),
+        ("visible=true", None),
+    ],
+)
+def test_preview_and_move_use_the_same_destination_parameters(world, status, reason):
+    vm, run = world
+    vm.execute("""
+        UnitOperationTypes.PARAM_MODIFIERS=4
+        UnitOperationMoveModifiers={NONE=0,ATTACK=1,MOVE_IGNORE_UNEXPLORED_DESTINATION=2}
+        allowed=true; visible=false; tested=0
+        unit.GetComponentID=function()return {} end
+        CombatManager={IsAttackChangeWarState=function(_,x,y)
+            assert(visible and x==104 and y==40)
+            return forcesWar and {1} or {}
+        end}
+        PlayersVisibility[0].IsVisible=function()return visible end
+        Map.GetUnitsAt=function()
+            assert(visible,"queried hidden units")
+            if not occupied and not enemy then return nil end
+            local once=true
+            return {Units=function()return function()
+                if once then once=false;return {
+                    GetType=function()return enemy and 2 or 1 end,
+                    GetOwner=function()return enemy and 63 or 0 end} end
+            end end}
+        end
+        Map.GetPlotByIndex=function(i)return {GetX=function()return i==2 and 92 or 104 end,
+                    GetY=function()return i==2 and 37 or 40 end}end
+        GameInfo.Units[2]={UnitType="UNIT_WARRIOR",Combat=20}
+        UnitManager.CanStartOperation=function(u,op,_,p)
+            assert(u==unit and op==1 and p[2]==104 and p[3]==40 and p[4]==2)
+            tested=tested+1
+            return allowed
+        end
+        UnitManager.RequestOperation=function(u,op,p)
+            assert(u==unit and op==1 and p[2]==104 and p[3]==40 and p[4]==2)
+            actions=actions+1
+        end
+    """)
+    vm.execute(status)
+    estimate = lq.parse_pathing_estimate(
+        run(lq.build_pathing_estimate_query(4456463, 104, 40))
+    )
+    assert vm.globals().actions == 0
+    result = run(lq.build_move_unit(4456463, 104, 40))
+    if reason:
+        assert estimate.turns == -4 and estimate.blocked_by == reason
+        assert result[0].startswith("ERR:" + reason + "|") and vm.globals().actions == 0
+    else:
+        assert estimate.turns == 1 and estimate.reachable_this_turn == 1
+        assert result[0].startswith("OK:MOVING_TO|104,40|")
+        assert vm.globals().tested == 2 and vm.globals().actions == 1
+
+
+def test_missionary_late_departure_observed_without_replaying_or_redirecting(
+    monkeypatch,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from civ_mcp.readback import check_move
+
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    conn = AsyncMock()
+    conn.execute_write.return_value = ["MOVE_QUEUE|NONE"]
+    origin = ["POS|105|39|4"]
+    conn.execute_read.side_effect = [origin] * 6 + [["POS|106|41|0"]]
+    result, position = asyncio.run(
+        check_move(
+            conn,
+            "MOVING_TO|112,49|frame:212,0|from:105,39|unit:4456463",
+            4456463,
+            112,
+            49,
+        )
+    )
+    assert "PARTIAL_MOVE" in result and (position.x, position.y) == (106, 41)
+    assert "ARRIVED" not in result
+    conn.execute_write.assert_awaited_once()
+    assert all(
+        "RequestOperation" not in call.args[0]
+        for call in conn.execute_write.await_args_list
+        + conn.execute_read.await_args_list
+    )

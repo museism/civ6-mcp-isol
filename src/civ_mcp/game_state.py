@@ -469,10 +469,7 @@ class GameState:
     async def fortify_unit(self, unit_index: int) -> str:
         lua = lq.build_fortify_unit(unit_index)
         lines = await self.conn.execute_write(lua)
-        result = _action_result(lines)
-        if result.startswith("SLEEP_REQUESTED"):
-            return "SLEEP_REQUESTED|This unit cannot fortify. Verify its state in get_units."
-        return result
+        return _action_result(lines)
 
     async def skip_unit(self, unit_index: int) -> str:
         if type(unit_index) is not int or unit_index < 0:

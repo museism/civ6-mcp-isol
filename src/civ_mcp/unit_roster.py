@@ -114,6 +114,8 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         # These UI-only hints were computed at a different position or time.
         unit.ready_to_move = None
         unit.queued_destination = None
+        unit.stationary_actions = None
+        unit.embarked = False
         unit.can_upgrade = unit.needs_promotion = False
         unit.valid_improvements.clear()
         unit.nearby_goody_huts.clear()

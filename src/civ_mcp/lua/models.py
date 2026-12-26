@@ -230,6 +230,8 @@ class UnitInfo:
     ready_to_move: bool | None = None
     from_simulation: bool = False
     queued_destination: str | None = None
+    stationary_actions: list[str] | None = None
+    embarked: bool = False
 
 
 @dataclass

@@ -286,6 +286,11 @@ def narrate_units(
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
+        if u.embarked:
+            status += " [已登船]" if zh else " [embarked]"
+        if u.stationary_actions is not None and not u.queued_destination:
+            options = ", ".join(u.stationary_actions) or ("无" if zh else "none")
+            status += f" [可原地执行 {options}]" if zh else f" [in place: {options}]"
         if u.queued_destination:
             status += f" [ROUTE_QUEUED → ({u.queued_destination})]"
         if u.from_simulation:

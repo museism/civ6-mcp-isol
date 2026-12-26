@@ -159,3 +159,58 @@ def test_refused_action_never_displays_a_prediction_as_a_result(battlefield):
     text = asyncio.run(game.attack_unit(2490384, 118, 53))
     assert "ATTACK_REJECTED" in text and "preview" not in text
     assert vm.globals().orders == 1 and conn.execute_write.await_count == 1
+
+
+@pytest.mark.parametrize("embarked", [True, False])
+def test_available_in_place_actions_match_the_order_and_never_substitute_sleep(
+    battlefield, embarked
+):
+    vm, run = battlefield
+    vm.globals().at_sea = embarked
+    vm.execute("""
+        knight.IsEmbarked=function()return at_sea end
+        GameInfo.UnitOperations={UNITOPERATION_ALERT={Hash=51},UNITOPERATION_FORTIFY={Hash=52},
+            UNITOPERATION_SLEEP={Hash=53},UNITOPERATION_HEAL={Hash=54},UNITOPERATION_SKIP_TURN={Hash=55}}
+        UnitManager.CanStartOperation=function(u,hash,_,visibility)
+            if visibility then return true end
+            return hash==53 or hash==55 or not at_sea
+        end
+        UnitManager.RequestOperation=function(u,hash)
+            orders=orders+1
+            dispatched=hash
+        end
+    """)
+    unit = lq.parse_units_response(run(lq.build_units_query()))[0]
+    assert unit.embarked is embarked
+    assert unit.stationary_actions == (
+        ["sleep", "skip"] if embarked else ["alert", "fortify", "heal", "sleep", "skip"]
+    )
+    assert vm.globals().orders == 0
+    for i, (action, hash_id) in enumerate(
+        [("alert", 51), ("fortify", 52), ("heal", 54)], start=1
+    ):
+        command = getattr(lq, f"build_{action}_unit")(2490384)
+        result = run(command)
+        if embarked:
+            assert result[0].startswith(f"ERR:CANNOT_{action.upper()}|")
+            assert vm.globals().orders == 0
+        else:
+            assert result[0].startswith(f"OK:{action.upper()}_REQUESTED|")
+            assert vm.globals().orders == i and vm.globals().dispatched == hash_id
+
+
+def test_no_unproven_or_disabled_stance_suggestions(battlefield):
+    vm, run = battlefield
+    vm.execute("""
+        knight.GetDamage=function()return 0 end
+        GameInfo.UnitOperations={UNITOPERATION_HEAL={Hash=54},UNITOPERATION_ALERT={Hash=51}}
+        UnitManager.CanStartOperation=function(u,k,_,visibility)
+            if k==51 then error("unsupported") end
+            return true
+        end
+    """)
+    unit = lq.parse_units_response(run(lq.build_units_query()))[0]
+    assert unit.stationary_actions == []
+    assert run(lq.build_heal_unit(2490384))[0].startswith("ERR:FULL_HP")
+    assert run(lq.build_alert_unit(2490384))[0].startswith("ERR:UNIT_ORDER_UNAVAILABLE")
+    assert vm.globals().orders == 0

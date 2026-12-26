@@ -25,6 +25,7 @@ from civ_mcp.lua.models import (
 )
 from civ_mcp.lua.movement import QUEUED_DESTINATION
 from civ_mcp.lua.popup import TURN_POPUP_PROBE
+from civ_mcp.lua.stances import STANCES, available_stances
 from civ_mcp.lua.unit_combat import ATTACK_TARGETS
 
 
@@ -33,6 +34,7 @@ def build_units_query() -> str:
     return (
         ATTACK_TARGETS
         + QUEUED_DESTINATION
+        + STANCES
         + """
 local id = Game.GetLocalPlayer()
 -- Auto-exploration does not go through move_unit. Recheck visible villages
@@ -223,7 +225,7 @@ for i, u in Players[id]:GetUnits():Members() do
             end
             if #meList > 0 then validImps = table.concat(meList, ";") end
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or ""))
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u))
     end
 end
 if Game.GetCurrentGameTurn then
@@ -371,29 +373,6 @@ print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 
 
-def build_fortify_unit(unit_index: int) -> str:
-    return f"""
-{_lua_get_unit(unit_index)}
-if unit:GetFortifyTurns() > 0 then
-    print("OK:ALREADY_FORTIFIED|Fortify turns: " .. unit:GetFortifyTurns())
-    print("{SENTINEL}"); return
-end
-if UnitManager.CanStartOperation(unit, UnitOperationTypes.FORTIFY, nil, true) then
-    if UnitManager.RequestOperation(unit, UnitOperationTypes.FORTIFY) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
-    print("OK:FORTIFY_REQUESTED")
-else
-    local sleepOp = GameInfo.UnitOperations["UNITOPERATION_SLEEP"]
-    if sleepOp and UnitManager.CanStartOperation(unit, sleepOp.Hash, nil, true) then
-        if UnitManager.RequestOperation(unit, sleepOp.Hash) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
-        print("OK:SLEEP_REQUESTED")
-    else
-        {_bail("ERR:CANNOT_FORTIFY|Unit cannot fortify or sleep")}
-    end
-end
-print("{SENTINEL}")
-"""
-
-
 def _skip_guard(turn: int, *, in_game: bool = False) -> str:
     """Check the turn in the same VM and frame as the orders it protects."""
     expected = lua_int(turn)
@@ -510,53 +489,6 @@ if not UnitManager.CanStartOperation(unit, hash, nil, nil) then
 end
 if UnitManager.RequestOperation(unit, hash, {{}}) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
 print("OK:EXPLORE_REQUESTED|" .. unit:GetX() .. "," .. unit:GetY())
-print("{SENTINEL}")
-"""
-
-
-def build_heal_unit(unit_index: int) -> str:
-    """Fortify until healed (InGame context). Distinct from plain fortify."""
-    return f"""
-{_lua_get_unit(unit_index)}
-local hp = unit:GetMaxDamage() - unit:GetDamage()
-local maxHP = unit:GetMaxDamage()
-if hp >= maxHP then {_bail_lua('"ERR:FULL_HP|Unit already at full health (" .. hp .. "/" .. maxHP .. ")"')} end
-local healHash = GameInfo.UnitOperations["UNITOPERATION_HEAL"].Hash
-if UnitManager.CanStartOperation(unit, healHash, nil, nil) then
-    if UnitManager.RequestOperation(unit, healHash, {{}}) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
-    print("OK:HEAL_REQUESTED|HP:" .. hp .. "/" .. maxHP)
-else
-    {_bail("ERR:CANNOT_HEAL|Unit cannot fortify-until-healed")}
-end
-print("{SENTINEL}")
-"""
-
-
-def build_alert_unit(unit_index: int) -> str:
-    """Put unit on alert — sleeps but auto-wakes when enemy enters sight (InGame context)."""
-    return f"""
-{_lua_get_unit(unit_index)}
-if UnitManager.CanStartOperation(unit, UnitOperationTypes.ALERT, nil, nil) then
-    if UnitManager.RequestOperation(unit, UnitOperationTypes.ALERT, {{}}) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
-    print("OK:ALERT_REQUESTED|" .. unit:GetX() .. "," .. unit:GetY())
-else
-    {_bail("ERR:CANNOT_ALERT|Unit cannot be put on alert")}
-end
-print("{SENTINEL}")
-"""
-
-
-def build_sleep_unit(unit_index: int) -> str:
-    """Put unit to sleep — stays until manually woken (InGame context)."""
-    return f"""
-{_lua_get_unit(unit_index)}
-local sleepHash = GameInfo.UnitOperations["UNITOPERATION_SLEEP"].Hash
-if UnitManager.CanStartOperation(unit, sleepHash, nil, nil) then
-    if UnitManager.RequestOperation(unit, sleepHash, {{}}) == false then {_bail("ERR:UNIT_ORDER_REFUSED|Check get_units.")} end
-    print("OK:SLEEP_REQUESTED|" .. unit:GetX() .. "," .. unit:GetY())
-else
-    {_bail("ERR:CANNOT_SLEEP|Unit cannot sleep")}
-end
 print("{SENTINEL}")
 """
 
@@ -1020,6 +952,10 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 valid_improvements=valid_imps,
                 religion=religion,
                 nearby_goody_huts=nearby_goody_huts,
+                stationary_actions=available_stances(parts[20])
+                if len(parts) > 20
+                else None,
+                embarked=len(parts) > 21 and parts[21] == "EMBARKED",
                 queued_destination=parts[19]
                 if len(parts) > 19 and re.fullmatch(r"\d+,\d+", parts[19])
                 else None,

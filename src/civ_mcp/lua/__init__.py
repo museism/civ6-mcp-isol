@@ -286,6 +286,12 @@ from civ_mcp.lua.religion import (  # noqa: F401
     parse_religion_beliefs_response,
     parse_religion_status_response,
 )
+from civ_mcp.lua.stances import (  # noqa: F401
+    build_alert_unit,
+    build_fortify_unit,
+    build_heal_unit,
+    build_sleep_unit,
+)
 from civ_mcp.lua.tech import (  # noqa: F401
     build_set_civic,
     build_set_civic_gamecore,
@@ -300,15 +306,12 @@ from civ_mcp.lua.unit_combat import (  # noqa: F401
     build_combat_estimate_query,
 )
 from civ_mcp.lua.units import (  # noqa: F401
-    build_alert_unit,
     build_automate_explore,
     build_build_route,
     build_builder_tasks_query,
     build_delete_unit,
     build_fog_neighbor_query,
     build_fortify_remaining_units,
-    build_fortify_unit,
-    build_heal_unit,
     build_improve_tile,
     build_post_move_visibility_query,
     build_remove_feature,
@@ -317,7 +320,6 @@ from civ_mcp.lua.units import (  # noqa: F401
     build_sacrifice_builder_charges,
     build_skip_remaining_units,
     build_skip_unit,
-    build_sleep_unit,
     build_threat_scan_query,
     build_tile_work_query,
     build_unit_charge_query,

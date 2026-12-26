@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, _lua_get_city, lua_int
+from civ_mcp.lua.combat_events import WATCH_COMBAT
 
 # Target metadata contains range and modifier arrays too. Only entries
 # explicitly marked MODIFIER_IS_TARGET refer to attackable plots.
@@ -95,6 +96,7 @@ def build_city_attack(
     kind = "DISTRICT" if district else "CITY"
     return (
         STRIKE_TARGETS
+        + WATCH_COMBAT
         + f"""
 {_lua_get_city(city_id)}
 local plot=Map.GetPlot({x},{y})
@@ -109,9 +111,10 @@ local u=entry.unit
 local hp=u:GetMaxDamage()-u:GetDamage()
 local sourceName=Locale.Lookup(pCity:GetName()):gsub("|","/")
 local data="OK:{kind}_RANGE_ATTACK|"..sourceName.." -> "..GameInfo.Units[u:GetType()].UnitType..
-    "@{x},{y}|pre_hp:"..hp.."/"..u:GetMaxDamage().."|shooter:"..Game.GetCurrentGameTurn()..
+    "@{x},{y}"..tryWatch(entry.source,u).."|pre_hp:"..hp.."/"..u:GetMaxDamage().."|shooter:"..Game.GetCurrentGameTurn()..
     ","..me..",{kind},"..entry.source:GetID().."|defender:"..u:GetOwner()..","..u:GetID()
 if CityManager.RequestCommand(entry.source,CityCommandTypes.RANGE_ATTACK,entry.params)==false then
+    cancelWatch()
     {_bail("ERR:ATTACK_REJECTED|Check get_cities before acting.")}
 end
 print(data)

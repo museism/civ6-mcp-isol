@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from civ_mcp.lua._helpers import SENTINEL
+from civ_mcp.lua._helpers import GAME_FINISHED, SENTINEL
 from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, TURN_POPUP_PROBE
 from civ_mcp.settings import simplified_chinese
 from civ_mcp.turn_panels import panel_guidance
@@ -102,12 +102,14 @@ def current_order() -> OrderWindow | None:
 
 _CONTROL = (
     TURN_POPUP_PROBE
+    + GAME_FINISHED
     + f"""
 local function check()
     local turn, me = Game.GetCurrentGameTurn(), Game.GetLocalPlayer()
     if type(turn) ~= "number" or type(me) ~= "number" or me < 0 then return end
     local p = Players[me]
     if not p or not ContextPtr or not UI then return end
+    if gameFinished(me) then return "FINISHED" end
     local panel = turnPopup()
     if panel then return panel .. "|" .. turn .. "|" .. me end
     if p:IsTurnActive() ~= true or UI.HasSentTurnComplete() ~= false
@@ -163,6 +165,10 @@ async def authorize_order(gs: GameState) -> OrderWindow:
                 "TURN_CHANGED | Check get_game_overview. No order submitted."
             )
         busy_player = int(busy[2])
+    if result == "FINISHED":
+        raise OrderPaused(
+            "GAME OVER | Check get_game_overview for the result. No order submitted."
+        )
     match = re.fullmatch(r"READY\|([0-9]{1,10})\|([0-9]{1,2})", result)
     if match:
         if (
@@ -210,7 +216,13 @@ def guard_order(order: OrderWindow, code: str, *, ingame: bool) -> str:
     return f"""
 do
     {POPUP_VISIBILITY if check_panels else ""}
+    {GAME_FINISHED}
     local player = Game.GetLocalPlayer()
+    if gameFinished(player) then
+        print("CIV6_GAME_FINISHED")
+        print("{SENTINEL}")
+        return
+    end
     if Game.GetCurrentGameTurn() ~= {order.turn} or player ~= {order.player}
         or not Players[player] or Players[player]:IsTurnActive() ~= true{sent} then
         print("CIV6_ORDER_INTERRUPTED")

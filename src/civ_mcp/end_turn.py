@@ -192,6 +192,11 @@ async def _turn_guard_message(
         (s.split("|", 1)[1] for s in lines if s.startswith("TURN_BLOCKED|")),
         "UNKNOWN",
     )
+    if reason == "GAME_OVER":
+        return (
+            await _official_result(gs)
+            or "RESULT_UNCONFIRMED | Game ended during the request. Check get_game_overview. No turn submitted."
+        )
     if reason == "TURN_CHANGED" and turn is not None:
         return await _turn_changed(gs, turn, await gs.get_core_turn())
     if reason == "DECISION" and turn is not None:

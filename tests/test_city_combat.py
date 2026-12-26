@@ -121,3 +121,65 @@ def test_post_strike_ui_lag_never_resends(siege, district, change, confirmed):
     assert ("damage dealt:32|defender_hp:68/100" in report) == confirmed, report
     assert ("COMBAT_UNCONFIRMED" in report) != confirmed
     assert "killed" not in report.lower()
+
+
+@pytest.mark.parametrize("district", [False, True])
+@pytest.mark.parametrize(
+    "signal,expected",
+    [
+        ("loss.fn(7,2818048,100,89);gone.fn(7,2818048)", "DEFENDER_DEFEATED"),
+        (
+            "death.fn({playerID=7,componentID=2818048,componentType=3})",
+            "DEFENDER_DEFEATED",
+        ),
+        ("loss.fn(7,2818048,94,89)", "defender_hp:6/100"),
+        ("gone.fn(7,2818048)", "TARGET_CLEARED"),
+        ("loss.fn(4,2818048,100,89);gone.fn(7,2818048)", "TARGET_CLEARED"),
+        ("loss.fn(7,0,100,89);gone.fn(7,2818048)", "TARGET_CLEARED"),
+        ("loss.fn(7,2818048,100,10);gone.fn(7,2818048)", "TARGET_CLEARED"),
+        ("turn=213;loss.fn(7,2818048,100,89);gone.fn(7,2818048)", "COMBAT_UNCONFIRMED"),
+        ("visible=false", "COMBAT_UNCONFIRMED"),
+        ("turnEnd.fn()", "TARGET_CLEARED"),
+        ("", "TARGET_CLEARED"),
+    ],
+)
+def test_last_hp_defender_disappears(siege, district, signal, expected):
+    vm, run = siege
+    vm.execute("""
+        local function event()
+            local ev={}
+            ev.Add=function(f)ev.fn=f end
+            ev.Remove=function(f)assert(f==ev.fn);ev.fn=nil end
+            return ev
+        end
+        loss,gone,death,turnEnd,anim=event(),event(),event(),event(),event()
+        ComponentType={UNIT=3}
+        Events={UnitDamageChanged=loss,UnitRemovedFromMap=gone,UnitKilledInCombat=death,
+            LocalPlayerTurnEnd=turnEnd,CombatVisBegin=anim}
+        damage=89
+    """)
+    conn = AsyncMock()
+
+    def in_game(script):
+        rows = run(script)
+        if "CityManager.RequestCommand" in script:
+            vm.execute(signal)
+            vm.execute("""
+                Map.GetUnitsAt=function()end
+                Players[7].GetUnits=function()return {Members=function()return ipairs({})end}end
+            """)
+        return rows
+
+    conn.execute_write.side_effect = in_game
+    conn.execute_read.side_effect = run
+    game = GameState(conn)
+    game.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    result = asyncio.run(game.city_attack(65536, 77, 40, district=district))
+    assert expected in result, result
+    assert ("DEFENDER_DEFEATED" in result) == (expected == "DEFENDER_DEFEATED")
+    if expected in {"TARGET_CLEARED", "COMBAT_UNCONFIRMED"}:
+        assert "damage dealt" not in result
+    assert vm.globals().orders == 1
+    assert vm.eval(
+        "not loss.fn and not death.fn and not gone.fn and not turnEnd.fn and not anim.fn and not __civmcp_attack"
+    )

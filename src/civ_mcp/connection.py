@@ -344,7 +344,11 @@ class GameConnection:
                         raise BindingError("当前对局已切换或身份无法确认，已暂停访问。")
                     lines = lines[lines.index(_ALLOWED) + 1 :]
                 if order is not None:
-                    if "CIV6_ORDER_INTERRUPTED" in lines:
+                    if "CIV6_GAME_FINISHED" in lines:
+                        order.interrupted = (
+                            "GAME OVER | Check get_game_overview. No more orders."
+                        )
+                    elif "CIV6_ORDER_INTERRUPTED" in lines:
                         order.interrupted = "TURN_CHANGED | Control changed during the request. Check get_game_overview. Do not repeat the order."
                     elif "CIV6_ORDER_PANEL" in lines:
                         order.interrupted = "ORDER_PAUSED | A panel appeared. Use recover_turn and verify the last order before continuing."

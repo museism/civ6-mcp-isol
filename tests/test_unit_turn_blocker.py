@@ -425,3 +425,12 @@ def test_persistent_reminder_is_only_handled_once(unit_turn):
     gs.get_world_congress = AsyncMock(return_value=SimpleNamespace(is_in_session=False))
     asyncio.run(end_turn._resolve_local_blockers(gs, 28))
     assert vm.eval("cleared==1 and submissions==0")
+
+
+def test_official_winner_after_preflight_stops_end_turn(unit_turn):
+    vm, run = unit_turn
+    vm.execute("first=0;canEnd=true")
+    assert run(build_turn_probe(28, None)) == ["BACKGROUND|CLEAR"]
+    vm.execute("Game.GetWinningTeam=function()return 0,4 end")
+    assert run(build_checked_end_turn(28, None, "CLEAR")) == ["TURN_BLOCKED|GAME_OVER"]
+    assert vm.globals().submissions == 0

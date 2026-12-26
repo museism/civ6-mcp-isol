@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from civ_mcp.lua._helpers import SENTINEL, _bail, lua_int, lua_str
+from civ_mcp.lua._helpers import GAME_FINISHED, SENTINEL, _bail, lua_int, lua_str
 from civ_mcp.lua.models import DiplomacySession
 from civ_mcp.lua.notifications import LAST_DECISION_CHECK, build_end_turn
 from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, popup_check
@@ -106,10 +106,12 @@ def _guard(turn: int, session: DiplomacySession | None) -> str:
     return (
         POPUP_VISIBILITY
         + CHECK_UNIT_ORDERS
+        + GAME_FINISHED
         + f"""
 local function checkTurn()
     local me = Game.GetLocalPlayer()
     if Game.GetCurrentGameTurn() ~= {lua_int(turn)} then return nil, "TURN_CHANGED" end
+    if gameFinished(me) then return nil,"GAME_OVER" end
     if naturalWonderVisible() then return nil, "NATURAL_WONDER" end
     if {popup_check("DiplomacyActionView")} then return nil, "DIPLOMACY_VIEW" end
     if {PROTECTED_VISIBLE} then return nil, "DECISION" end

@@ -61,6 +61,7 @@ if turn=={self.turn} and me=={self.player} then
                     break
                 end
             end
+            if not found then print("TARGET_ABSENT|{owner}|{uid}") end
         end
     end)
     if Game.GetCurrentGameTurn()==turn and Game.GetLocalPlayer()==me then

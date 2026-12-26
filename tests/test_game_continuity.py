@@ -172,3 +172,121 @@ def test_reconnect_reconcile_and_continue(simulation, mode):
             assert [r["turn"] for r in rows if r.get("is_agent")] == list(range(23, 31))
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("winner,outcome", [(0, "VICTORY"), (1, "DEFEAT")])
+def test_winner_during_ai_processing_stops_this_session(simulation, winner, outcome):
+    """The result can arrive without any change in the player's turn number."""
+    engine, store, thread = simulation
+
+    async def run():
+        async with Client(server.mcp) as client:
+
+            async def tool(name, **kw):
+                return await client.call_tool(name, kw, meta={"thread_id": thread})
+
+            assert not (await tool("get_game_overview")).is_error
+            engine.lua.globals().winner = winner
+            engine.lua.execute("""
+                hold=true
+                GameInfo.Victories[4]={VictoryType="VICTORY_RELIGIOUS"}
+                Game.GetWinningTeam=function()if submitted then return winner,4 end end
+            """)
+            result = await tool(
+                "end_turn",
+                expected_turn=23,
+                tactical="test",
+                strategic="test",
+                tooling="test",
+                planning="test",
+                hypothesis="test",
+            )
+            msg = result.content[0].text
+            assert f"GAME OVER — {outcome}" in msg and "宗教胜利" in msg, msg
+            assert store.pending_turn(store.lookup(thread)) is None
+            assert engine.lua.eval("turn==23 and requests==1")
+            assert "GAME OVER" in (await tool("get_turn_status")).content[0].text
+            blocked = await tool("unit_action", unit_id=65536, action="skip")
+            assert blocked.is_error and "GAME OVER" in blocked.content[0].text
+            for name, args in (
+                (
+                    "respond_to_diplomacy",
+                    {"other_player_id": 1, "response": "POSITIVE"},
+                ),
+                ("respond_to_trade", {"other_player_id": 1, "accept": True}),
+                ("city_action", {"city_id": 65536, "action": "keep"}),
+                ("queue_wc_votes", {"votes": "[]"}),
+                ("dismiss_popup", {}),
+            ):
+                refused = await tool(name, **args)
+                assert refused.is_error and "GAME OVER" in refused.content[0].text
+            assert engine.lua.eval("requests==1")
+
+    asyncio.run(run())
+
+
+def test_mixed_settlements_over_reconnects(simulation):
+    """Repeat the same MCP sequence in fresh processes and lose several replies."""
+    _exercise_settlements(simulation, 12)
+
+
+def _exercise_settlements(simulation, count):
+    engine, store, thread = simulation
+
+    async def run():
+        async def call(name, **params):
+            reply = await client.call_tool(name, params, meta={"thread_id": thread})
+            return reply, reply.content[0].text
+
+        first = 23
+        for i in range(count):
+            turn = first + i
+            async with Client(server.mcp, mode="auto" if i % 2 else "legacy") as client:
+                state, view = await call("get_game_overview")
+                assert not state.is_error and view.startswith(
+                    (f"回合 {turn} ", f"回合 {turn}/")
+                ), view
+                hold = i % 6 == 3
+                lost = i % 6 == 1
+                engine.lua.globals().hold = hold
+                engine.fail_receipt = lost
+                result, text = await call(
+                    "end_turn",
+                    expected_turn=turn,
+                    tactical=f"plan-{turn}",
+                    strategic="a",
+                    planning="b",
+                    tooling="c",
+                    hypothesis="d",
+                )
+                if lost:
+                    assert result.is_error and "TURN_CHECK_REQUIRED" in text, text
+                elif hold:
+                    assert not result.is_error and "TURN_PROCESSING" in text, text
+                    assert "TURN_PROCESSING" in (await call("recover_turn"))[1]
+                    engine.lua.execute("turn=turn+1;submitted=false;hold=false")
+                else:
+                    assert (
+                        not result.is_error and f"Turn {turn} -> {turn + 1}" in text
+                    ), text
+            scope = store.lookup(thread)
+            if lost or hold:
+                assert store.pending_turn(scope).turn == turn
+                async with Client(server.mcp) as client:
+                    assert "TURN_ADVANCED" in (await call("get_game_overview"))[1]
+                    assert f"Turn {turn} -> {turn + 1}" in (await call("end_turn"))[1]
+            assert store.pending_turn(scope) is None
+            assert engine.lua.eval(
+                f"log[{turn}]==1 and turn=={turn + 1} and requests=={i + 1}"
+            )
+        records = [
+            json.loads(row)
+            for row in diary.diary_path("test", 10, scope.run_id)
+            .read_text(encoding="utf8")
+            .splitlines()
+        ]
+        assert [row["turn"] for row in records if row.get("is_agent")] == list(
+            range(first, first + count)
+        )
+
+    asyncio.run(run())

@@ -297,7 +297,10 @@ class GameState:
 
     async def get_victory_progress(self) -> lq.VictoryProgress:
         lines = await self._victory_query(lq.build_victory_progress_query())
-        return lq.parse_victory_progress_response(lines)
+        report = lq.parse_victory_progress_response(lines)
+        if report.game_over is not None:
+            self._last_game_over = report.game_over
+        return report
 
     async def get_cities(self) -> tuple[list[lq.CityInfo], list[str]]:
         lines = await self.conn.execute_write(lq.build_cities_query())
@@ -1613,7 +1616,10 @@ class GameState:
 
     async def get_religion_status(self) -> lq.ReligionStatus:
         lines = await self._victory_query(lq.build_religion_status_query())
-        return lq.parse_religion_status_response(lines)
+        report = lq.parse_religion_status_response(lines)
+        if report.game_over is not None:
+            self._last_game_over = report.game_over
+        return report
 
     async def reject_great_person(self, individual_id: int) -> str:
         lua = lq.build_reject_great_person(individual_id)

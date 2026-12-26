@@ -438,6 +438,17 @@ local xpNeeded = exp:GetExperienceForNextLevel()"""
 
 # EndGameMenu uses both values returned by GetWinningTeam. Team 0 and
 # victory index 0 are valid. This fragment also works in GameCore (no UI).
+# A victory can arrive while a client is reading targets or taking a
+# snapshot. One More Turn can leave IsTurnActive true after that point.
+GAME_FINISHED = """
+local function gameFinished(me)
+    local ok,winner=pcall(function() return Game.GetWinningTeam() end)
+    if ok and type(winner)=="number" and winner>=0 then return true end
+    local known,alive=pcall(function() return Players[me]:IsAlive() end)
+    return known and alive==false
+end
+"""
+
 _LUA_WINNER = """
 local me = Game.GetLocalPlayer()
 local winTeam, victoryType = -1, "Unknown"

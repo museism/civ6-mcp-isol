@@ -18,6 +18,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from civ_mcp import autosave, game_launcher, heartbeat, load_screen
+from civ_mcp import lua as lq
 from civ_mcp.binding import (
     BindingError,
     BindingStore,
@@ -743,6 +744,19 @@ async def _session_middleware(
         session.ending_turn = ending
 
     async def run(authorized: ServerRequestContext) -> HandlerResult:
+        if (
+            mutating
+            and not ending
+            and name not in _GAME_TRANSITIONS
+            and name != "launch_game"
+            and isinstance(
+                getattr(authorized.lifespan_context.game, "_last_game_over", None),
+                lq.GameOverStatus,
+            )
+        ):
+            raise OrderPaused(
+                "GAME OVER | No further game orders. Check get_game_overview for the outcome."
+            )
         if not is_order:
             return await call_next(authorized)
         try:

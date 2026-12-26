@@ -232,3 +232,26 @@ def test_busy_preflight_waits_only_for_the_original_turn(world, monkeypatch, adv
         assert asyncio.run(authorize_order(gs)).turn == 28
     assert gs.conn.execute_write.await_count == 2
     assert vm.globals().commands == 0
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "Game.GetWinningTeam=function()return 0,4 end",
+        "Game.GetWinningTeam=function()return 1,1 end",
+        "Players[0].IsAlive=function()return false end",
+    ],
+)
+def test_result_before_or_between_preflight_and_dispatch_stops_orders(world, outcome):
+    vm, game, execute = world
+    approved = asyncio.run(authorize_order(game))
+    vm.execute(outcome)
+    # Some victory screens leave the current player active.
+    with pytest.raises(OrderPaused, match="GAME OVER"):
+        asyncio.run(authorize_order(game))
+    for ingame in (True, False):
+        script = guard_order(
+            approved, 'commands=commands+1;print("---END---")', ingame=ingame
+        )
+        assert execute(script) == ["CIV6_GAME_FINISHED"]
+    assert vm.globals().commands == 0

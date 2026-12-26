@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, _bail_lua, _lua_get_unit, lua_int
+from civ_mcp.lua.combat_events import WATCH_COMBAT
 
 # SelectedUnit uses GetReachableTargets for melee indicators. UnitPanel
 # simulates combat against a specific target to preview actual modifiers.
@@ -124,12 +125,13 @@ def build_attack_unit(unit_index: int, target_x: int, target_y: int) -> str:
     """Capture all inputs before the one dispatch, even if combat removes a unit."""
     return (
         _prepare(unit_index, target_x, target_y)
+        + WATCH_COMBAT
         + f"""
 local maxhp=enemy:GetMaxDamage()
 local hp=maxhp-enemy:GetDamage()
 local mine=unit:GetMaxDamage()-unit:GetDamage()
 local receipt="OK:"..kind.."|target:"..GameInfo.Units[enemy:GetType()].UnitType..
-    " at ("..tile:GetX()..","..tile:GetY()..")|pre_hp:"..hp.."/"..maxhp.."|your pre_hp:"..mine
+    " at ("..tile:GetX()..","..tile:GetY()..")"..(unit.GetAttacksRemaining and tryWatch(unit,enemy) or "").."|pre_hp:"..hp.."/"..maxhp.."|your pre_hp:"..mine
 local attacks=unit.GetAttacksRemaining and unit:GetAttacksRemaining()
 if type(attacks)=="number" and attacks>0 then
     receipt=receipt.."|source:"..unit:GetX()..","..unit:GetY()..","..mine..","..unit:GetMovesRemaining()..
@@ -137,6 +139,7 @@ if type(attacks)=="number" and attacks>0 then
 end
 receipt=receipt.."|defender:"..enemy:GetOwner()..","..enemy:GetID()
 if UnitManager.RequestOperation(unit,op,params)==false then
+    cancelWatch()
     {_bail("ERR:ATTACK_REJECTED|Check get_units before acting.")}
 end
 print(receipt)

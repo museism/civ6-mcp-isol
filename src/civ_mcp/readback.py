@@ -13,6 +13,7 @@ from civ_mcp.binding import BindingError
 from civ_mcp.combat import CombatFrame, CombatOrigin
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.lua.charges import read_charge
+from civ_mcp.lua.combat_events import CombatWatch
 from civ_mcp.lua.movement import queued_move_query
 
 log = logging.getLogger(__name__)
@@ -191,6 +192,7 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
     # A Civ VI UI frame can keep showing both units' pre-combat HP.
     # Consult the simulation in that case, without issuing another action.
     effect = None
+    cleared = False
     if (
         frame
         and (post_hp is None or post_hp == pre_hp)
@@ -213,8 +215,35 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         if frame.valid(core):
             effect = origin.effect(core, x, y) if origin else None
             post_hp = _defender_hp(core, owner, unit_id, max_hp)
+            cleared = (
+                "EMPTY" in lines
+                and "UNSEEN" not in lines
+                and not any(row.startswith("UNIT|") for row in lines)
+                and f"TARGET_ABSENT|{owner}|{unit_id}" in core
+                and post_hp is None
+            )
+    watch = CombatWatch.parse(order)
+    event = None
+    if watch:
+        event_rows = await observe(
+            lambda: conn.execute_write(watch.collect()), lambda _: False, delays=()
+        )
+        hp, event = watch.verify(event_rows)
+        if "COMBAT_CHANGED" in lines:
+            event = None
+        elif hp is not None and post_hp in (None, pre_hp, hp):
+            post_hp = hp
+        elif hp is not None:
+            # Contradictory damage data cannot establish a defeat.
+            event = None
     if post_hp is not None and post_hp < pre_hp:
         summary = f"|damage dealt:{pre_hp - post_hp}|defender_hp:{post_hp}/{max_hp}"
+        if event:
+            summary += "|" + event
+    elif cleared:
+        summary = "|TARGET_CLEARED | The visible tile is empty in the UI and the simulation no longer places this target there. Cause unknown. Do not repeat."
+        if effect or event:
+            summary += "|" + (effect or event)
     else:
         reason = (
             "target tile no longer visible"
@@ -225,10 +254,8 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             if post_hp == pre_hp
             else "no matching observation"
         )
-        if effect:
-            summary = (
-                f"|{effect}|Defender outcome not observed. Do not repeat the attack."
-            )
+        if effect or event:
+            summary = f"|{effect or event}|Defender outcome not observed. Do not repeat the attack."
         elif spent(lines):
             summary = f"|ATTACK_USED ({reason}). Damage and outcome unknown. Do not repeat the attack."
         else:

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from civ_mcp import lua as lq
 from civ_mcp.binding import BindingError
+from civ_mcp.combat import CombatOrigin
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.lua.charges import read_charge
 
@@ -162,6 +163,32 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
     delays = (0.1, 0.25, 0.45, 0.9, 1.5) if actor else (0.1, 0.25, 0.45)
     lines = await observe(lambda: conn.execute_write(query), pending, delays=delays)
     post_hp = _defender_hp(lines, owner, unit_id, max_hp)
+    # A Civ VI UI frame can keep showing both units' pre-combat HP.
+    # Consult the simulation in that case, without issuing another action.
+    origin = CombatOrigin.parse(order)
+    effect = None
+    if (
+        origin
+        and (post_hp is None or post_hp == pre_hp)
+        and not spent(lines)
+        and "COMBAT_CHANGED" not in lines
+        and not any(row.startswith("ERR:") for row in lines)
+    ):
+        probe = origin.core_query(x, y)
+
+        def waiting(rows: list[str]) -> bool:
+            return (
+                origin.valid(rows)
+                and not origin.effect(rows, x, y)
+                and _defender_hp(rows, owner, unit_id, max_hp) in (None, pre_hp)
+            )
+
+        core = await observe(
+            lambda: conn.execute_read(probe), waiting, delays=(0.35, 0.75)
+        )
+        if origin.valid(core):
+            effect = origin.effect(core, x, y)
+            post_hp = _defender_hp(core, owner, unit_id, max_hp)
     if post_hp is not None and post_hp < pre_hp:
         summary = f"|damage dealt:{pre_hp - post_hp}|defender_hp:{post_hp}/{max_hp}"
     else:
@@ -174,7 +201,11 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             if post_hp == pre_hp
             else "no matching observation"
         )
-        if spent(lines):
+        if effect:
+            summary = (
+                f"|{effect}|Defender outcome not observed. Do not repeat the attack."
+            )
+        elif spent(lines):
             summary = f"|ATTACK_USED ({reason}). Damage and outcome unknown. Do not repeat the attack."
         else:
             summary = f"|COMBAT_UNCONFIRMED ({reason}). Check get_units and get_map_area before a new order."

@@ -405,7 +405,8 @@ local targetKey = "|defender:" .. enemyOwner .. "," .. enemy:GetID()
 pcall(function()
     local n=unit:GetAttacksRemaining()
     if type(n)=="number" and n>0 then
-        targetKey="|attacker:"..Game.GetCurrentGameTurn()..","..me..","..unit:GetID()..","..n..targetKey
+        local start="|source:"..ux..","..uy..","..(unit:GetMaxDamage()-unit:GetDamage())..","..unit:GetMovesRemaining()
+        targetKey=start.."|attacker:"..Game.GetCurrentGameTurn()..","..me..","..unit:GetID()..","..n..targetKey
     end
 end)
 local myHP = unit:GetMaxDamage() - unit:GetDamage()

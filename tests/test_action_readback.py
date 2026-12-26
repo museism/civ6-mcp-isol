@@ -441,3 +441,62 @@ def test_t191_knight_late_result_never_repeats_the_attack(game):
         "RequestOperation" not in call.args[0]
         for call in game.conn.execute_write.await_args_list
     )
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("enemy_hp=0;px=118;py=51;left=0", "ATTACK_USED"),
+        ("enemy_hp=13", "damage dealt:13"),
+        ("myhp=81", "damage taken:8"),
+        ("px=118;py=51", "UNIT_ADVANCED"),
+        ("player=1;left=0", "COMBAT_UNCONFIRMED"),
+        ("turn=202;enemy_hp=1", "COMBAT_UNCONFIRMED"),
+        ("visible=false;enemy_hp=1", "COMBAT_UNCONFIRMED"),
+        ("uid=16;left=0", "COMBAT_UNCONFIRMED"),
+        ("left=1", "COMBAT_UNCONFIRMED"),
+    ],
+)
+def test_t201_ui_precombat_frame_and_independent_core(game, change, expected):
+    vm = lua51.LuaRuntime()
+    vm.execute("""
+        turn,player,uid,left,px,py=201,0,2490384,1,118,52
+        enemy_hp,myhp,visible=26,89,true
+        Game={GetLocalPlayer=function()return player end,GetCurrentGameTurn=function()return turn end}
+        local u={GetID=function()return uid end,GetAttacksRemaining=function()return left end,
+            GetX=function()return px end,GetY=function()return py end,GetMovesRemaining=function()return 0 end,
+            GetMaxDamage=function()return 100 end,GetDamage=function()return 100-myhp end}
+        Players={[0]={GetUnits=function()return {Members=function()return ipairs({u}) end} end}}
+        PlayersVisibility={[0]={IsVisible=function()return visible end}}
+        Map={GetPlot=function()return {GetIndex=function()return 9 end} end,
+            GetUnitsAt=function()
+                assert(visible)
+                if enemy_hp==0 then return nil end
+                local once=true
+                return {Units=function()return function()
+                    if not once then return end
+                    once=false
+                    return {GetID=function()return 4063288 end,GetOwner=function()return 63 end,
+                        GetMaxDamage=function()return 100 end,GetDamage=function()return 100-enemy_hp end}
+                end end}
+            end}
+    """)
+    vm.execute(change)
+
+    def read(script):
+        lines = []
+        vm.globals().print = lines.append
+        vm.execute(script)
+        assert lines.pop() == lq.SENTINEL
+        return lines
+
+    game.conn.execute_read.side_effect = read
+    game.conn.execute_write.return_value = [
+        "ATTACKS_LEFT|201|0|2490384|1",
+        "UNIT|UNIT_WARRIOR|26/100|owner:63|id:4063288",
+    ]
+    order = "MELEE_ATTACK|target:UNIT_WARRIOR at (118,51)|pre_hp:26/100|source:118,52,89,1|attacker:201,0,2490384,1|defender:63,4063288"
+    report = asyncio.run(check_attack(game.conn, order, 118, 51))
+    assert expected in report and "killed" not in report.lower()
+    for method in [game.conn.execute_read, game.conn.execute_write]:
+        assert all("RequestOperation" not in c.args[0] for c in method.await_args_list)

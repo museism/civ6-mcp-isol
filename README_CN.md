@@ -200,7 +200,7 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 
 **指令回执。** 寻路结果会列出单位 ID 和目标坐标，步数从离开起点算起。`NO_STEP_THIS_TURN` 表示这条路线的第一步要等后续回合。`ROUTE_QUEUED` 表示游戏已有该目的地的移动指令，请保留队列。移动后查看 `now_at` 和 `moves_left`。遇到 `NO_DISPLACEMENT` 或结果未确认时，不要为测试连接而重发命令。
 
-**保留战术意图。** 远程武器只能发出远程攻击，射击不可用时不会改成移动。MCP 会分别检查射手的位置和目标的血量。`UNEXPECTED_DISPLACEMENT` 表示需要停手，上报原计划与实际位置。`QUEUE_UNKNOWN` 表示还无法核实已有路线，应保留原计划。
+**保留战术意图。** 远程武器只能发出远程攻击，射击不可用时不会改成移动。MCP 会分别检查射手的位置和目标的血量。`UNEXPECTED_DISPLACEMENT` 表示需要停手，上报原计划与实际位置。有移动力的单位也可能仍在排队。`QUEUE_EMPTY` 表示该帧已核实队列为空，`QUEUE_UNKNOWN` 表示尚未核实，应保留原计划。新移动指令不能覆盖另一个已确认的目的地。
 
 跳过只消耗本回合的移动力。驻防和疗伤需要单独下令。市中心有单位时，游戏仍会按实际规则检查购买位置和支付能力。MCP 会同时核实新增的单位或建筑，以及扣除的金币或信仰值。遇到 `PURCHASE_UNCONFIRMED` 时保留已有路线，不要为验证结果再买一次。
 
@@ -233,7 +233,7 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 | 训练单位 | `set_city_production(city_id=1, item_type="单位", item_name="勇士")` |
 | 购买建筑 | `purchase_item(city_id=1, item_type="建筑", item_name="纪念碑", yield_type="金币")` |
 
-请使用 `get_cities` 返回的实际城市编号。购买操作会立即消耗金币或信仰值。
+请使用 `get_cities` 返回的实际城市编号。用 `get_city_production` 查看金币和信仰值报价。使徒等只能购买的单位标有 `PURCHASE_ONLY`。只有标为“可购买”的报价在查询时通过了位置和支付能力检查。调用 `purchase_item` 时游戏会再次检查，购买会立即消耗金币或信仰值。
 
 ## 环境变量
 

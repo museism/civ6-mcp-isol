@@ -243,25 +243,87 @@ print("{SENTINEL}")
 """
 
 
+# ProductionPanel lists purchase commands separately from build operations.
+# An Apostle may be buyable even when the production queue cannot train one.
+_PURCHASE_QUOTE = """
+local function purchaseQuote(kind,item,yieldRow,faith,preview)
+    local buy=CityCommandTypes.PURCHASE
+    local params={[CityCommandTypes.PARAM_YIELD_TYPE]=yieldRow.Index}
+    local unit=kind=="UNIT"
+    if unit then
+        params[CityCommandTypes.PARAM_UNIT_TYPE]=item.Hash
+    else
+        params[CityCommandTypes.PARAM_BUILDING_TYPE]=item.Hash
+    end
+    if preview and CityManager.CanStartCommand(pCity,buy,true,params,false)~=true then return end
+    local cost,source,balance
+    if unit then
+        local formation=MilitaryFormationTypes.STANDARD_MILITARY_FORMATION
+        params[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=formation
+        cost=pCity:GetGold():GetPurchaseCost(yieldRow.Index,item.Hash,formation)
+    else
+        cost=pCity:GetGold():GetPurchaseCost(yieldRow.Index,item.Hash)
+    end
+    if faith then
+        source=Players[me]:GetReligion()
+        balance=source:GetFaithBalance()
+    else
+        source=Players[me]:GetTreasury()
+        balance=source:GetGoldBalance()
+    end
+    if type(cost)~="number" or not (cost>=0 and cost<2000000000) or type(balance)~="number" then return end
+    local canBuy,results=CityManager.CanStartCommand(pCity,buy,false,params,true)
+    local affordable=cost<=balance
+    if affordable and canBuy==true and source.CanAfford then
+        affordable=source:CanAfford(pCity:GetID(),item.Hash)==true
+    end
+    return {cost=cost,balance=balance,affordable=affordable,allowed=canBuy==true and affordable,
+        params=params,results=results}
+end
+"""
+
+
+_CATALOG = """
+local function price(kind,item,faith)
+    local yieldRow=GameInfo.Yields[faith and "YIELD_FAITH" or "YIELD_GOLD"]
+    if not yieldRow then return -1,"" end
+    local ok,q=pcall(purchaseQuote,kind,item,yieldRow,faith,true)
+    if not ok or not q then return -1,"" end
+    local state=q.allowed and "AVAILABLE" or (q.affordable and "BLOCKED" or "UNAFFORDABLE")
+    return math.floor(q.cost),state
+end
+
+local function listOption(kind,item,name,operationKey)
+    local production,turns=-1,0
+    if item.MustPurchase~=true and item.MustPurchase~=1 and bq:CanProduce(item.Hash,true) then
+        local params={[operationKey]=item.Hash}
+        if CityManager.CanStartOperation(pCity,CityOperationTypes.BUILD,params,true) then
+            turns=bq:GetTurnsLeft(item.Hash)
+            production=item.Cost
+            local ok,cost=pcall(function() return bq:GetProductionCost(item.Hash) end)
+            if ok and type(cost)=="number" and cost>0 then production=math.floor(cost) end
+        end
+    end
+    local gold,gstate,faith,fstate=-1,"",-1,""
+    if kind=="UNIT" or (item.IsWonder~=true and item.IsWonder~=1) then
+        gold,gstate=price(kind,item,false)
+        faith,fstate=price(kind,item,true)
+    end
+    if production>=0 or gold>=0 or faith>=0 then
+        print(table.concat({kind,name,production,turns,gold,"PRICES",gstate,faith,fstate},"|"))
+    end
+end
+"""
+
+
 def build_city_production_query(city_id: int) -> str:
     """Returns Lua that lists what the city can produce. Actual production setting
     needs the item type, so this is a two-step process: list, then set."""
     return f"""
 {_lua_get_city(city_id)}
 local bq = pCity:GetBuildQueue()
-local goldIdx = GameInfo.Yields["YIELD_GOLD"].Index
-local cityGold = pCity:GetGold()
-local function getGoldCost(hash, isUnit)
-    local ok, cost = pcall(function()
-        if isUnit then
-            return cityGold:GetPurchaseCost(goldIdx, hash, MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
-        else
-            return cityGold:GetPurchaseCost(goldIdx, hash, -1)
-        end
-    end)
-    if ok and cost and cost > 0 then return math.floor(cost) end
-    return -1
-end
+{_PURCHASE_QUOTE}
+{_CATALOG}
 -- Check Trader cap: game silently rejects Traders when count >= route capacity
 local pTrade = Players[me]:GetTrade()
 local traderCount = 0
@@ -272,42 +334,13 @@ local routeCap = pTrade:GetOutgoingRouteCapacity()
 local traderCapped = (traderCount >= routeCap)
 print("UNITS:")
 for unit in GameInfo.Units() do
-    if bq:CanProduce(unit.Hash, true) then
-        if unit.UnitType == "UNIT_TRADER" and traderCapped then
-            -- skip: game will silently reject (traders >= route capacity)
-        else
-            -- CanStartOperation catches missing strategic resources that CanProduce misses
-            local unitCheck = {{}}
-            unitCheck[CityOperationTypes.PARAM_UNIT_TYPE] = unit.Hash
-            local canStart = CityManager.CanStartOperation(pCity, CityOperationTypes.BUILD, unitCheck, true)
-            if canStart then
-                local t = bq:GetTurnsLeft(unit.Hash)
-                local gc = getGoldCost(unit.Hash, true)
-                local adjCost = unit.Cost
-                pcall(function() local c = bq:GetProductionCost(unit.Hash); if c > 0 then adjCost = math.floor(c) end end)
-                print("UNIT|" .. unit.UnitType .. "|" .. adjCost .. "|" .. t .. "|" .. gc)
-            end
-        end
+    if unit.UnitType~="UNIT_TRADER" or not traderCapped then
+        listOption("UNIT",unit,unit.UnitType,CityOperationTypes.PARAM_UNIT_TYPE)
     end
 end
 print("BUILDINGS:")
 for bldg in GameInfo.Buildings() do
-    if bq:CanProduce(bldg.Hash, true) then
-        -- CanStartOperation catches pillaged-district prerequisites that CanProduce misses
-        local bldgCheck = {{}}
-        bldgCheck[CityOperationTypes.PARAM_BUILDING_TYPE] = bldg.Hash
-        local canStart = CityManager.CanStartOperation(pCity, CityOperationTypes.BUILD, bldgCheck, true)
-        if canStart then
-            local t = bq:GetTurnsLeft(bldg.Hash)
-            local gc = -1
-            if not bldg.IsWonder then
-                gc = getGoldCost(bldg.Hash, false)
-            end
-            local adjCost = bldg.Cost
-            pcall(function() local c = bq:GetProductionCost(bldg.Hash); if c > 0 then adjCost = math.floor(c) end end)
-            print("BUILDING|" .. bldg.BuildingType .. "|" .. adjCost .. "|" .. t .. "|" .. gc)
-        end
-    end
+    listOption("BUILDING",bldg,bldg.BuildingType,CityOperationTypes.PARAM_BUILDING_TYPE)
 end
 print("DISTRICTS:")
 for dist in GameInfo.Districts() do
@@ -593,34 +626,17 @@ local item = GameInfo.{table_name}["{item_name}"]
 if item == nil then {_bail(f"ERR:ITEM_NOT_FOUND|{item_name}")} end
 local yieldRow = GameInfo.Yields["{yield_type}"]
 if yieldRow == nil then {_bail(f"ERR:YIELD_NOT_FOUND|{yield_type}")} end
-local tParams = {{}}
-tParams[CityCommandTypes.{param_key}] = item.Hash
-tParams[CityCommandTypes.PARAM_YIELD_TYPE] = yieldRow.Index
-if "{itype}" == "UNIT" then
-    tParams[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE] = MilitaryFormationTypes.STANDARD_MILITARY_FORMATION
-end
--- Let the same city command as ProductionPanel validate placement. A
--- same-class occupant of the city center says nothing about district spawns.
-local cost
-if "{itype}" == "UNIT" then
-    cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash, MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
-else
-    cost = pCity:GetGold():GetPurchaseCost(yieldRow.Index, item.Hash)
-end
 local isFaith = ("{yield_type}" == "YIELD_FAITH")
 {_PURCHASE_STATE}
-local balance = funds()
-if type(cost) ~= "number" or cost < 0 or type(balance) ~= "number" then
+{_PURCHASE_QUOTE}
+local quote=purchaseQuote("{itype}",item,yieldRow,isFaith,false)
+if not quote then
     {_bail("ERR:PRICE_UNCONFIRMED|Review get_city_production. No purchase requested.")}
 end
+local cost,balance,tParams=quote.cost,quote.balance,quote.params
 local suffix = isFaith and "f" or "g"
-local canBuy, results = CityManager.CanStartCommand(pCity, CityCommandTypes.PURCHASE, false, tParams, true)
-local source = isFaith and Players[me]:GetReligion() or Players[me]:GetTreasury()
-local affordable = cost <= balance
-if affordable and canBuy == true and source.CanAfford then
-    affordable = source:CanAfford(pCity:GetID(), item.Hash) == true
-end
-if canBuy ~= true or not affordable then
+if not quote.allowed then
+    local affordable,results=quote.affordable,quote.results
     local reasons = {{}}
     if type(results) == "table" then
         for _,v in pairs(results) do
@@ -865,6 +881,7 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
         parts = line.split("|")
         if len(parts) >= 3 and parts[0] in ("UNIT", "BUILDING", "DISTRICT", "PROJECT"):
             is_repair = len(parts) > 5 and parts[5] == "REPAIR"
+            prices = len(parts) >= 9 and parts[5] == "PRICES"
             repair_x = None
             repair_y = None
             if is_repair and parts[0] == "DISTRICT" and len(parts) > 6:
@@ -881,6 +898,10 @@ def parse_city_production_response(lines: list[str]) -> list[ProductionOption]:
                     is_repair=is_repair,
                     repair_x=repair_x,
                     repair_y=repair_y,
+                    purchase_only=prices and parts[2] == "-1",
+                    gold_state=parts[6] if prices else "",
+                    faith_cost=int(parts[7]) if prices else -1,
+                    faith_state=parts[8] if prices else "",
                 )
             )
     return options

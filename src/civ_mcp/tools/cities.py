@@ -3,6 +3,7 @@
 from mcp.server.mcpserver import Context
 
 from civ_mcp import narrate as nr
+from civ_mcp.settings import simplified_chinese
 from civ_mcp.tools.runtime import _get_camera, _get_game, _logged
 
 
@@ -27,14 +28,16 @@ async def get_city_production(ctx: Context, city_id: int) -> str:
     Args:
         city_id: City ID (from get_cities output)
 
-    Returns available units, buildings, and districts with production costs.
+    Shows production costs, gold and faith quotes, and current purchase eligibility.
+    PURCHASE_ONLY entries require purchase_item. Use the listed yield type.
+    BLOCKED and UNAFFORDABLE prices are for planning only.
     Call this when a city finishes building or to decide what to produce next.
     """
     gs = _get_game(ctx)
 
     async def _run():
         options = await gs.list_city_production(city_id)
-        return nr.narrate_city_production(options)
+        return nr.narrate_city_production(options, zh=simplified_chinese())
 
     return await _logged(ctx, "get_city_production", {"city_id": city_id}, _run)
 

@@ -314,6 +314,10 @@ class ProductionOption:
     is_repair: bool = False  # True if repairing a pillaged district/building
     repair_x: int | None = None  # district repair X coordinate
     repair_y: int | None = None  # district repair Y coordinate
+    purchase_only: bool = False
+    gold_state: str = ""
+    faith_cost: int = -1
+    faith_state: str = ""
 
 
 @dataclass

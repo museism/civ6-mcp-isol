@@ -200,7 +200,7 @@ Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The r
 
 **Orders and receipts.** A route preview identifies its unit and destination. Count the steps after the starting tile. `NO_STEP_THIS_TURN` means the first step belongs to a later turn. `ROUTE_QUEUED` means the game already holds that destination. Leave it alone. After a move, read `now_at` and `moves_left`. For `NO_DISPLACEMENT` or an unconfirmed action, never repeat the order to test the connection.
 
-**Preserving orders.** Ranged weapons can only issue a ranged attack. A blocked shot cannot turn into a movement command. The server checks the shooter's position separately from the target's health. `UNEXPECTED_DISPLACEMENT` means stop and report what changed. If the queue cannot be verified, `QUEUE_UNKNOWN` asks the agent to preserve the route.
+**Preserving orders.** Ranged weapons can only issue a ranged attack. A blocked shot cannot turn into a movement command. The server checks the shooter's position separately from the target's health. `UNEXPECTED_DISPLACEMENT` means stop and report what changed. The native route can still be queued when movement points remain. `QUEUE_EMPTY` confirms an empty queue for one frame. `QUEUE_UNKNOWN` asks the agent to preserve existing orders. A new movement command cannot replace a different verified destination.
 
 A skip spends movement for this turn only. Order fortification or healing separately. A unit in the city center does not by itself rule out a purchase. The game checks placement and affordability. MCP verifies the new unit or building and the corresponding gold or faith debit. On `PURCHASE_UNCONFIRMED`, keep existing routes intact and never buy a second copy to test the result.
 
@@ -233,7 +233,7 @@ The tool checks the selected rows and targets again on the confirmation page. `W
 | Train a unit | `set_city_production(city_id=1, item_type="UNIT", item_name="UNIT_WARRIOR")` |
 | Buy a building | `purchase_item(city_id=1, item_type="BUILDING", item_name="BUILDING_MONUMENT", yield_type="YIELD_GOLD")` |
 
-Use the actual city ID from `get_cities`. Purchases spend gold or faith immediately.
+Use the actual city ID from `get_cities`. Check `get_city_production` for gold and faith prices, including `PURCHASE_ONLY` units such as Apostles. Only `AVAILABLE` quotes passed the purchase and affordability checks at the time of the query. The game checks again when `purchase_item` spends gold or faith.
 
 ## Configuration
 

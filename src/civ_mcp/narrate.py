@@ -663,45 +663,61 @@ def narrate_combat_estimate(est: lq.CombatEstimate) -> str:
     return "\n".join(lines)
 
 
-def narrate_city_production(options: list[lq.ProductionOption]) -> str:
+def narrate_city_production(
+    options: list[lq.ProductionOption], *, zh: bool = False
+) -> str:
     if not options:
-        return "No production options available."
-    units = [o for o in options if o.category == "UNIT" and not o.is_repair]
-    buildings = [o for o in options if o.category == "BUILDING" and not o.is_repair]
-    districts = [o for o in options if o.category == "DISTRICT" and not o.is_repair]
-    projects = [o for o in options if o.category == "PROJECT"]
-    repairs = [o for o in options if o.is_repair]
+        return (
+            "没有可用的生产或购买选项。"
+            if zh
+            else "No production or purchase options available."
+        )
 
-    def _fmt(o: lq.ProductionOption) -> str:
-        t = f", {o.turns} turns" if o.turns > 0 else ""
-        buy = f", buy: {o.gold_cost}g" if o.gold_cost > 0 else ""
+    def price(currency: str, cost: int, state: str) -> str:
+        label = (
+            {
+                "AVAILABLE": "可购买",
+                "BLOCKED": "暂不可购",
+                "UNAFFORDABLE": "余额不足或当前无法支付",
+            }.get(state, state)
+            if zh
+            else state
+        )
+        return f"{currency} {cost} {label}".rstrip()
+
+    def display(o: lq.ProductionOption) -> str:
+        items = []
         tag = " [REPAIR]" if o.is_repair else ""
-        coords = ""
         if o.is_repair and o.repair_x is not None:
-            coords = f" at ({o.repair_x},{o.repair_y})"
-        return f"  {o.item_name}{tag}{coords} (cost {o.cost}{t}{buy})"
+            tag += f" ({o.repair_x},{o.repair_y})"
+        if o.purchase_only:
+            tag += " [PURCHASE_ONLY 仅限购买]" if zh else " [PURCHASE_ONLY]"
+        else:
+            items.append(f"生产力 {o.cost}" if zh else f"cost {o.cost}")
+            if o.turns > 0:
+                items.append(f"{o.turns} 回合" if zh else f"{o.turns} turns")
+        if o.gold_cost >= 0:
+            items.append(price("YIELD_GOLD", o.gold_cost, o.gold_state))
+        if o.faith_cost >= 0:
+            items.append(price("YIELD_FAITH", o.faith_cost, o.faith_state))
+        return f"  {o.item_name}{tag} ({', '.join(items)})"
 
     lines = []
-    if units:
-        lines.append("Units:")
-        for o in units:
-            lines.append(_fmt(o))
-    if buildings:
-        lines.append("Buildings:")
-        for o in buildings:
-            lines.append(_fmt(o))
-    if districts:
-        lines.append("Districts:")
-        for o in districts:
-            lines.append(_fmt(o))
-    if projects:
-        lines.append("Projects:")
-        for o in projects:
-            lines.append(_fmt(o))
-    if repairs:
-        lines.append("Repairs (pillaged — queue to fix):")
-        for o in repairs:
-            lines.append(_fmt(o))
+    for key, en, cn in [
+        ("UNIT", "Units", "单位"),
+        ("BUILDING", "Buildings", "建筑"),
+        ("DISTRICT", "Districts", "区域"),
+        ("PROJECT", "Projects", "项目"),
+        ("REPAIR", "Repairs", "修复"),
+    ]:
+        section = [
+            display(o)
+            for o in options
+            if ("REPAIR" if o.is_repair else o.category) == key
+        ]
+        if section:
+            lines.append(f"== {cn if zh else en} ==")
+            lines.extend(section)
     return "\n".join(lines)
 
 

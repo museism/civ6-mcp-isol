@@ -214,7 +214,7 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
-Keep each order tied to its original intention. A blocked shot must never become a move or a melee attack. A confirmed movement queue is preserved. Treat `QUEUE_UNKNOWN` as unresolved. For a ranged shot, `SHOOTER_STATIONARY` confirms the firing tile. `SHOOTER_POSITION_UNCONFIRMED` leaves it unknown. `UNEXPECTED_DISPLACEMENT` reports a conflicting tile even when the defender lost health. Never redirect another unit or spend resources to compensate for an unexpected tool effect without the player's authorization.
+Keep each order tied to its original intention. A blocked shot must never become a move or a melee attack. A confirmed movement queue is preserved. Treat `QUEUE_UNKNOWN` as unresolved. `READY` is separate from the movement queue. `QUEUE_EMPTY` means the native queue was verified empty in the indicated frame. After `TURN_RETURNED`, use the new queue evidence for routine decisions. A denied order stays denied until explicitly authorized. For a ranged shot, `SHOOTER_STATIONARY` confirms the firing tile. `SHOOTER_POSITION_UNCONFIRMED` leaves it unknown. `UNEXPECTED_DISPLACEMENT` reports a conflicting tile even when the defender lost health. Never redirect another unit or spend resources to compensate for an unexpected tool effect without the player's authorization.
 
 If the player explicitly requests report-only handling of unexpected failures, stop on the first one. Report the last known turn, tool, arguments, exact return and any already available screen information. Wait for clearance. Do not attempt another action, repeat the call, load a save, restart or switch to desktop controls to investigate. The normal recovery advice below applies only where the player permits it.
 
@@ -282,6 +282,8 @@ After a trade, the game can return to the leader's intelligence overview. `DIPLO
 Wonders — high-production cities can slot these between infrastructure. Use `get_wonder_advisor(city_id, wonder_name)` for placement, then `set_city_production` with target_x/y. Science: Great Library, Oxford University, Kilwa Kisiwani. Culture: Chichen Itza, Forbidden City. General: Ancestral Hall, Pyramids.
 
 **Research:** `get_tech_civics` sorts by turns ascending; items ≤ 2 turns are flagged `!! GRAB THIS` — cheap boosted techs are easy to miss and can unblock entire production chains.
+
+`get_city_production` checks production and purchases independently. `PURCHASE_ONLY` covers items such as Apostles that require an explicit purchase. Use the listed currency and check current availability. A quote never spends resources.
 
 **Purchasing:** `purchase_item(city_id, item_type, item_name)` — buy units or buildings instantly with gold (default) or faith (`yield_type="YIELD_FAITH"`). `get_city_production` shows purchasable items and costs.
 

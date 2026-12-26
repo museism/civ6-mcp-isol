@@ -8,7 +8,35 @@ from civ_mcp.lua.combat_events import WATCH_COMBAT
 # SelectedUnit uses GetReachableTargets for melee indicators. UnitPanel
 # simulates combat against a specific target to preview actual modifiers.
 ATTACK_TARGETS = """
+local function weapon(unit)
+    local row=GameInfo.Units[unit:GetType()]
+    if not row then return "UNKNOWN" end
+    if row.Domain=="DOMAIN_AIR" then return "AIR_ATTACK" end
+    if (row.RangedCombat or 0)>0 or (row.Bombard or 0)>0 or (row.BombardCombat or 0)>0 then
+        return "RANGE_ATTACK"
+    end
+    if unit.GetRangedCombat and (unit:GetRangedCombat() or 0)>0 then return "RANGE_ATTACK" end
+    if unit.GetBombardCombat and (unit:GetBombardCombat() or 0)>0 then return "RANGE_ATTACK" end
+    if (row.Combat or 0)>0 then return "MELEE_ATTACK" end
+    return "UNKNOWN"
+end
+
 local function nativeTargets(unit)
+    local kind=weapon(unit)
+    if kind=="RANGE_ATTACK" or kind=="AIR_ATTACK" then
+        local api=UnitOperationResults
+        local operation=UnitOperationTypes[kind]
+        if not operation or not api or not api.MODIFIER_IS_TARGET or not UnitManager.GetOperationTargets then return end
+        local ok,data=pcall(UnitManager.GetOperationTargets,unit,operation)
+        if not ok or not data then return end
+        local plots,flags=data[api.PLOTS],data[api.MODIFIERS]
+        if type(plots)~="table" or type(flags)~="table" then return end
+        local valid={}
+        for i,flag in ipairs(flags) do
+            if flag==api.MODIFIER_IS_TARGET and type(plots[i])=="number" then valid[plots[i]]=true end
+        end
+        return valid
+    end
     if not UnitManager.GetReachableTargets then return end
     local plots=UnitManager.GetReachableTargets(unit)
     local result={}
@@ -36,26 +64,30 @@ end
 local function attackMode(unit,plot,targets)
     if unit:GetMovesRemaining()<=0 then return nil,"NO_MOVES" end
     if unit.GetAttacksRemaining and unit:GetAttacksRemaining()<=0 then return nil,"NO_ATTACKS" end
-    local row=GameInfo.Units[unit:GetType()]
+    local kind=weapon(unit)
     local ops=UnitOperationTypes
     local params={[ops.PARAM_X]=plot:GetX(),[ops.PARAM_Y]=plot:GetY()}
-    if row.Domain=="DOMAIN_AIR" then
-        if ops.AIR_ATTACK and UnitManager.CanStartOperation(unit,ops.AIR_ATTACK,nil,params) then
-            return "AIR_ATTACK",ops.AIR_ATTACK,params
+    -- A ranged unit's Combat stat also supplies its defense. It does not
+    -- authorize issuing MOVE_TO when a ranged shot is unavailable.
+    if kind=="RANGE_ATTACK" or kind=="AIR_ATTACK" then
+        local op=ops[kind]
+        if not op or (targets and not targets[plot:GetIndex()]) then return nil,kind.."_BLOCKED" end
+        if unit.IsReadyToMove and unit:IsReadyToMove()==false and not targets then
+            return nil,"STANDING_ORDER"
         end
-        return nil,"AIR_ATTACK_BLOCKED"
+        if ops.PARAM_MODIFIERS and UnitOperationMoveModifiers then
+            params[ops.PARAM_MODIFIERS]=kind=="AIR_ATTACK" and UnitOperationMoveModifiers.ATTACK
+                or UnitOperationMoveModifiers.NONE
+        end
+        if UnitManager.CanStartOperation(unit,op,nil,params)==true then return kind,op,params end
+        return nil,kind.."_BLOCKED"
     end
-    if ((row.RangedCombat or 0)>0 or (row.Bombard or 0)>0 or (row.BombardCombat or 0)>0)
-        and ops.RANGE_ATTACK and UnitManager.CanStartOperation(unit,ops.RANGE_ATTACK,nil,params) then
-        return "RANGE_ATTACK",ops.RANGE_ATTACK,params
-    end
-    if (row.Combat or 0)<=0 then return nil,"ATTACK_BLOCKED" end
-    if unit.HasMovedIntoZOC and unit:HasMovedIntoZOC() then return nil,"ZOC" end
-    if targets then
-        if not targets[plot:GetIndex()] then return nil,"ATTACK_BLOCKED" end
-    elseif Map.GetPlotDistance(unit:GetX(),unit:GetY(),plot:GetX(),plot:GetY())~=1 then
+    if kind~="MELEE_ATTACK" then return nil,"ATTACK_BLOCKED" end
+    if Map.GetPlotDistance(unit:GetX(),unit:GetY(),plot:GetX(),plot:GetY())~=1 then
         return nil,"OUT_OF_RANGE"
     end
+    if unit.HasMovedIntoZOC and unit:HasMovedIntoZOC() then return nil,"ZOC" end
+    if targets and not targets[plot:GetIndex()] then return nil,"ATTACK_BLOCKED" end
     params[ops.PARAM_MODIFIERS]=UnitOperationMoveModifiers.ATTACK
     if UnitManager.CanStartOperation(unit,ops.MOVE_TO,nil,params) then
         return "MELEE_ATTACK",ops.MOVE_TO,params

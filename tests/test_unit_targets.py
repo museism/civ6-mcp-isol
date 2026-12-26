@@ -270,3 +270,89 @@ def test_healed_knight_uses_current_activity_instead_of_bonus_turns(
     assert ("FORTIFY_REQUESTED" in rows[0]) == should_submit
     assert ("ALREADY_FORTIFIED" in rows[0]) != should_submit
     assert vm.globals().orders == int(should_submit)
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [
+        ("ranged=false", "RANGE_ATTACK_BLOCKED"),
+        ("ranged=true", "RANGE_ATTACK"),
+        ("ranged=true;mark=2", "RANGE_ATTACK_BLOCKED"),
+        ("ranged=false;distance=1", "RANGE_ATTACK_BLOCKED"),
+        ("ranged=true;UnitManager.GetOperationTargets=nil", "STANDING_ORDER"),
+        (
+            "ranged=false;UnitManager.GetOperationTargets=nil;ready=true",
+            "RANGE_ATTACK_BLOCKED",
+        ),
+        ("ranged=true;attacks=0", "NO_ATTACKS"),
+        (
+            "ranged=false;GameInfo.Units[1].RangedCombat=0;GameInfo.Units[1].Bombard=45",
+            "RANGE_ATTACK_BLOCKED",
+        ),
+    ],
+)
+def test_crossbow_on_sentry_cannot_fall_back_to_a_melee_move(
+    battlefield, state, expected
+):
+    vm, run = battlefield
+    vm.execute("""
+        Game.GetCurrentGameTurn=function()return 227 end
+        knight.GetID=function()return 4980748 end
+        knight.GetX=function()return 76 end
+        knight.GetY=function()return 42 end
+        knight.GetMovesRemaining=function()return 3 end
+        knight.IsReadyToMove=function()return ready end
+        knight.GetFortifyTurns=function()return 2 end
+        GameInfo.Units[1]={UnitType="UNIT_CROSSBOWMAN",Range=2,Combat=30,RangedCombat=40}
+        GameInfo.Units[2]={UnitType="UNIT_KNIGHT",Combat=50}
+        foe.GetID=function()return 3801089 end
+        foe.GetDamage=function()return 21 end
+        foe.GetOwner=function()return 7 end
+        Players[0].GetDiplomacy=function()return {IsAtWarWith=function(_,id)return id==7 end}end
+        distance,ready,mark=2,false,7
+        Map.GetPlotDistance=function()return distance end
+        local tile=Map.GetPlot(118,53)
+        tile.GetX=function()return 74 end
+        tile.GetY=function()return 43 end
+        Map.GetPlot=function(x,y)if x==74 and y==43 then return tile end end
+        local prior=Map.GetUnitsAt
+        Map.GetUnitsAt=function()return prior(118,53)end
+        UnitOperationMoveModifiers.NONE=0
+        UnitOperationResults={PLOTS=1,MODIFIERS=2,MODIFIER_IS_TARGET=7}
+        UnitManager.GetActivityType=function()return 2 end
+        ActivityTypes={ACTIVITY_AWAKE=1,ACTIVITY_SENTRY=2}
+        UnitManager.GetOperationTargets=function(unit,op)
+            assert(op==5);return {{35},{mark}}
+        end
+        meleeChecks=0
+        UnitManager.GetReachableTargets=function()meleeChecks=meleeChecks+1;return {35} end
+        UnitManager.CanStartOperation=function(_,op,blank,p)
+            if op==4 then meleeChecks=meleeChecks+1;return true end
+            return op==5 and p[1]==74 and p[2]==43 and p[3]==0 and ranged
+        end
+        UnitManager.RequestOperation=function(u,op,p)
+            assert(op==5 and p[1]==74 and p[2]==43 and p[3]==0)
+            orders=orders+1
+        end
+    """)
+    vm.execute(state)
+    shot = expected == "RANGE_ATTACK"
+    row = lq.parse_units_response(run(lq.build_units_query()))[0]
+    assert row.activity == ("AWAKE" if vm.globals().ready else "SENTRY")
+    assert row.unit_id == 4980748
+    assert bool(row.targets) == shot and row.attack_mode == (
+        "RANGE_ATTACK" if shot else ""
+    )
+    result = run(lq.build_attack_unit(4980748, 74, 43))
+    assert any(
+        r.startswith(("OK:" if shot else "ERR:") + expected + "|") for r in result
+    ), result
+    assert vm.globals().orders == int(shot)
+    assert vm.globals().meleeChecks == 0
+
+
+def test_melee_target_list_cannot_authorize_a_distant_move(battlefield):
+    vm, run = battlefield
+    vm.execute("Map.GetPlotDistance=function()return 2 end")
+    assert run(lq.build_attack_unit(2490384, 118, 53))[0].startswith("ERR:OUT_OF_RANGE")
+    assert vm.globals().orders == 0

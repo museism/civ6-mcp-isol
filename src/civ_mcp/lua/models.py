@@ -235,6 +235,7 @@ class UnitInfo:
     can_excavate: bool = False
     activity: str = ""
     fortify_turns: int | None = None
+    attack_mode: str = ""
 
 
 @dataclass

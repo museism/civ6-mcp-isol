@@ -368,8 +368,9 @@ def narrate_units(
             f"[id:{u.unit_id}, idx:{u.unit_index}]"
         )
         if u.targets:
+            mode = f" [{u.attack_mode}]" if u.attack_mode else ""
             for t in u.targets:
-                lines.append(f"    >> CAN ATTACK: {t}")
+                lines.append(f"    >> CAN ATTACK: {t}{mode}")
         if u.valid_improvements:
             lines.append(f"    >> Can build: {', '.join(u.valid_improvements)}")
     if threats:

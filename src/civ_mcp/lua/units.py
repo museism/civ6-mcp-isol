@@ -114,6 +114,7 @@ for i, u in Players[id]:GetUnits():Members() do
         end
         -- Preview the same operation and primary defender the order will use.
         local targets = ""
+        local attackModeName = ""
         if vis and u:GetMovesRemaining()>0 and entry and (cs>0 or rs>0 or
             (entry.Bombard or 0)>0 or (entry.BombardCombat or 0)>0) then
             local rng=math.max(1,entry.Range or 1)
@@ -132,6 +133,7 @@ for i, u in Players[id]:GetUnits():Members() do
                                 if other then
                                     local ok,mode=pcall(attackMode,u,tile,reachable)
                                     if ok and mode then
+                                        attackModeName=mode
                                         local info=GameInfo.Units[other:GetType()]
                                         local name=info and info.UnitType or "UNKNOWN"
                                         local hp=other:GetMaxDamage()-other:GetDamage()
@@ -232,7 +234,7 @@ for i, u in Players[id]:GetUnits():Members() do
                 if op and UnitManager.CanStartOperation(u,op.Hash,nil,false,false)==true then excavate="EXCAVATE" end
             end)
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate .. "|" .. stance(u) .. "|" .. fortificationTurns(u))
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate .. "|" .. stance(u) .. "|" .. fortificationTurns(u) .. "|" .. attackModeName)
     end
 end
 if Game.GetCurrentGameTurn then
@@ -952,6 +954,10 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 ranged_strength=rs,
                 build_charges=charges,
                 targets=targets,
+                attack_mode=parts[25]
+                if len(parts) > 25
+                and parts[25] in {"MELEE_ATTACK", "RANGE_ATTACK", "AIR_ATTACK"}
+                else "",
                 needs_promotion=needs_promo,
                 can_upgrade=can_upgrade,
                 upgrade_target=upgrade_target,

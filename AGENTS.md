@@ -315,6 +315,10 @@ Use `get_district_advisor(city_id, district_type)` for ranked tiles. Then `set_c
 4. `WC_REGISTERED` means a plan is stored. Continue the turn normally when ready. On an open ballot, the tool selects votes and checks the native confirmation page. `WC_VOTING_EXITED` means the game left that stage. Only published results show recorded votes. Unchanged favor proves nothing about free votes.
 5. Never repeat a ballot after an uncertain submission, a lost reply or an existing selection. `WC_LEGACY_EMPTY` is specific to an older unverified request. Only with explicit clearance and a confirmed empty page, use `confirm_empty_legacy=True` with the exact free selections. `recover_turn` can close ready notices or results. It never casts votes.
 
+### World Crisis after Congress
+
+A transition from `WorldCongressPopup` to `WorldCrisisPopup` is a new event. Use `get_world_congress` to read the screen and its one-use ticket. For `WORLD_CRISIS_NOTICE`, use `queue_wc_votes(votes="[]", crisis_ticket=..., crisis_action="acknowledge")` to press the native OK button for an event already underway or concluded. For `WORLD_CRISIS_CHOICE`, review the invitation and explicitly choose `join` or `reject`. Never repeat a Congress vote or a recovery request to handle a crisis.
+
 ## Victory Conditions
 
 | Victory | Win Condition | Monitor Via |

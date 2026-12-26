@@ -196,6 +196,10 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 
 **指令回执。** 移动后的实际位置看 `now_at`。收到 `PARTIAL_MOVE` 或 `NO_DISPLACEMENT` 时，先确认单位位置和剩余移动力。`get_units` 会标记能否行动，实际挡住回合的单位以 `get_turn_status` 为准。晋升选项来自游戏当前允许的命令。购买成功需要同时核对物品或地块和对应的扣款。
 
+**世界危机**
+
+议会结果页关闭后，可能紧接着出现一个独立的世界危机窗口。用 `get_world_congress` 查看当前信息及按钮，再用 `queue_wc_votes(votes="[]", crisis_ticket=..., crisis_action=...)` 和本次票据答复一次。只有“确定”时用 `acknowledge` 确认已读。有邀请时根据局面选择 `join` 或 `reject`。不要重复处理上一页。
+
 **世界议会**
 
 用 `get_world_congress` 核对实际页面、已选票数、议程和花费。倒计时为零时，生效中的决议可能来自上次会议。可以等投票页出现，也可以预先登记计划。`WC_REGISTERED` 只表示计划已登记。正常结算时会检查投票页，`recover_turn` 不会投票。

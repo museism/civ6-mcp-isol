@@ -20,7 +20,7 @@ from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-from civ_mcp import autosave, game_launcher, heartbeat, load_screen
+from civ_mcp import autosave, game_launcher, heartbeat, load_screen, world_crisis
 from civ_mcp import lua as lq
 from civ_mcp import narrate as nr
 from civ_mcp.binding import (
@@ -727,6 +727,7 @@ mcp = MCPServer(
         "Stop immediately and output MCP_BLOCKED, the last known turn, raw tool reply and already known screen. "
         "No further calls, troubleshooting, retries, loads, restarts, computer use or other workarounds. "
         "Wait for the maintainer. This takes priority over the recovery guidance. "
+        "For WorldCrisisPopup use get_world_congress to review the event and its one-use crisis_ticket. "
         "For World Congress use get_world_congress. A registered plan or unchanged favor never confirms a vote. "
         "Do not resend after an uncertain submission. "
         "On TURN_CHANGED, stop issuing orders and check get_game_overview. "
@@ -3276,12 +3277,18 @@ async def reject_great_person(ctx: Context, individual_id: int) -> str:
 async def get_world_congress(ctx: Context) -> str:
     """Read Congress stage, native page, selected counts, costs, targets and last published votes.
 
+    On WorldCrisisPopup read the event, available actions and crisis ticket.
     Check the actual selected count. Unchanged favor cannot verify free votes.
     Never repeat a ballot after a submission attempt or an uncertain reply.
     """
     gs = _get_game(ctx)
 
     async def _run():
+        # Long-lived clients may cache tool names. Keep the same public
+        # entry point for a session and its subsequent emergency screen.
+        current = await world_crisis.inspect_crisis(gs)
+        if not current.startswith("NO_WORLD_CRISIS"):
+            return current
         status = await gs.get_world_congress()
         return nr.narrate_world_congress(status, zh=simplified_chinese())
 
@@ -3296,8 +3303,10 @@ async def queue_wc_votes(
     proposal_votes: str = "[]",
     confirm_empty_legacy: bool = False,
     open_only: bool = False,
+    crisis_ticket: str = "",
+    crisis_action: str = "",
 ) -> str:
-    """Select and confirm a complete ballot on the live voting page, or register before Congress.
+    """Select a Congress ballot, register a plan or respond to a separate World Crisis.
 
     Args:
         votes: JSON array, e.g. '[{"hash":-513644209,"option":1,"target":2,"votes":1}]'.
@@ -3311,6 +3320,9 @@ async def queue_wc_votes(
             or a quoted native ID. Positive supports, negative opposes.
         open_only: With votes="[]" and no proposals, open a verified introduction
             without selecting anything. The game can advance an ineligible player.
+        crisis_ticket: One-use ticket from get_world_congress for WorldCrisisPopup only.
+        crisis_action: Use acknowledge for OK, or join/reject for an invitation.
+            Requires votes="[]" with no other selections or flags. Cannot cast a vote.
         confirm_empty_legacy: Only after WC_LEGACY_EMPTY and verification of an
             empty native voting page. Requires one explicit free vote per resolution.
 
@@ -3334,6 +3346,24 @@ async def queue_wc_votes(
         return invalid
     if not isinstance(vote_list, list) or not isinstance(proposals, list):
         return invalid
+
+    if crisis_ticket or crisis_action:
+        if (
+            not crisis_ticket
+            or not crisis_action
+            or vote_list
+            or proposals
+            or allow_free_defaults
+            or confirm_empty_legacy
+            or open_only
+        ):
+            return "Error: supply crisis_ticket and crisis_action with empty votes and no other choices."
+        return await _logged(
+            ctx,
+            "queue_wc_votes",
+            {"crisis_action": crisis_action},
+            lambda: world_crisis.respond(gs, crisis_ticket, crisis_action),
+        )
 
     async def _run():
         return await gs.queue_wc_votes(

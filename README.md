@@ -196,6 +196,10 @@ Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The r
 
 **Orders and receipts.** `now_at` is the observed location after a movement request. Check `PARTIAL_MOVE` and `NO_DISPLACEMENT` before choosing the next destination. `get_units` can show units with remaining moves that are currently unavailable. `get_turn_status` identifies the native blocker. Promotion choices come from the game's available commands. A confirmed purchase requires the item or tile and the corresponding debit.
 
+**World Crisis**
+
+A crisis can appear immediately after the Congress results close. Read `get_world_congress` to distinguish an OK-only notice from an invitation to join or reject. Use `queue_wc_votes(votes="[]", crisis_ticket=..., crisis_action=...)` once with the ticket and the chosen action. The game may record OK as acknowledgment of an existing emergency. Do not repeat the previous recovery command.
+
 **World Congress**
 
 Use `get_world_congress` to read the native page, selected counts, agenda and costs. A countdown of zero can still show the previous meeting’s effects. Wait for the live agenda or pre-register a plan. `WC_REGISTERED` means the plan is stored. The normal end-turn path checks for the voting page. `recover_turn` never casts a vote.

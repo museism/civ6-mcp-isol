@@ -244,11 +244,17 @@ def test_congress_through_bound_mcp_and_framed_tuner(simulation, monkeypatch):  
     from test_tuner_frames import LocalTuner
 
     engine, _, thread = simulation
-    monkeypatch.setattr(LocalTuner, "extra_states", "\0" + "18\0WorldCongressPopup")
+    monkeypatch.setattr(
+        LocalTuner,
+        "extra_states",
+        "\0" + "18\0WorldCongressPopup\0" + "19\0WorldCrisisPopup",
+    )
 
     def dispatch(device, code):
         if device.index == "18":
             device.lua.globals().run("WorldCongressPopup", code)
+        elif device.index == "19":
+            device.lua.globals().run("WorldCrisisPopup", code)
         else:
             device.lua.execute(code)
 
@@ -290,5 +296,27 @@ def test_congress_through_bound_mcp_and_framed_tuner(simulation, monkeypatch):  
             assert engine.lua.eval(
                 "clicks==2 and previews==1 and accepts==1 and favor==144"
             )
+            engine.lua.execute('turn=187; stage=0; visible="WorldCrisisPopup";seen=0')
+            engine.lua.globals().run(
+                "WorldCrisisPopup",
+                """
+                Controls={TitleString=control(nil,nil,function() return "援助" end),
+                    JoinButton=control(function() return true end),RejectButton=control(function()return true end),
+                    OKButton=control()}
+                Controls.OKButton.IsVisible=function()return true end
+                function OnClose() _G.seen=seen+1;_G.visible="NONE" end
+            """,
+            )
+            page = await tool("get_world_congress")
+            assert "WORLD_CRISIS_NOTICE" in page
+            ticket = page.split("crisis_ticket=")[-1].rstrip(".")
+            args = {"crisis_ticket": ticket, "crisis_action": "acknowledge"}
+            assert "Error" in await tool("queue_wc_votes", votes=votes, **args)
+            assert engine.lua.eval("seen==0")
+            assert "WORLD_CRISIS_CLOSED" in await tool(
+                "queue_wc_votes", votes="[]", **args
+            )
+            assert "CRISIS_CHANGED" in await tool("queue_wc_votes", votes="[]", **args)
+            assert engine.lua.eval("seen==1 and accepts==1")
 
     asyncio.run(run())

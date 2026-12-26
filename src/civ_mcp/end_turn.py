@@ -776,9 +776,9 @@ def panel_guidance(status: str) -> str:
         )
     if name == "WorldCrisisPopup":
         return (
-            "先用 get_world_congress 核对决议。"
+            "这是独立的世界危机窗口。用 get_world_congress 查看危机内容、按钮及一次性票据。不要重投议会或重复恢复。"
             if zh
-            else "Review the decisions in get_world_congress."
+            else "This is a separate crisis. Read get_world_congress for its choices and one-use crisis ticket. Do not repeat Congress recovery."
         )
     if name in {
         "InGamePopup",

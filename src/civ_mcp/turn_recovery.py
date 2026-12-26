@@ -71,6 +71,9 @@ async def _leader(gs: GameState, turn: int, name: str) -> tuple[str, bool]:
 
 def _show(history: list[str], message: str) -> str:
     # Stop codes must remain the first token, even after successful cleanups.
+    if history and message.startswith("PANEL|"):
+        prior = ", ".join(entry.partition(" | ")[0] for entry in history)
+        return f"{message}\nPREVIOUS_SCREEN | {prior}. A different screen is active."
     return "\n".join([message, *history])
 
 

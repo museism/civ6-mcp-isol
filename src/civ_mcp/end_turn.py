@@ -24,6 +24,7 @@ from civ_mcp.lua.turn_diplomacy import (
 from civ_mcp.lua.turn_status import (
     build_turn_screen_query,
     build_turn_status_query,
+    native_blocker,
     parse_turn_screen,
     parse_turn_status,
 )
@@ -206,6 +207,8 @@ async def _turn_guard_message(
         return (
             "Turn paused — screen changed. Check get_game_overview. No turn submitted."
         )
+    if reason in lq.BLOCKING_TOOL_MAP:
+        return f"Cannot end turn — {reason} | {lq.BLOCKING_TOOL_MAP[reason]} No turn submitted."
     if reason == "NOT_READY":
         report = "Cannot end turn: UI.CanEndTurn() did not confirm readiness."
         try:
@@ -725,7 +728,11 @@ async def inspect_turn(gs: GameState) -> TurnReading:
         if len(row) > 2 and row[1].isascii() and row[1].isdigit() and len(row[1]) <= 10
         else None
     )
-    status = parse_turn_status(lines, ui) if ui is not None else "UNKNOWN"
+    status = (
+        parse_turn_status(lines, ui, pending=gs._pending_end_turn)
+        if ui is not None
+        else "UNKNOWN"
+    )
     details = f"GameCore={core}, InGame={ui}, MCP={request_state(gs)}"
     if len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
         details += f", active={row[2]}, sent={row[3]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
@@ -740,15 +747,14 @@ async def inspect_turn(gs: GameState) -> TurnReading:
             if int(turn) == core and int(moves) > 0:
                 details += f", ready_unit_id={uid} ({x},{y}) moves={moves}"
     blocker = None
-    if core is not None and core == ui and status in {"RETURNED", "UNITS"}:
-        keys = [line.split("|") for line in lines if line.startswith("NATIVE_BLOCKER|")]
-        if (
-            len(keys) == 1
-            and len(keys[0]) == 3
-            and keys[0][1] == str(core)
-            and re.fullmatch(r"ENDTURN_BLOCKING_[A-Z_]{1,90}", keys[0][2])
-        ):
-            blocker = keys[0][2]
+    if (
+        core is not None
+        and core == ui
+        and status in {"RETURNED", "UNITS"}
+        and row[-1] in {"BLOCKED", "UNITS"}
+    ):
+        blocker = native_blocker(lines, core)
+        if blocker:
             details += f", decision={blocker}"
     return TurnReading(core, ui, status, details, blocker)
 
@@ -887,9 +893,17 @@ async def describe_turn_status(
             else "Check get_game_overview and dismiss_popup once. If unclear, ask the player. Do not loop."
         )
     if code in {"LOCAL_CONTROL", "UNITS_NEED_ORDERS"} and reading.blocker:
-        hint += " " + lq.BLOCKING_TOOL_MAP.get(
-            reading.blocker, "Check get_notifications."
-        )
+        if reading.blocker == "ENDTURN_BLOCKING_PRODUCTION":
+            hint = (
+                "本回合可以正常操作，城市需要选择生产项目。用 get_cities 查空队列，"
+                "用 get_city_production 查看可选项目，再用 set_city_production 安排生产。"
+                if zh
+                else "Choose production. Check get_cities for empty queues, then get_city_production and set_city_production."
+            )
+        else:
+            hint += " " + lq.BLOCKING_TOOL_MAP.get(
+                reading.blocker, "Check get_notifications."
+            )
     return f"{code} | {details}, native={status} | {hint}"
 
 
@@ -1081,11 +1095,12 @@ async def _resolve_local_blockers(
                             None,
                         )
                         if empty_cities:
-                            blocking_msg = (
-                                f"Production — empty queue in {empty_cities}. "
-                                f"Set production with set_city_production then "
-                                f"retry end_turn."
+                            return (
+                                f"Cannot end turn — ENDTURN_BLOCKING_PRODUCTION | Empty queue in {empty_cities}. "
+                                "Review get_city_production, then set_city_production. No turn submitted."
                             )
+                        if empty_lines == ["CLEAN"]:
+                            continue
                     except Exception:
                         log.debug("Empty-queue check failed", exc_info=True)
 

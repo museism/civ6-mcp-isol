@@ -6,6 +6,9 @@ in a degenerate state. The OK-path verification catches this.
 """
 
 import asyncio
+from unittest.mock import AsyncMock
+
+from lupa import lua51
 
 from civ_mcp.game_state import GameState
 
@@ -83,3 +86,75 @@ class TestSetCityProductionVerification:
         gs.conn = _ThrowingConn()
         result = asyncio.run(gs.set_city_production(65536, "UNIT", "UNIT_WARRIOR"))
         assert "PRODUCTION_UNCONFIRMED" in result and "get_cities" in result
+
+
+def _babylon(monkeypatch, change):
+    """T182, slot 4, generation 5. Only InGame exposes the reliable hash."""
+    vm = lua51.LuaRuntime()
+    rows = []
+    vm.globals().print = rows.append
+    vm.execute("""
+        turn,uid,requestCount,hash=182,327684,0,0
+        Game={GetCurrentGameTurn=function() return turn end,GetLocalPlayer=function()return 0 end}
+        GameInfo={Buildings={BUILDING_TEMPLE={Hash=-135,Index=6}}}
+        CityOperationTypes={PARAM_BUILDING_TYPE=1,PARAM_INSERT_MODE=2,VALUE_EXCLUSIVE=3,BUILD=4}
+        local queue={
+            CanProduce=function()return true end,
+            GetTurnsLeft=function()if etaError then error("no ETA") end;return 7 end,
+            GetCurrentProductionTypeHash=function()
+                if delayed then delayed=false;return 0 end
+                return hash
+            end,
+            GetSize=function()return hash==0 and 0 or 1 end
+        }
+        local c={GetID=function()return uid end,GetBuildQueue=function()return queue end}
+        CityManager={
+            GetCity=function(me,index) assert(index==4);return c end,
+            CanStartOperation=function() return true end,
+            RequestOperation=function(city,op,args)
+                assert(city==c and op==4 and args[1]==-135 and args[2]==3)
+                requestCount=requestCount+1
+                if not refused then hash=-135 end
+                if replace then uid=393220 end
+            end
+        }
+        Players={[0]={GetCities=function() return {
+            FindID=function(_,id) if not missing and id==4 then return c end end,
+            Members=function() return ipairs({c}) end,
+        } end}}
+    """)
+    vm.execute(change)
+
+    def run(script):
+        rows.clear()
+        vm.execute(script)
+        assert rows[-1] == "---END---"
+        return rows[:-1]
+
+    conn = AsyncMock()
+    conn.execute_write.side_effect = run
+    conn.execute_read.side_effect = run
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    result = asyncio.run(
+        GameState(conn).set_city_production(327684, "BUILDING", "BUILDING_TEMPLE")
+    )
+    assert vm.globals().requestCount == 1
+    assert (
+        sum(
+            "RequestOperation" in call.args[0]
+            for call in conn.execute_write.await_args_list
+        )
+        == 1
+    )
+    return result
+
+
+def test_t182_temple_verified_by_native_queue(monkeypatch):
+    for change in ("", "missing=true", "delayed=true"):
+        assert _babylon(monkeypatch, change) == "PRODUCING|BUILDING_TEMPLE|7 turns"
+    assert _babylon(monkeypatch, "etaError=true") == "PRODUCING|BUILDING_TEMPLE|? turns"
+
+
+def test_t182_wrong_slot_generation_or_empty_queue_never_confirms(monkeypatch):
+    assert "PRODUCTION_UNCONFIRMED" in _babylon(monkeypatch, "replace=true")
+    assert "SILENT_FAILURE" in _babylon(monkeypatch, "refused=true")

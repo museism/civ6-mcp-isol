@@ -649,20 +649,52 @@ class GameState:
         ):
             return _action_result(lines)
 
-        # Both paths issue one asynchronous command. An old queue in the
-        # first frame is common. Never purchase or submit again to verify.
+        # The request can settle after the first frame. CanStartOperation
+        # can also decline an item already in the queue. Only recheck state.
         query = lq.build_verify_production(city_id, item_name)
         verified = await observe(
             lambda: self.conn.execute_read(query),
             lambda rows: len(rows) == 1 and rows[0].startswith("NOT_SET|"),
         )
-        if len(verified) == 1 and verified[0].startswith("CONFIRMED|"):
+        # GameCore can lack CurrentlyBuilding() or fail to resolve a city
+        # by slot. Cross-check the full city ID and actual queue head using
+        # InGame, which also supplies get_cities. Never resubmit the order.
+        core_observation = (
+            verified[0].partition("|")[0] if len(verified) == 1 else "NO_SINGLE_REPLY"
+        )
+        if not verified or (
+            len(verified) == 1
+            and verified[0].startswith(
+                (
+                    "VERIFY_UNAVAILABLE|",
+                    "ERR:CITY_NOT_FOUND",
+                    "ERR:STALE_CITY",
+                    "NOT_FOUND",
+                )
+            )
+        ):
+            ui_query = lq.build_verify_production_ui(city_id, itype, item_name)
+            verified = await observe(
+                lambda: self.conn.execute_write(ui_query),
+                lambda rows: (
+                    len(rows) == 1
+                    and rows[0].startswith(("NOT_SET|", "VERIFY_UNAVAILABLE|"))
+                ),
+            )
+        if len(verified) == 1 and re.fullmatch(
+            r"CONFIRMED\|(?:[0-9]+|\?) turns", verified[0]
+        ):
             turns = verified[0].partition("|")[2]
             return f"PRODUCING|{item_name}|{turns}"
         if len(verified) != 1 or not verified[0].startswith("NOT_SET|"):
+            observation = (
+                verified[0].partition("|")[0]
+                if len(verified) == 1
+                else "NO_SINGLE_REPLY"
+            )
             return (
-                f"Error: PRODUCTION_UNCONFIRMED|{item_name}. Check get_cities for city {city_id} "
-                "before issuing another order."
+                f"Error: PRODUCTION_UNCONFIRMED|{item_name}. city_id={city_id}, "
+                f"core={core_observation}, last={observation}. Check get_cities. Do not resend."
             )
         if receipts[0].startswith("OK:"):
             return (

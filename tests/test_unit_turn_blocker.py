@@ -288,3 +288,19 @@ def test_turn_status_rejects_mismatched_clocks_and_unverified_dispatch(unit_turn
     result = asyncio.run(end_turn.describe_turn_status(game))
     assert "TURN_CHANGED" in result and "DISPATCH_UNCONFIRMED(28)" in result
     assert vm.eval("submissions==0 and commands==0") and game._pending_end_turn
+
+
+def test_t182_production_wins_over_can_end_at_dispatch(unit_turn):
+    vm, run = unit_turn
+    vm.execute(
+        "turn=182;first=0;canEnd=true;EndTurnBlockingTypes.ENDTURN_BLOCKING_PRODUCTION=201"
+    )
+    assert run(build_turn_probe(182, None)) == ["BACKGROUND|CLEAR"]
+    vm.execute("first=201")
+    assert run(build_checked_end_turn(182, None, "CLEAR")) == [
+        "TURN_BLOCKED|ENDTURN_BLOCKING_PRODUCTION"
+    ]
+    assert vm.globals().submissions == 0
+    vm.execute("dismissed=true")
+    assert run(build_checked_end_turn(182, None, "CLEAR")) == ["OK:TURN_ENDED"]
+    assert vm.globals().submissions == 1

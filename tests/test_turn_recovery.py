@@ -219,3 +219,94 @@ def test_game_over_and_failed_reads_cannot_trigger_a_move():
     gs.conn.execute_write.side_effect = BindingError("different map")
     with pytest.raises(BindingError):
         asyncio.run(recovery.recover_turn(gs))
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("can_end", [False, True])
+@pytest.mark.parametrize(
+    "key,hint",
+    [
+        ("PRODUCTION", "set_city_production"),
+        ("CIVIC", "set_research"),
+        ("RESEARCH", "set_research"),
+        ("GOVERNOR_APPOINTMENT", "get_governors"),
+        ("FILL_CIVIC_SLOT", "get_policies"),
+        ("COMMEMORATION_AVAILABLE", "get_dedications"),
+    ],
+)
+def test_t182_confirmed_decisions_are_not_unknown(
+    unit_turn, pending, can_end, key, hint
+):
+    vm, run = unit_turn
+    vm.execute(f"turn=182;first=201;EndTurnBlockingTypes.ENDTURN_BLOCKING_{key}=201")
+    vm.globals().canEnd = can_end
+    gs = GameState(AsyncMock())
+    gs.check_game_over = AsyncMock(return_value=None)
+    gs.conn.execute_write.side_effect = run
+    gs.get_core_turn = AsyncMock(return_value=182)
+    if pending:
+        gs.begin_turn_request(182)
+    reading = asyncio.run(describe_turn_status(gs))
+    assert reading.startswith("TURN_RECHECK" if pending else "LOCAL_CONTROL")
+    assert f"decision=ENDTURN_BLOCKING_{key}" in reading
+    assert gs._pending_end_turn == pending
+    report = asyncio.run(recovery.recover_turn(gs))
+    assert (
+        "TURN_UNCONFIRMED" not in report
+        and "LOCAL_CONTROL" in report
+        and hint in report
+    )
+    assert not gs._pending_end_turn
+    assert vm.eval("submissions==0 and commands==0")
+
+
+def test_t182_results_close_followed_by_production(unit_turn, monkeypatch):
+    vm, run = unit_turn
+    vm.execute("""
+        turn=182; first=201; canEnd=true
+        EndTurnBlockingTypes=setmetatable({NO_ENDTURN_BLOCKING=0},{__index={ENDTURN_BLOCKING_PRODUCTION=201}})
+        visible=true
+        ContextPtr.LookUpControl=function(_,path)
+            if path=="/InGame/WorldCongressPopup" then return {IsHidden=function() return not visible end} end
+        end
+    """)
+    gs = GameState(AsyncMock())
+    gs.check_game_over = AsyncMock(return_value=None)
+    gs.conn.execute_write.side_effect = run
+    gs.get_core_turn = AsyncMock(return_value=182)
+
+    async def close_notice(game, turn, panel, *, recover):
+        assert game is gs and turn == 182 and panel == "WorldCongressPopup" and recover
+        vm.execute("visible=false")
+        return "WC_NOTICE_CLOSED | WorldCongressPopup closed."
+
+    close = AsyncMock(side_effect=close_notice)
+    monkeypatch.setattr(recovery.congress, "handle_panel", close)
+    report = asyncio.run(recovery.recover_turn(gs))
+    assert report.startswith("LOCAL_CONTROL")
+    assert all(
+        s in report
+        for s in (
+            "GameCore=182, InGame=182",
+            "WC_NOTICE_CLOSED",
+            "get_cities",
+            "set_city_production",
+            "ENDTURN_BLOCKING_PRODUCTION",
+        )
+    )
+    close.assert_awaited_once()
+    assert vm.eval("submissions==0 and commands==0")
+
+
+def test_unnamed_task_does_not_clear_a_pending_receipt(unit_turn):
+    vm, run = unit_turn
+    vm.execute("turn=182;first=917;canEnd=true")
+    gs = GameState(AsyncMock())
+    gs.conn.execute_write.side_effect = run
+    gs.get_core_turn = AsyncMock(return_value=182)
+    report = asyncio.run(describe_turn_status(gs))
+    assert report.startswith("LOCAL_CONTROL") and "get_notifications" in report
+    gs.begin_turn_request(182)
+    assert asyncio.run(describe_turn_status(gs)).startswith("TURN_UNCONFIRMED")
+    assert gs._pending_end_turn
+    assert vm.eval("submissions==0 and commands==0")

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
 from civ_mcp.lua._helpers import SENTINEL
+from civ_mcp.lua.notifications import BLOCKING_TOOL_MAP
 from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
 from civ_mcp.lua.turn_diplomacy import CHECK_UNIT_ORDERS
 
@@ -34,6 +37,27 @@ def parse_turn_screen(lines: list[str]) -> tuple[int | None, str]:
         if prefix != "PANEL" or name not in (*PROTECTED_POPUPS, *NOTICE_POPUPS):
             return None, "UNKNOWN"
     return int(turn), panel
+
+
+_KNOWN_BLOCKERS = ", ".join(f'"{key}"' for key in BLOCKING_TOOL_MAP)
+_UNIT_BLOCKERS = {
+    "ENDTURN_BLOCKING_UNITS",
+    "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS",
+    "ENDTURN_BLOCKING_STACKED_UNITS",
+}
+
+
+def native_blocker(lines: list[str], turn: int) -> str | None:
+    """Accept one same-turn decision reported by the verified notification."""
+    keys = [line.split("|") for line in lines if line.startswith("NATIVE_BLOCKER|")]
+    if (
+        len(keys) == 1
+        and len(keys[0]) == 3
+        and keys[0][1] == str(turn)
+        and re.fullmatch(r"ENDTURN_BLOCKING_[A-Z_]{1,90}", keys[0][2])
+    ):
+        return keys[0][2]
+    return None
 
 
 def build_turn_status_query() -> str:
@@ -70,6 +94,14 @@ local function snapshot()
             or note:GetEndTurnBlocking() ~= first then return end
         blocker = "BLOCKED"
         pcall(function()
+            -- Some contexts expose enum fields via an index metamethod.
+            -- Prefer the named field even if pairs() cannot enumerate it.
+            for _,key in ipairs({__KNOWN_BLOCKERS__}) do
+                if EndTurnBlockingTypes[key]==first then
+                    print("NATIVE_BLOCKER|" .. turn .. "|" .. key)
+                    return
+                end
+            end
             for key, value in pairs(EndTurnBlockingTypes) do
                 if value == first and type(key) == "string" and key:match("^ENDTURN_BLOCKING_[A-Z_]+$") then
                     print("NATIVE_BLOCKER|" .. turn .. "|" .. key)
@@ -93,11 +125,13 @@ end
 local ok, row = pcall(snapshot)
 print("TURN_STATUS|" .. (ok and row or "UNKNOWN"))
 print("{SENTINEL}")
-""".replace("{SENTINEL}", SENTINEL)
+""".replace("__KNOWN_BLOCKERS__", _KNOWN_BLOCKERS).replace("{SENTINEL}", SENTINEL)
     )
 
 
-def parse_turn_status(lines: list[str], expected_turn: int) -> str:
+def parse_turn_status(
+    lines: list[str], expected_turn: int, *, pending: bool = True
+) -> str:
     """Classify one observation. Only repeated RETURNED can clear a pending action."""
     if type(expected_turn) is not int or expected_turn < 0:
         return "UNKNOWN"
@@ -124,8 +158,6 @@ def parse_turn_status(lines: list[str], expected_turn: int) -> str:
     active, sent, unready, processing, busy, can_end = (f == "true" for f in flags)
     if int(turn) < expected_turn or (unready and not sent):
         return "UNKNOWN"
-    if can_end and blocker == "BLOCKED":
-        return "UNKNOWN"
     if int(turn) > expected_turn:
         return "ADVANCED"
     if processing or busy:
@@ -136,6 +168,13 @@ def parse_turn_status(lines: list[str], expected_turn: int) -> str:
         return "UNKNOWN" if can_end else "INACTIVE"
     if blocker == "UNITS":
         return "UNITS"
+    # CanEndTurn is permission to submit. It does not describe whether
+    # ActionPanel still has decisions (e.g. a city needing production).
+    # Never release an outstanding request on an ambiguous unit alert.
+    if can_end and blocker == "BLOCKED" and pending:
+        key = native_blocker(lines, expected_turn)
+        if key not in BLOCKING_TOOL_MAP or key in _UNIT_BLOCKERS:
+            return "UNKNOWN"
     if can_end or blocker == "BLOCKED":
         return "RETURNED"
     return "UNKNOWN"

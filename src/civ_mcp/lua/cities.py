@@ -578,8 +578,8 @@ if canStart and CityManager.RequestOperation(pCity, CityOperationTypes.BUILD, tP
     {_bail(f"ERR:CANNOT_START|Build request rejected for {item_name}")}
 end
 if canStart then
-    local turnsLeft = bq:GetTurnsLeft(item.Hash) or "?"
-    print("OK:PRODUCING|{item_name}|" .. turnsLeft .. " turns")
+    -- Report the request before any optional queue reads can fail.
+    print("OK:PRODUCING|{item_name}|requested")
 else
     -- Check for pillaged districts to give actionable error
     local pillaged = {{}}
@@ -601,21 +601,65 @@ print("{SENTINEL}")
 """
 
 
-def build_verify_production(city_id: int, item_name: str) -> str:
-    """GameCore readback: verify production was set after RequestOperation.
+_PRODUCTION_TURNS = """
+local function turnsLeft(queue)
+    local ok,n=pcall(function() return queue:GetTurnsLeft() end)
+    if ok and type(n)=="number" and n>=0 then return tostring(n) end
+    return "?"
+end
+"""
 
-    Uses CurrentlyBuilding() (GameCore) instead of GetCurrentProductionTypeHash()
-    which is InGame-only and returns nil in GameCore context.
-    """
+
+def build_verify_production(city_id: int, item_name: str) -> str:
+    """Read the simulation's item ID. A missing ETA is not a missing build."""
     lua_ident(item_name, "item_name")
     return f"""
 {_lua_get_city_gamecore(city_id)}
+{_PRODUCTION_TURNS}
 local bq = pCity:GetBuildQueue()
-local cur = bq:CurrentlyBuilding()
-if cur == "{item_name}" then
-    print("CONFIRMED|" .. bq:GetTurnsLeft() .. " turns")
+local ok,cur = pcall(function() return bq:CurrentlyBuilding() end)
+if not ok or type(cur)~="string" or cur=="" then
+    print("VERIFY_UNAVAILABLE|current")
+elseif cur == "{item_name}" then
+    print("CONFIRMED|" .. turnsLeft(bq) .. " turns")
 else
     print("NOT_SET|current=" .. tostring(cur) .. "|expected={item_name}")
+end
+print("{SENTINEL}")
+"""
+
+
+def build_verify_production_ui(city_id: int, item_type: str, item_name: str) -> str:
+    """Use get_cities' native queue hash in the InGame VM. Read only."""
+    if item_type not in _ITEM_TABLE_MAP:
+        return _bail("ERR:INVALID_TYPE")
+    lua_ident(item_name, "item_name")
+    city = lua_int(city_id, "city_id")
+    return f"""
+local me=Game.GetLocalPlayer()
+local turn=Game.GetCurrentGameTurn()
+local expected=GameInfo.{_ITEM_TABLE_MAP[item_type]}["{item_name}"]
+if not expected or type(expected.Hash)~="number" or expected.Hash==0 then {_bail("ERR:ITEM_NOT_FOUND")} end
+local selected=nil
+for _,c in Players[me]:GetCities():Members() do
+    local id=c:GetID()
+    if id=={city} or ({city}<65536 and id%65536=={city}) then
+        if selected then {_bail("ERR:CITY_AMBIGUOUS")} end
+        selected=c
+    end
+end
+if not selected then {_bail("ERR:CITY_NOT_FOUND")} end
+{_PRODUCTION_TURNS}
+local queue=selected:GetBuildQueue()
+local size=queue:GetSize()
+local current=size>0 and queue:GetCurrentProductionTypeHash() or 0
+if Game.GetCurrentGameTurn()~=turn or Game.GetLocalPlayer()~=me then {_bail("ERR:TURN_CHANGED")} end
+if size>0 and current==expected.Hash then
+    print("CONFIRMED|"..turnsLeft(queue).." turns")
+elseif size>0 and current==0 then
+    print("VERIFY_UNAVAILABLE|transition")
+else
+    print("NOT_SET|current_hash="..tostring(current).."|size="..size.."|expected={item_name}")
 end
 print("{SENTINEL}")
 """

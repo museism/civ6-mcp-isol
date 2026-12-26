@@ -38,6 +38,7 @@ from civ_mcp.lua.cities import (  # noqa: F401
     build_resolve_city_capture,
     build_set_yield_focus,
     build_verify_production,
+    build_verify_production_ui,
     build_verify_purchase,
     parse_cities_response,
     parse_city_production_response,

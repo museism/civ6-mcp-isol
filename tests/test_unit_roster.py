@@ -371,3 +371,45 @@ def test_t244_movement_uses_the_same_fractional_queue_as_units(
         assert vm.eval("queries==2")
     if expected == "moves_left:pending":
         assert "moves exhausted" not in report and "ROUTE_QUEUED" not in report
+
+
+@pytest.mark.parametrize(
+    "ui,core,marker",
+    [
+        ("NONE", None, "QUEUE_EMPTY 队列已核实为空 T244 InGame"),
+        ("NONE", "NONE", "QUEUE_EMPTY 队列已核实为空 T244 InGame+GameCore"),
+        ("43,24", None, "ROUTE_QUEUED → (43,24)"),
+        (
+            "43,24",
+            "NONE",
+            "QUEUE_UNKNOWN 队列未确认，勿覆盖 T244 InGame=43,24 GameCore=NONE",
+        ),
+        (
+            "NONE",
+            "43,24",
+            "QUEUE_UNKNOWN 队列未确认，勿覆盖 T244 InGame=NONE GameCore=43,24",
+        ),
+        ("", None, "QUEUE_UNKNOWN"),
+    ],
+)
+def test_t244_unmodified_ready_unit_shows_actual_queue_source(ui, core, marker):
+    conn = AsyncMock()
+    row = (
+        "7274505|9|使徒|UNIT_APOSTLE|54,32|5/5|100/100|0|0|4||0|0||0||RELIGION_ZOROASTRIANISM||true|"
+        + ui
+        + "||EMBARKED"
+    )
+    conn.execute_write.return_value = [row, "UI_ROSTER|244|0"]
+    lines = ["CORE_UNIT|7274505|54|32|100|5|1", "CORE_ROSTER|244|0|1"]
+    if core is not None:
+        lines.insert(1, "CORE_QUEUE|7274505|" + core)
+    conn.execute_read.return_value = lines
+    units = asyncio.run(GameState(conn).get_units())
+    view = narrate_units(units, zh=True)
+    assert marker in view, view
+    assert "已登船" in view
+    if "QUEUE_UNKNOWN" in view:
+        assert "QUEUE_EMPTY" not in view
+    if core and core != ui or ui == "43,24":
+        assert "[READY]" not in view
+    assert conn.execute_write.await_count == conn.execute_read.await_count == 1

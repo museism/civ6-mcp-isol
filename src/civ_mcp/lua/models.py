@@ -231,6 +231,7 @@ class UnitInfo:
     from_simulation: bool = False
     queued_destination: str | None = None
     route_verified: bool = False
+    queue_evidence: str = ""
     stationary_actions: list[str] | None = None
     embarked: bool = False
     can_excavate: bool = False

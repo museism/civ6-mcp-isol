@@ -309,7 +309,7 @@ def narrate_units(
             status = f" [HP: {u.health}/{u.max_health}]"
         if u.moves_remaining < 0.01:
             status += " (no moves)"
-        elif u.ready_to_move is True:
+        elif u.ready_to_move is True and not u.queued_destination:
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
@@ -334,14 +334,22 @@ def narrate_units(
             status += f" [可原地执行 {options}]" if zh else f" [in place: {options}]"
         if u.queued_destination:
             status += f" [ROUTE_QUEUED → ({u.queued_destination})]"
-        elif u.from_simulation and u.route_verified:
-            status += " [队列已核实为空]" if zh else " [queue verified empty]"
-        elif u.from_simulation:
+        elif u.route_verified and (u.from_simulation or u.ready_to_move is True):
             status += (
-                " [QUEUE_UNKNOWN 队列未确认，勿覆盖]"
+                " [QUEUE_EMPTY 队列已核实为空"
                 if zh
-                else " [QUEUE_UNKNOWN, preserve existing orders]"
+                else " [QUEUE_EMPTY queue verified empty"
             )
+            status += f" {u.queue_evidence}]" if u.queue_evidence else "]"
+        elif not u.route_verified and (
+            u.from_simulation or u.ready_to_move is True or u.queue_evidence
+        ):
+            status += (
+                " [QUEUE_UNKNOWN 队列未确认，勿覆盖"
+                if zh
+                else " [QUEUE_UNKNOWN, preserve existing orders"
+            )
+            status += f" {u.queue_evidence}]" if u.queue_evidence else "]"
         if u.from_simulation and not (u.route_verified and u.ready_to_move is not None):
             status += (
                 " [已按模拟层更新，界面仍在同步]"

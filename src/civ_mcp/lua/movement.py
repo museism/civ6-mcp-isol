@@ -168,8 +168,13 @@ if not dest then {_bail("ERR:INVALID_TARGET|Outside the map.")} end
 if unit:GetMovesRemaining() <= 0 then
     {_bail("ERR:NO_MOVES|Unit has no movement points remaining. Wait until next turn.")}
 end
-if queuedGoal(unit)=="{target_x},{target_y}" then
+local route=queuedGoal(unit)
+if route=="{target_x},{target_y}" then
     {_bail("OK:ROUTE_QUEUED|Destination already queued. No new order submitted.")}
+elseif route and route~="NONE" then
+    {_bail_lua('"ERR:ROUTE_QUEUED|Preserved route to "..route..". No new order submitted."')}
+elseif not route and UnitManager.GetQueuedDestination then
+    {_bail("ERR:QUEUE_UNKNOWN|Could not confirm existing route. No new order submitted.")}
 end
 {_MOVE_PATH}
 {_MOVE_OPTIONS}

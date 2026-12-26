@@ -19,6 +19,8 @@ async def get_units(ctx: Context) -> str:
     """List all your units with position, type, movement, and health.
 
     Use the full id for actions. READY indicates active movement orders are possible.
+    QUEUE_EMPTY explicitly confirms an empty route on that frame. READY alone
+    does not establish this. Preserve ROUTE_QUEUED and QUEUE_UNKNOWN orders.
     Units may retain movement points without requiring orders.
     Consumed units (e.g. settlers that founded cities) are excluded.
     """

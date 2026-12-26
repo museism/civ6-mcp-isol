@@ -321,3 +321,23 @@ def test_missionary_late_departure_observed_without_replaying_or_redirecting(
         for call in conn.execute_write.await_args_list
         + conn.execute_read.await_args_list
     )
+
+
+@pytest.mark.parametrize(
+    "goal,expected",
+    [
+        ("8", "ERR:ROUTE_QUEUED|Preserved route to 43,24"),
+        ("error('unavailable')", "ERR:QUEUE_UNKNOWN"),
+        ("99", "ERR:QUEUE_UNKNOWN"),
+    ],
+)
+def test_new_move_does_not_overwrite_a_live_route(world, goal, expected):
+    vm, run = world
+    vm.execute("UnitManager.GetQueuedDestination=function()return " + goal + " end")
+    vm.execute("""
+       Map.GetPlotByIndex=function(i)
+          if i==8 then return {GetX=function()return 43 end,GetY=function()return 24 end}end
+       end
+    """)
+    assert run(lq.build_move_unit(4456463, 104, 40))[0].startswith(expected)
+    assert vm.globals().actions == 0

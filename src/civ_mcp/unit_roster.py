@@ -251,7 +251,13 @@ async def _verify_queues(
             continue
         dest = None if sample.goal == "NONE" else sample.goal
         if unit.route_verified and dest != unit.queued_destination:
+            unit.queue_evidence = f"T{turn} InGame={sample.goal} GameCore={unit.queued_destination or 'NONE'}"
+            unit.route_verified = False
+            unit.queued_destination = None
             continue
+        unit.queue_evidence = (
+            f"T{turn} InGame+GameCore" if unit.route_verified else f"T{turn} InGame"
+        )
         unit.route_verified = True
         unit.queued_destination = dest
         if sample.ready is not None:
@@ -286,18 +292,41 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
     for unit in visible:
         state = current[unit.unit_id]
         goal = core_routes.get(unit.unit_id)
+        matches = (unit.x, unit.y, unit.health, unit.moves_remaining) == (
+            state.x,
+            state.y,
+            state.hp,
+            state.moves,
+        )
+        ui_goal = (
+            (unit.queued_destination or "NONE")
+            if unit.route_verified and matches
+            else None
+        )
+        if ui_goal is not None and goal is not None and ui_goal != goal:
+            # A READY flag cannot resolve contradictory route evidence.
+            unit.queue_evidence = f"T{turn} InGame={ui_goal} GameCore={goal}"
+            unit.route_verified = False
+            unit.queued_destination = None
+            unit.ready_to_move = None
+            unit.stationary_actions = None
+            unit.targets.clear()
+            unit.attack_mode = ""
+            continue
+        if goal is not None or ui_goal is not None:
+            source = (
+                "InGame+GameCore"
+                if goal and ui_goal
+                else ("GameCore" if goal else "InGame")
+            )
+            unit.queue_evidence = f"T{turn} {source}"
         if goal is not None:
             unit.queued_destination = goal if goal != "NONE" else None
             unit.route_verified = True
         if state.attacks == 0 or unit.queued_destination:
             unit.targets.clear()
             unit.attack_mode = ""
-        if (unit.x, unit.y, unit.health, unit.moves_remaining) == (
-            state.x,
-            state.y,
-            state.hp,
-            state.moves,
-        ):
+        if matches:
             continue
         changed = True
         if (unit.x, unit.y, unit.health) == (state.x, state.y, state.hp):

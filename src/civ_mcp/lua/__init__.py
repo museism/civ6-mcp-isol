@@ -29,7 +29,6 @@ from civ_mcp.lua._helpers import (  # noqa: F401
 )
 from civ_mcp.lua.cities import (  # noqa: F401
     build_cities_query,
-    build_city_attack,
     build_city_production_query,
     build_city_yield_focus_query,
     build_pending_city_query,
@@ -43,6 +42,7 @@ from civ_mcp.lua.cities import (  # noqa: F401
     parse_cities_response,
     parse_city_production_response,
 )
+from civ_mcp.lua.city_combat import build_city_attack  # noqa: F401
 from civ_mcp.lua.congress import (  # noqa: F401
     build_world_congress_query,
     parse_world_congress_response,

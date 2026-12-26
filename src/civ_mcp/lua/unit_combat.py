@@ -146,7 +146,11 @@ print("{SENTINEL}")
 
 
 def build_attack_followup_query(
-    target_x: int, target_y: int, *, attacker: tuple[int, int, int] | None = None
+    target_x: int,
+    target_y: int,
+    *,
+    attacker: tuple[int, int, int] | None = None,
+    frame: tuple[int, int] | None = None,
 ) -> str:
     """InGame context: get actual HP of units at target tile after combat.
 
@@ -158,6 +162,9 @@ def build_attack_followup_query(
     (GetDistricts, GetMaxDamage) are not available in GameCore.
     """
     probe = ""
+    if frame:
+        turn, owner = map(lua_int, frame)
+        probe = f"if Game.GetCurrentGameTurn()~={turn} or me~={owner} then {_bail('COMBAT_CHANGED')} end"
     if attacker:
         turn, owner, uid = (lua_int(v) for v in attacker)
         probe = f"""

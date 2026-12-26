@@ -154,7 +154,7 @@ async def city_action(
 
     Args:
         city_id: City ID (from get_cities output)
-        action: Currently supported: 'attack' (city ranged attack)
+        action: attack (city), district_attack (eligible district) or a pending city decision
         target_x: Target X coordinate (required for attack)
         target_y: Target Y coordinate (required for attack)
 
@@ -170,16 +170,21 @@ async def city_action(
     """
     gs = _get_game(ctx)
     match action:
-        case "attack":
+        case "attack" | "district_attack":
             if target_x is None or target_y is None:
                 return "Error: attack requires target_x and target_y"
             result = await _logged(
                 ctx,
                 "city_attack",
-                {"city_id": city_id, "x": target_x, "y": target_y},
-                lambda: gs.city_attack(city_id, target_x, target_y),
+                {"city_id": city_id, "action": action, "x": target_x, "y": target_y},
+                lambda: gs.city_attack(
+                    city_id, target_x, target_y, district=action == "district_attack"
+                ),
             )
-            if "CITY_RANGE_ATTACK|" in result and "Error:" not in result:
+            if (
+                result.startswith(("CITY_RANGE_ATTACK|", "DISTRICT_RANGE_ATTACK|"))
+                and "UNCONFIRMED" not in result
+            ):
                 _get_camera(ctx).push(target_x, target_y, "city attack")
             return result
         case "keep" | "reject" | "raze" | "liberate_founder" | "liberate_previous":
@@ -190,7 +195,7 @@ async def city_action(
                 lambda: gs.resolve_city_capture(city_id, action),
             )
         case _:
-            return f"Error: Unknown city action '{action}'. Available: attack, keep, reject, raze, liberate_founder, liberate_previous"
+            return f"Error: Unknown city action '{action}'. Available: attack, district_attack, keep, reject, raze, liberate_founder, liberate_previous"
 
 
 async def set_city_production(

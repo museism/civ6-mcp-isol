@@ -413,12 +413,14 @@ class GameState:
             return verified
         return result
 
-    async def city_attack(self, city_id: int, target_x: int, target_y: int) -> str:
+    async def city_attack(
+        self, city_id: int, target_x: int, target_y: int, *, district: bool = False
+    ) -> str:
         if blocked := await self._before_unit_order():
             return blocked
-        lua = lq.build_city_attack(city_id, target_x, target_y)
+        lua = lq.build_city_attack(city_id, target_x, target_y, district=district)
         result = _action_result(await self.conn.execute_write(lua))
-        if result.startswith("CITY_RANGE_ATTACK|"):
+        if result.startswith(("CITY_RANGE_ATTACK|", "DISTRICT_RANGE_ATTACK|")):
             return await check_attack(self.conn, result, target_x, target_y)
         return result
 

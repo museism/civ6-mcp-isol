@@ -9,9 +9,70 @@ from civ_mcp.lua._helpers import SENTINEL, lua_int
 
 
 @dataclass(frozen=True)
-class CombatOrigin:
+class CombatFrame:
     turn: int
     player: int
+
+    @classmethod
+    def for_shot(cls, order: str) -> CombatFrame | None:
+        match = re.fullmatch(
+            r"(CITY|DISTRICT)_RANGE_ATTACK\|.+\|shooter:(\d+),(\d+),\1,\d+\|defender:\d+,\d+",
+            order,
+        )
+        return cls(int(match[2]), int(match[3])) if match else None
+
+    def valid(self, lines: list[str]) -> bool:
+        stamps = [s for s in lines if s.startswith(("COMBAT_FRAME|", "ERR:"))]
+        return stamps == [f"COMBAT_FRAME|{self.turn}|{self.player}"]
+
+    def _actor_info(self) -> str:
+        return ""
+
+    def core_query(
+        self, target_x: int, target_y: int, defender: tuple[int, int] | None = None
+    ) -> str:
+        """Read the visible target and, for unit combat, the actor in one frame."""
+        x, y = lua_int(target_x), lua_int(target_y)
+        owner, uid = map(lua_int, defender or (-1, -1))
+        return f"""
+local me,turn=Game.GetLocalPlayer(),Game.GetCurrentGameTurn()
+if turn=={self.turn} and me=={self.player} then
+    {self._actor_info()}
+    pcall(function()
+        local vis=PlayersVisibility[me]
+        local plot=Map.GetPlot({x},{y})
+        if not plot or vis:IsVisible(plot:GetIndex())~=true then return end
+        local found=false
+        local function emit(u)
+            if u:GetOwner()=={owner} and u:GetID()=={uid} then found=true end
+            local hp=u:GetMaxDamage()-u:GetDamage()
+            print("UNIT|target|"..hp.."/"..u:GetMaxDamage().."|owner:"..u:GetOwner().."|id:"..u:GetID())
+        end
+        pcall(function()
+            local here=Map.GetUnitsAt({x},{y})
+            if here then for u in here:Units() do emit(u) end end
+        end)
+        -- Some GameCore builds only expose the player roster. Match
+        -- the exact visible target, never a reused slot or a fogged unit.
+        if not found and {owner}>=0 and Players[{owner}] then
+            for _,u in Players[{owner}]:GetUnits():Members() do
+                if u:GetID()=={uid} and u:GetOwner()=={owner} then
+                    if u:GetX()=={x} and u:GetY()=={y} then emit(u) end
+                    break
+                end
+            end
+        end
+    end)
+    if Game.GetCurrentGameTurn()==turn and Game.GetLocalPlayer()==me then
+        print("COMBAT_FRAME|"..turn.."|"..me)
+    end
+end
+print("{SENTINEL}")
+"""
+
+
+@dataclass(frozen=True)
+class CombatOrigin(CombatFrame):
     uid: int
     attacks: int
     x: int
@@ -30,12 +91,8 @@ class CombatOrigin:
         x, y, hp, moves, turn, player, uid, attacks = map(int, found.groups())
         return cls(turn, player, uid, attacks, x, y, hp, moves)
 
-    def core_query(self, target_x: int, target_y: int) -> str:
-        """Read only our unit and the visible target tile. No UI-only methods."""
-        x, y = lua_int(target_x), lua_int(target_y)
+    def _actor_info(self) -> str:
         return f"""
-local me,turn=Game.GetLocalPlayer(), Game.GetCurrentGameTurn()
-if turn=={self.turn} and me=={self.player} then
     pcall(function()
         for _,u in Players[me]:GetUnits():Members() do
             if u:GetID()=={self.uid} then
@@ -47,27 +104,7 @@ if turn=={self.turn} and me=={self.player} then
             end
         end
     end)
-    pcall(function()
-        local vis=PlayersVisibility[me]
-        local plot=Map.GetPlot({x},{y})
-        if not plot or vis:IsVisible(plot:GetIndex())~=true then return end
-        local here=Map.GetUnitsAt({x},{y})
-        if not here then return end
-        for u in here:Units() do
-            local hp=u:GetMaxDamage()-u:GetDamage()
-            print("UNIT|target|"..hp.."/"..u:GetMaxDamage().."|owner:"..u:GetOwner().."|id:"..u:GetID())
-        end
-    end)
-    if Game.GetCurrentGameTurn()==turn and Game.GetLocalPlayer()==me then
-        print("COMBAT_FRAME|"..turn.."|"..me)
-    end
-end
-print("{SENTINEL}")
 """
-
-    def valid(self, lines: list[str]) -> bool:
-        stamps = [s for s in lines if s.startswith(("COMBAT_FRAME|", "ERR:"))]
-        return stamps == [f"COMBAT_FRAME|{self.turn}|{self.player}"]
 
     def effect(self, lines: list[str], target_x: int, target_y: int) -> str | None:
         if not self.valid(lines):

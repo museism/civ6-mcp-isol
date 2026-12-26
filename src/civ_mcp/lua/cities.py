@@ -15,12 +15,14 @@ from civ_mcp.lua._helpers import (
     lua_ident,
     lua_int,
 )
+from civ_mcp.lua.city_combat import STRIKE_TARGETS
 from civ_mcp.lua.models import CityInfo, ProductionOption
 
 
 def build_cities_query() -> str:
     return (
         _LUA_COMPAT
+        + STRIKE_TARGETS
         + """
 local me = Game.GetLocalPlayer()
 local hashName = {}
@@ -62,35 +64,8 @@ for i, c in Players[me]:GetCities():Members() do
             break
         end
     end
-    local cityTargets = {}
-    if wallMax > 0 then
-        local cx, cy = c:GetX(), c:GetY()
-        local visible = PlayersVisibility and PlayersVisibility[me]
-        local valid = {}
-        pcall(function()
-            for _, indices in pairs(CityManager.GetCommandTargets(c, CityCommandTypes.RANGE_ATTACK)) do
-                if type(indices) == "table" then
-                    for _, index in ipairs(indices) do valid[index] = true end
-                end
-            end
-        end)
-        for dy = -2, 2 do for dx = -2, 2 do
-            local plot = Map.GetPlot(cx + dx, cy + dy)
-            if plot and valid[plot:GetIndex()] then
-                local tx, ty = plot:GetX(), plot:GetY()
-                local pu = visible and visible:IsVisible(tx,ty) and Map.GetUnitsAt(tx, ty)
-                if pu then for other in pu:Units() do
-                    local owner = other:GetOwner()
-                    local def = GameInfo.Units[other:GetType()]
-                    if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner))
-                        and def and ((def.Combat or 0) > 0 or (def.RangedCombat or 0) > 0) then
-                        local eHP = other:GetMaxDamage() - other:GetDamage()
-                        table.insert(cityTargets, def.UnitType .. "@" .. tx .. "," .. ty .. "(" .. eHP .. "hp)")
-                    end
-                end end
-            end
-        end end
-    end
+    local cityTargets=listStrikes(c,me,false)
+    local districtTargets=listStrikes(c,me,true)
     local pillDistricts = {}
     local distLocs = {}
     for _, d in c:GetDistricts():Members() do
@@ -167,6 +142,7 @@ for i, c in Players[me]:GetCities():Members() do
         end
     end
     print(c:GetID() .. "|" .. nm .. "|" .. c:GetX() .. "," .. c:GetY() .. "|" .. c:GetPopulation() .. "|" .. string.format("%.1f|%.1f|%.1f|%.1f|%.1f|%.1f", c:GetYield(0), c:GetYield(1), c:GetYield(2), c:GetYield(3), c:GetYield(4), c:GetYield(5)) .. "|" .. string.format("%.1f", g:GetHousing()) .. "|" .. amTotal .. "|" .. g:GetTurnsUntilGrowth() .. "|" .. producing .. "|" .. turnsLeft .. "|" .. defStr .. "|" .. garHP .. "/" .. garMax .. "|" .. wallHP .. "/" .. wallMax .. "|" .. table.concat(cityTargets, ";") .. "|" .. table.concat(pillDistricts, ";") .. "|" .. table.concat(distLocs, ";") .. "|" .. string.format("%.1f|%.1f|%.1f|%d", loy, loyMax, loyPT, loyFlip) .. "|" .. string.format("%.1f|%.1f|%d", g:GetFoodSurplus(), g:GetFood(), g:GetGrowthThreshold()) .. "|" .. table.concat(pillBuildings, ";") .. "|" .. garrisonUnit)
+    if #districtTargets>0 then print("DISTRICT_STRIKES|"..c:GetID().."|"..table.concat(districtTargets,";")) end
     pcall(function()
         local prefs={}
         local citizens=c:GetCitizens()
@@ -193,91 +169,6 @@ end end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
     )
-
-
-def build_city_attack(city_id: int, target_x: int, target_y: int) -> str:
-    """InGame context: fire city ranged attack at a target tile."""
-    return f"""
-{_lua_get_city(city_id)}
-local cx, cy = pCity:GetX(), pCity:GetY()
-local dist = Map.GetPlotDistance(cx, cy, {target_x}, {target_y})
-local enemy = nil
-local pu = Map.GetUnitsAt({target_x}, {target_y})
-if pu then
-    for other in pu:Units() do
-        local owner = other:GetOwner()
-        if owner ~= me and (owner == 63 or Players[me]:GetDiplomacy():IsAtWarWith(owner)) then
-            local def = GameInfo.Units[other:GetType()]
-            if def and ((def.Combat or 0) > 0 or (def.RangedCombat or 0) > 0) then
-                enemy = other
-                break
-            end
-        end
-    end
-end
-if not enemy then {_bail("ERR:NO_ENEMY|No hostile unit at target tile")} end
-local eInfo = GameInfo.Units[enemy:GetType()]
-local eName = eInfo and eInfo.UnitType or "UNKNOWN"
-local eHP = enemy:GetMaxDamage() - enemy:GetDamage()
-local maxHP = enemy:GetMaxDamage()
-local targetKey = "|defender:" .. enemy:GetOwner() .. "," .. enemy:GetID()
-local params = {{}}
-params[CityCommandTypes.PARAM_X] = {target_x}
-params[CityCommandTypes.PARAM_Y] = {target_y}
--- Pre-checks for specific error messages
-local ccIdx = GameInfo.Districts["DISTRICT_CITY_CENTER"].Index
-local hasWalls = false
-for _, d in pCity:GetDistricts():Members() do
-    if d:GetType() == ccIdx then
-        local wHP = d:GetMaxDamage(DefenseTypes.DISTRICT_OUTER)
-        if wHP and wHP > 0 then hasWalls = true end
-        break
-    end
-end
-if not hasWalls then
-    {_bail("ERR:NO_WALLS|City has no walls — build Ancient Walls first")}
-end
-if dist > 2 then
-    {_bail_lua('"ERR:OUT_OF_RANGE|Target is " .. dist .. " tiles away (city attack range is 2)"')}
-end
--- Check if target is in the valid target list (covers LOS + already-fired)
-local validTargets = CityManager.GetCommandTargets(pCity, CityCommandTypes.RANGE_ATTACK)
-local targetPlotIdx = {target_y} * Map.GetGridSize() + {target_x}
-local inTargets = false
-if validTargets then
-    for _, tbl in pairs(validTargets) do
-        if type(tbl) == "table" then
-            for _, idx in ipairs(tbl) do
-                if idx == targetPlotIdx then inTargets = true; break end
-            end
-        end
-        if inTargets then break end
-    end
-end
-if not inTargets then
-    -- Distinguish already-fired from LOS: if NO targets at all, city already fired
-    local totalTargets = 0
-    if validTargets then
-        for _, tbl in pairs(validTargets) do
-            if type(tbl) == "table" then totalTargets = totalTargets + #tbl end
-        end
-    end
-    if totalTargets == 0 then
-        {_bail("ERR:ALREADY_FIRED|City already attacked this turn")}
-    else
-        {_bail_lua('"ERR:NO_LOS|Line of sight to (" .. {target_x} .. "," .. {target_y} .. ") is blocked from (" .. cx .. "," .. cy .. ")"')}
-    end
-end
-local canAttack = CityManager.CanStartCommand(pCity, CityCommandTypes.RANGE_ATTACK, true, params, false)
-if not canAttack then
-    {_bail("ERR:CANNOT_ATTACK|City cannot attack this target (unknown reason)")}
-end
-if CityManager.RequestCommand(pCity, CityCommandTypes.RANGE_ATTACK, params) == false then
-    {_bail("ERR:ATTACK_REJECTED|Check get_cities before acting.")}
-end
-print("OK:CITY_RANGE_ATTACK|" .. Locale.Lookup(pCity:GetName()) .. " -> " .. eName .. "@{target_x},{target_y}|pre_hp:" .. eHP .. "/" .. maxHP .. targetKey)
-print("{SENTINEL}")
-"""
 
 
 _PENDING_CITY = """
@@ -863,6 +754,15 @@ def parse_cities_response(lines: list[str]) -> tuple[list[CityInfo], list[str]]:
             p = line.split("|")
             if len(p) >= 4:
                 distances.append(f"{p[1]} <-> {p[2]}: {p[3]} tiles")
+            continue
+        if line.startswith("DISTRICT_STRIKES|"):
+            fields = line.split("|", 2)
+            if (
+                len(fields) == 3
+                and fields[1].isdigit()
+                and int(fields[1]) in city_by_id
+            ):
+                city_by_id[int(fields[1])].district_targets = fields[2].split(";")
             continue
         if line.startswith("CITYFOCUS|"):
             fields = line.split("|", 2)

@@ -279,6 +279,7 @@ class CityInfo:
     wall_hp: int = 0
     wall_max_hp: int = 0
     attack_targets: list[str] = field(default_factory=list)
+    district_targets: list[str] = field(default_factory=list)
     pillaged_districts: list[str] = field(default_factory=list)
     pillaged_buildings: list[str] = field(default_factory=list)
     districts: list[str] = field(default_factory=list)

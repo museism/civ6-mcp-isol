@@ -702,7 +702,7 @@ async def _session_middleware(
     is_order = name in PLAYER_ORDERS or (
         name == "city_action"
         and isinstance(arguments, dict)
-        and arguments.get("action") == "attack"
+        and arguments.get("action") in ("attack", "district_attack")
     )
     ending = name in {"end_turn", "recover_turn"}
     mutating = (

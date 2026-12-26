@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from civ_mcp import lua as lq
 from civ_mcp.binding import BindingError
-from civ_mcp.combat import CombatOrigin
+from civ_mcp.combat import CombatFrame, CombatOrigin
 from civ_mcp.connection import GameConnection, LuaError
 from civ_mcp.lua.charges import read_charge
 from civ_mcp.lua.movement import queued_move_query
@@ -151,7 +151,12 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
     owner, unit_id = map(int, target.groups())
     actor = re.search(r"\|attacker:(\d+),(\d+),(\d+),(\d+)\|defender:", order)
     attacker = (int(actor[1]), int(actor[2]), int(actor[3])) if actor else None
-    query = lq.build_attack_followup_query(x, y, attacker=attacker)
+    origin = CombatOrigin.parse(order)
+    shot = CombatFrame.for_shot(order)
+    frame = origin or shot
+    query = lq.build_attack_followup_query(
+        x, y, attacker=attacker, frame=(shot.turn, shot.player) if shot else None
+    )
 
     def spent(lines: list[str]) -> bool:
         if (
@@ -174,40 +179,39 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         if "COMBAT_CHANGED" in lines or any(s.startswith("ERR:") for s in lines):
             return False
         hp = _defender_hp(lines, owner, unit_id, max_hp)
-        if actor and hp is None:
+        if (actor or shot) and hp is None:
             return not spent(lines)
         return hp == pre_hp
 
     # Combat animation can outlast the initial 800 ms. On the newer
     # receipt, allow a few more frames for either identity-checked signal.
-    delays = (0.1, 0.25, 0.45, 0.9, 1.5) if actor else (0.1, 0.25, 0.45)
+    delays = (0.1, 0.25, 0.45, 0.9, 1.5) if actor or shot else (0.1, 0.25, 0.45)
     lines = await observe(lambda: conn.execute_write(query), pending, delays=delays)
     post_hp = _defender_hp(lines, owner, unit_id, max_hp)
     # A Civ VI UI frame can keep showing both units' pre-combat HP.
     # Consult the simulation in that case, without issuing another action.
-    origin = CombatOrigin.parse(order)
     effect = None
     if (
-        origin
+        frame
         and (post_hp is None or post_hp == pre_hp)
         and not spent(lines)
         and "COMBAT_CHANGED" not in lines
         and not any(row.startswith("ERR:") for row in lines)
     ):
-        probe = origin.core_query(x, y)
+        probe = frame.core_query(x, y, (owner, unit_id))
 
         def waiting(rows: list[str]) -> bool:
             return (
-                origin.valid(rows)
-                and not origin.effect(rows, x, y)
+                frame.valid(rows)
+                and not (origin and origin.effect(rows, x, y))
                 and _defender_hp(rows, owner, unit_id, max_hp) in (None, pre_hp)
             )
 
         core = await observe(
             lambda: conn.execute_read(probe), waiting, delays=(0.35, 0.75)
         )
-        if origin.valid(core):
-            effect = origin.effect(core, x, y)
+        if frame.valid(core):
+            effect = origin.effect(core, x, y) if origin else None
             post_hp = _defender_hp(core, owner, unit_id, max_hp)
     if post_hp is not None and post_hp < pre_hp:
         summary = f"|damage dealt:{pre_hp - post_hp}|defender_hp:{post_hp}/{max_hp}"
@@ -228,7 +232,7 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         elif spent(lines):
             summary = f"|ATTACK_USED ({reason}). Damage and outcome unknown. Do not repeat the attack."
         else:
-            summary = f"|COMBAT_UNCONFIRMED ({reason}). Check get_units and get_map_area before a new order."
+            summary = f"|COMBAT_UNCONFIRMED ({reason}). Do not repeat. Check get_units and get_map_area before a new order."
     for line in lines:
         city = re.fullmatch(r"CITY_DEF\|wall:(\d+/\d+)\|garrison:(\d+/\d+)", line)
         if city:

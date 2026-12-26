@@ -384,7 +384,7 @@ def narrate_units(
                 rs_str = f" RS:{t.ranged_strength}" if t.ranged_strength > 0 else ""
                 lines.append(
                     f"    {t.unit_type} at ({t.x},{t.y}) — CS:{t.combat_strength}{rs_str} "
-                    f"HP:{t.hp}/{t.max_hp} ({t.distance} tiles away)"
+                    f"HP:{t.hp}/{t.max_hp} ({t.distance} tiles away) [owner:{t.owner_id}, id:{t.unit_id}]"
                 )
     return "\n".join(lines)
 
@@ -539,6 +539,10 @@ def narrate_cities(
             )
         for t in c.attack_targets:
             lines.append(f"    >> CAN ATTACK: {t}")
+        for t in c.district_targets:
+            lines.append(
+                f'    >> CITY DISTRICT (city_action action="district_attack"): {t}'
+            )
         if c.districts:
             dist_strs = []
             for d in c.districts:

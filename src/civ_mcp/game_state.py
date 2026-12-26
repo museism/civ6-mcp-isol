@@ -186,6 +186,8 @@ class GameState:
         if self._last_snapshot is None and not self._pending_end_turn:
             try:
                 self._last_snapshot = await self._take_snapshot(ov)
+            except BindingError:
+                raise
             except Exception:
                 log.debug("Failed to bootstrap snapshot", exc_info=True)
         return ov
@@ -206,20 +208,42 @@ class GameState:
         During an AI turn, keep repeated polling in GameCore. It also
         works as a fallback if the InGame context freezes at game end.
         """
+        if self._last_game_over is not None:
+            return self._last_game_over
+        unresolved = False
         if not self._pending_end_turn:
             try:
                 lines = await self.conn.execute_write(lq.build_gameover_check())
-                if lines:
-                    return lq.parse_gameover_response(lines)
-            except Exception:
-                log.debug("Game-over check failed in InGame, trying GameCore")
-        # Fallback: GameCore-only check (survives defeat screen)
+                winner = lq.parse_gameover_response(lines)
+                if winner is not None or lines == ["GAME_ACTIVE"]:
+                    return winner
+                unresolved = any(
+                    row.startswith(("RESULT_UNCONFIRMED", "GAME_OVER|"))
+                    for row in lines
+                )
+            except BindingError:
+                raise
+            except (LuaError, OSError, EOFError, ValueError):
+                log.debug(
+                    "Game-over check failed in InGame, trying GameCore", exc_info=True
+                )
         try:
             lines = await self.conn.execute_read(lq.build_gameover_check_gamecore())
-            return lq.parse_gameover_response(lines)
-        except Exception:
-            log.debug("Game-over check failed in GameCore too", exc_info=True)
-            return None
+            winner = lq.parse_gameover_response(lines)
+            if winner is not None:
+                return winner
+            unresolved |= any(
+                row.startswith(("RESULT_UNCONFIRMED", "GAME_OVER|")) for row in lines
+            )
+        except BindingError:
+            raise
+        except (LuaError, OSError, EOFError, ValueError):
+            log.debug("Game-over check failed in GameCore", exc_info=True)
+        if unresolved:
+            raise LuaError(
+                "RESULT_UNCONFIRMED | Winner declared but local outcome unavailable. Pause orders."
+            )
+        return None
 
     async def get_units(self) -> list[lq.UnitInfo]:
         return await read_units(self.conn)

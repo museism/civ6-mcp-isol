@@ -15,6 +15,7 @@ from civ_mcp.connection import LuaError
 from civ_mcp.diary import diary_path as _diary_path
 from civ_mcp.diary import merge_agent_reflections as _merge_agent_reflections
 from civ_mcp.game_state import GameState
+from civ_mcp.narrate import narrate_result
 from civ_mcp.settings import auto_recover_enabled, simplified_chinese
 from civ_mcp.telemetry import EVENT_CITY_ROW, EVENT_DIARY_ROW
 from civ_mcp.tools.runtime import (
@@ -317,6 +318,8 @@ async def _record_advance(ctx: Context, request: _Submission, result: str) -> No
                 mc = _get_map_capture(ctx)
                 mc.bind_game(request.civ, request.seed)
                 await mc.capture(gs.conn, new_turn)
+            except BindingError:
+                raise
             except Exception:
                 log.debug("Map capture failed", exc_info=True)
     elif "Turn paused" in result or "World Congress fires" in result:
@@ -362,22 +365,7 @@ async def _resolve_hang(gs: GameState, result: str) -> str:
             hang_check = await gs.check_game_over()
             if hang_check is not None:
                 gs._last_game_over = hang_check
-                vtype = (
-                    hang_check.victory_type.replace("VICTORY_", "")
-                    .replace("_", " ")
-                    .title()
-                )
-                if hang_check.is_defeat:
-                    result = (
-                        f"GAME OVER — DEFEAT. {hang_check.winner_leader} "
-                        f"of {hang_check.winner_name} won a {vtype} victory. "
-                        f"The game has ended. No further actions are possible."
-                    )
-                else:
-                    result = (
-                        f"GAME OVER — VICTORY! You won a {vtype} victory! "
-                        f"The game has ended."
-                    )
+                result = narrate_result(hang_check, zh=simplified_chinese())
         except BindingError:
             raise
         except Exception:

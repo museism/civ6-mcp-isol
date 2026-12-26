@@ -220,3 +220,70 @@ def test_pending_ai_diplomacy_keeps_background_polling_out_of_ingame():
     assert asyncio.run(state.check_game_over()) is None
     conn.execute_write.assert_not_awaited()
     conn.execute_read.assert_awaited_once_with(lq.build_gameover_check_gamecore())
+
+
+@pytest.mark.parametrize(
+    "probe", [lq.build_gameover_check, lq.build_gameover_check_gamecore]
+)
+def test_no_defeat_from_turn_limit_while_the_engine_has_no_winner(probe):
+    active = query(
+        probe,
+        """
+        Game.GetCurrentGameTurn=function() return 500 end
+        Game.GetMaxTurns=function() return 500 end
+        Game.GetWinningTeam=function() return nil end
+    """,
+    )
+    assert active == ["GAME_ACTIVE"]
+    eliminated = query(
+        probe,
+        """
+        Game.GetWinningTeam=function() return nil end
+        Players[0].IsAlive=function()return false end
+    """,
+    )
+    result = lq.parse_gameover_response(eliminated)
+    assert result and result.is_defeat and result.victory_type == "Elimination"
+
+
+def test_missing_victory_index_does_not_guess_a_cause_from_rankings():
+    result = lq.parse_gameover_response(
+        query(
+            lq.build_gameover_check,
+            """
+        Game.GetWinningTeam=function()return 6,98765 end
+        Game.GetMaxTurns=function()return 80 end
+        Game.TestVictory=function()return true end
+        GameInfo.Victories[98765]=nil
+    """,
+        )
+    )
+    assert result and result.is_defeat and result.victory_type == "Unknown"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        ["GAME_OVER|not-an-outcome"],
+        ["GAME_OVER|VICTORY", "GAME_OVER|DEFEAT"],
+        ["GAME_ACTIVE", "GAME_OVER|VICTORY"],
+        ["ERR:stale", "GAME_OVER|DEFEAT"],
+    ],
+)
+def test_bad_or_ambiguous_results_never_declare_victory(rows):
+    assert lq.parse_gameover_response(rows) is None
+
+
+def test_missing_team_uses_independent_observation_or_stops():
+    from civ_mcp.connection import LuaError
+
+    rows = query(lq.build_gameover_check, "Players[0].GetTeam=function()return nil end")
+    assert rows == ["RESULT_UNCONFIRMED"]
+    conn = AsyncMock()
+    conn.execute_write.return_value = rows
+    conn.execute_read.return_value = query(lq.build_gameover_check_gamecore)
+    verdict = asyncio.run(GameState(conn).check_game_over())
+    assert verdict and not verdict.is_defeat
+    conn.execute_read.return_value = rows
+    with pytest.raises(LuaError, match="RESULT_UNCONFIRMED"):
+        asyncio.run(GameState(conn).check_game_over())

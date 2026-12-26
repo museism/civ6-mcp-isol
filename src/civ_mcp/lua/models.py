@@ -482,6 +482,7 @@ class DiplomacySession:
     is_at_war: bool = False  # War status alone does not imply this is a declaration.
     phase: str = ""  # ACTIVE, GOODBYE, WAIT, OTHER or DEAL
     panels_hidden: bool = False
+    view_states: tuple[str, str] | None = None
 
 
 @dataclass

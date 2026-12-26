@@ -355,7 +355,7 @@ for i = 0, 62 do
                     if ok and t and t ~= "" then text = t end
                 end
             end
-            print("SESSION|" .. sid .. "|" .. i .. "|" .. civName .. "|" .. leaderName .. "|" .. text:gsub("|","/") .. "|" .. reason:gsub("|","/") .. "|" .. buttons .. "|" .. atWar .. "|" .. phase .. "|" .. tostring(hidden))
+            print("SESSION|" .. sid .. "|" .. i .. "|" .. civName .. "|" .. leaderName .. "|" .. text:gsub("|","/") .. "|" .. reason:gsub("|","/") .. "|" .. buttons .. "|" .. atWar .. "|" .. phase .. "|" .. tostring(hidden) .. "|" .. actionState .. "|" .. dealState)
             found = true
             if deal then
                 for item in deal:Items() do
@@ -1664,6 +1664,7 @@ def parse_diplomacy_sessions(lines: list[str]) -> list[DiplomacySession]:
                         is_at_war=parts[8] == "1" if len(parts) > 8 else False,
                         phase=parts[9] if len(parts) > 9 else "",
                         panels_hidden=len(parts) > 10 and parts[10] == "true",
+                        view_states=(parts[11], parts[12]) if len(parts) > 12 else None,
                     )
                 )
         elif line.startswith("DEAL_ITEM|") and sessions:

@@ -304,3 +304,124 @@ def test_t182_production_wins_over_can_end_at_dispatch(unit_turn):
     vm.execute("dismissed=true")
     assert run(build_checked_end_turn(182, None, "CLEAR")) == ["OK:TURN_ENDED"]
     assert vm.globals().submissions == 1
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "RESEARCH",
+        "CIVIC",
+        "PRODUCTION",
+        "GIVE_INFLUENCE_TOKEN",
+        "GOVERNOR_APPOINTMENT",
+        "GOVERNOR_PROMOTION",
+        "GOVERNOR_OPPORTUNITY",
+        "CLAIM_GREAT_PERSON",
+        "BELIEF",
+        "RELIGION",
+        "FILL_CIVIC_SLOT",
+        "PANTHEON",
+        "CONSIDER_RAZE_CITY",
+        "CONSIDER_DISLOYAL_CITY",
+        "COMMEMORATION_AVAILABLE",
+        "EMERGENCY_NEEDS_ATTENTION",
+        "ARTIFACT",
+        "SPY_CHOOSE_DRAGNET_PRIORITY",
+        "SPY_CHOOSE_ESCAPE_ROUTE",
+        "WORLD_CONGRESS_SESSION",
+        "WORLD_CONGRESS_LOOK",
+        "WORLD_CONGRESS_SPECIAL_SESSION",
+        "UNIT_PROMOTION",
+    ],
+)
+def test_new_decision_after_the_snapshot_prevents_native_submission(unit_turn, kind):
+    vm, run = unit_turn
+    vm.execute("first=0;canEnd=true")
+    assert run(build_turn_probe(28, None)) == ["BACKGROUND|CLEAR"]
+    key = "ENDTURN_BLOCKING_" + kind
+    vm.globals().kind = key
+    vm.execute("""
+        first=218
+        EndTurnBlockingTypes=setmetatable({NO_ENDTURN_BLOCKING=0},{__index={[kind]=first}})
+    """)
+    assert run(lq.build_end_turn_blocking_query())[0].startswith(
+        "BLOCKING|" + key + "|"
+    )
+    assert run(build_checked_end_turn(28, None, "CLEAR")) == ["TURN_BLOCKED|" + key]
+    assert vm.globals().submissions == 0
+    vm.execute("dismissed=true")
+    assert run(build_checked_end_turn(28, None, "CLEAR")) == ["OK:TURN_ENDED"]
+    assert vm.globals().submissions == 1
+
+
+@pytest.mark.parametrize("kind", ["RESEARCH", "CIVIC"])
+def test_selected_research_is_not_mistaken_for_a_new_choice(unit_turn, kind):
+    vm, run = unit_turn
+    vm.globals().kind = "ENDTURN_BLOCKING_" + kind
+    vm.execute("""
+        first=201; EndTurnBlockingTypes[kind]=first
+        Players[0].GetTechs=function()return {GetResearchingTech=function()return 0 end} end
+        Players[0].GetCulture=function()return {GetProgressingCivic=function()return 0 end} end
+    """)
+    assert run(build_checked_end_turn(28, None, "CLEAR")) == ["OK:TURN_ENDED"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["turn=29", "busy=true", "sent=true", "first=0", "dismissed=true", "selected=-1"],
+)
+def test_research_reminder_cannot_be_acknowledged_out_of_context(unit_turn, change):
+    from civ_mcp.lua.turn_prompts import verify_prompt
+
+    vm, run = unit_turn
+    vm.execute("""
+        first=201; EndTurnBlockingTypes.ENDTURN_BLOCKING_RESEARCH=first
+        selected=33; cleared=0
+        Players[0].GetTechs=function()return {GetResearchingTech=function()return selected end} end
+        NotificationManager.Dismiss=function()cleared=cleared+1 end
+    """)
+    vm.execute(change)
+    rows = run(verify_prompt(28, "ENDTURN_BLOCKING_RESEARCH"))
+    assert rows in (["NOT_CURRENT"], ["PROMPT_CHANGED"])
+    assert vm.eval("cleared==0 and commands==0 and submissions==0")
+
+
+def test_screen_currently_requires_research_not_the_old_advisory(unit_turn):
+    vm, run = unit_turn
+    vm.execute("""
+        first=201; EndTurnBlockingTypes.ENDTURN_BLOCKING_RESEARCH=201
+        EndTurnBlockingTypes.ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE=212
+        Players[0].GetTechs=function()return {GetResearchingTech=function()return -1 end} end
+        Players[0].GetCulture=function()return {SetGovernmentChangeConsidered=function()commands=commands+1 end} end
+        NotificationManager.GetList=function()return {7,9} end
+        NotificationManager.Find=function(_,id)
+            if id==9 then return note end
+            return {GetEndTurnBlocking=function()return 212 end, IsDismissed=function()return false end,
+                    GetMessage=function()return "change government" end}
+        end
+    """)
+    gs = GameState(AsyncMock())
+    gs.conn.execute_write.side_effect = run
+    gs.conn.execute_read.side_effect = run
+    gs.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    gs.get_world_congress = AsyncMock(return_value=SimpleNamespace(is_in_session=False))
+    report = asyncio.run(end_turn._resolve_local_blockers(gs, 28))
+    assert "ENDTURN_BLOCKING_RESEARCH" in report and "set_research" in report
+    assert vm.eval("commands==0 and submissions==0")
+
+
+def test_persistent_reminder_is_only_handled_once(unit_turn):
+    vm, run = unit_turn
+    vm.execute("""
+        first=201;EndTurnBlockingTypes.ENDTURN_BLOCKING_RESEARCH=201
+        cleared=0
+        Players[0].GetTechs=function()return {GetResearchingTech=function()return 10 end} end
+        NotificationManager.Dismiss=function()cleared=cleared+1 end
+    """)
+    gs = GameState(AsyncMock())
+    gs.conn.execute_write.side_effect = run
+    gs.get_core_turn = AsyncMock(return_value=28)
+    gs.dismiss_popup = AsyncMock(return_value="No popups to dismiss.")
+    gs.get_world_congress = AsyncMock(return_value=SimpleNamespace(is_in_session=False))
+    asyncio.run(end_turn._resolve_local_blockers(gs, 28))
+    assert vm.eval("cleared==1 and submissions==0")

@@ -38,6 +38,33 @@ def narrate_game_over_zh(status: lq.GameOverStatus) -> str:
     return f"*** 游戏结束，我方战败 ***\n{outcome}。无法继续操作。"
 
 
+def narrate_result(status: lq.GameOverStatus, *, zh: bool = False) -> str:
+    """Only describe a result read from the game. Preserve protocol markers."""
+    if zh:
+        return (
+            "GAME OVER — "
+            + ("DEFEAT" if status.is_defeat else "VICTORY")
+            + "\n"
+            + narrate_game_over_zh(status)
+        )
+    if status.victory_type == "Elimination":
+        return "GAME OVER — DEFEAT. Your civilization was eliminated."
+    kind = _VICTORY_NAMES.get(status.victory_type, ("", ""))[0]
+    if status.victory_type == "VICTORY_SCORE":
+        kind = "Score"
+    victory = f"a {kind} victory" if kind else "the game (victory type unavailable)"
+    if status.is_defeat:
+        winner = (
+            status.winner_name
+            if status.winner_name and status.winner_name != "Unknown"
+            else "Another team"
+        )
+        if status.winner_leader and status.winner_leader != "Unknown":
+            winner = f"{status.winner_leader} of {winner}"
+        return f"GAME OVER — DEFEAT. {winner} won {victory}. No further orders."
+    return f"GAME OVER — VICTORY! You won {victory}."
+
+
 def narrate_overview(ov: lq.GameOverview, *, zh: bool = False) -> str:
     """Localize the summary labels, keeping names as returned by the game."""
     turn = f"{ov.turn}/{ov.max_turns}" if ov.max_turns else str(ov.turn)
@@ -1028,8 +1055,13 @@ def narrate_diplomacy_sessions(sessions: list[lq.DiplomacySession]) -> str:
                 "Do not reply or resend. When ready, end_turn will verify whether play can continue."
             )
         elif s.phase in ("WAIT", "OTHER"):
+            detail = (
+                f"action={s.view_states[0]}, deal={s.view_states[1]}"
+                if s.view_states
+                else "view unknown"
+            )
             lines.append(
-                "  No confirmed choices yet. Recheck get_pending_diplomacy before using respond_to_diplomacy."
+                f"  DIPLOMACY_WAIT | phase={s.phase}, {detail}. No confirmed choices. Do not close. Use respond_to_diplomacy only after get_pending_diplomacy shows a new choice."
             )
         else:
             lines.append(

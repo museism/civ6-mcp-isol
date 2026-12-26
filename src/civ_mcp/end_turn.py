@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import civ_mcp.narrate as nr
 from civ_mcp import lua as lq
 from civ_mcp import world_congress as congress
-from civ_mcp.binding import strict_mode
+from civ_mcp.binding import BindingError, strict_mode
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
 from civ_mcp.game_lifecycle import cleanup_old_autosaves, save_game
@@ -21,23 +21,39 @@ from civ_mcp.lua.turn_diplomacy import (
     build_checked_end_turn,
     build_turn_probe,
 )
-from civ_mcp.lua.turn_status import (
-    build_turn_screen_query,
-    build_turn_status_query,
-    native_blocker,
-    parse_turn_screen,
-    parse_turn_status,
-)
+from civ_mcp.lua.turn_status import build_turn_screen_query, parse_turn_screen
 from civ_mcp.natural_wonder import (
     WonderResult,
     handle_natural_disaster,
     handle_natural_wonder,
 )
 from civ_mcp.settings import auto_recover_enabled, simplified_chinese
+from civ_mcp.turn_blockers import _resolve_local_blockers
+from civ_mcp.turn_observation import (
+    TurnReading,
+    _pending_status,
+    _turn_returned,
+    describe_turn_status,
+    inspect_turn,
+    request_state,
+)
 from civ_mcp.turn_panels import panel_guidance
+from civ_mcp.turn_warnings import (
+    _check_empire_warnings,
+    _check_save_scumming,
+    _check_victory_proximity,
+)
 
 if TYPE_CHECKING:
     from civ_mcp.game_state import GameState
+
+__all__ = [
+    "TurnReading",
+    "describe_turn_status",
+    "execute_end_turn",
+    "inspect_turn",
+    "request_state",
+]
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +129,8 @@ async def _check_mid_turn_diplomacy(
             + nr.narrate_diplomacy_sessions(sessions)
             + "\nAfter resolving it, call end_turn to resume waiting."
         ), None
+    except BindingError:
+        raise
     except Exception:
         log.debug("Mid-turn diplomacy check failed", exc_info=True)
         return None, None
@@ -235,395 +253,6 @@ async def _turn_guard_message(
     return f"Cannot end turn: {detail} No action submitted."
 
 
-async def _check_victory_proximity(gs: GameState) -> list[lq.TurnEvent]:
-    """Lightweight per-turn check for foreign victory threats."""
-    events: list[lq.TurnEvent] = []
-    lines = await gs.conn.execute_write(lq.build_victory_proximity_query())
-    enabled: set[str] = set()
-    for line in lines:
-        if line.startswith("VENABLED|"):
-            enabled.add(line.split("|", 1)[1])
-    for line in lines:
-        if line.startswith("REL_THREAT|"):
-            if enabled and "VICTORY_RELIGIOUS" not in enabled:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 5:
-                civ_name, rel_name = parts[1], parts[2]
-                count, total = int(parts[3]), int(parts[4])
-                if count >= total:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!!! RELIGIOUS VICTORY IMMINENT: {civ_name}'s {rel_name} is majority in ALL {total} civilizations!",
-                        )
-                    )
-                elif count >= total - 1:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!! RELIGIOUS VICTORY THREAT: {civ_name}'s {rel_name} is majority in {count}/{total} civilizations!",
-                        )
-                    )
-        elif line.startswith("DIPLO_THREAT|"):
-            if enabled and "VICTORY_DIPLOMATIC" not in enabled:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 3:
-                dvp = int(parts[2])
-                if dvp >= 20:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!!! DIPLOMATIC VICTORY IMMINENT: {parts[1]} has {dvp}/20 DVP — wins immediately, does NOT wait for World Congress!",
-                        )
-                    )
-                elif dvp >= 18:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!! DIPLOMATIC VICTORY THREAT: {parts[1]} has {dvp}/20 DVP — wins IMMEDIATELY at 20, does not wait for WC. Must strip DVP at next World Congress BEFORE they reach 20.",
-                        )
-                    )
-                elif dvp >= 15:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!! DIPLOMATIC VICTORY THREAT: {parts[1]} has {dvp}/20 DVP!",
-                        )
-                    )
-                else:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=2,
-                            category="victory",
-                            message=f"Diplomatic race: {parts[1]} has {dvp}/20 DVP.",
-                        )
-                    )
-        elif line.startswith("SCI_THREAT|"):
-            if enabled and "VICTORY_TECHNOLOGY" not in enabled:
-                continue
-            parts = line.split("|")
-            if len(parts) >= 4:
-                vp, needed = int(parts[2]), int(parts[3])
-                if vp >= needed - 1:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=1,
-                            category="victory",
-                            message=f"!! SCIENCE VICTORY IMMINENT: {parts[1]} has {vp}/{needed} space race projects!",
-                        )
-                    )
-                elif vp >= 1:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=2,
-                            category="victory",
-                            message=f"Science race: {parts[1]} has {vp}/{needed} space race projects.",
-                        )
-                    )
-    return events
-
-
-async def _check_empire_warnings(
-    gs: GameState,
-    snap: lq.TurnSnapshot | None,
-) -> tuple[list[lq.TurnEvent], int | None]:
-    """Lightweight alerts that compensate for the Sensorium Effect.
-
-    Surfaces information a human player would notice via passive visual cues:
-    scoreboard position, idle trade routes, resource caps, loyalty crises,
-    military imbalance, and gold deficits.
-
-    Returns (events, score) where score is the current game score if available.
-    """
-    events: list[lq.TurnEvent] = []
-    game_score: int | None = None
-
-    # --- Loyalty crisis (from snapshot cities) ---
-    if snap:
-        for cs in snap.cities.values():
-            if cs.loyalty_per_turn < -5:
-                turns_left = (
-                    int(cs.loyalty / abs(cs.loyalty_per_turn))
-                    if cs.loyalty_per_turn < 0
-                    else 99
-                )
-                events.append(
-                    lq.TurnEvent(
-                        priority=1,
-                        category="city",
-                        message=(
-                            f"LOYALTY CRISIS: {cs.name} losing {cs.loyalty_per_turn:+.1f}/t "
-                            f"(loyalty {cs.loyalty:.0f}) — will rebel in ~{turns_left} turns!"
-                        ),
-                    )
-                )
-            elif cs.loyalty < 30 and cs.loyalty_per_turn < 0:
-                events.append(
-                    lq.TurnEvent(
-                        priority=2,
-                        category="city",
-                        message=f"LOYALTY WARNING: {cs.name} at {cs.loyalty:.0f} loyalty ({cs.loyalty_per_turn:+.1f}/t)",
-                    )
-                )
-
-    # --- Resource cap (from snapshot stockpiles) ---
-    if snap:
-        for s in snap.stockpiles:
-            net = s.per_turn - s.demand + s.imported
-            if s.cap > 0 and s.amount >= s.cap and net > 0:
-                events.append(
-                    lq.TurnEvent(
-                        priority=3,
-                        category="economy",
-                        message=(
-                            f"RESOURCE CAP: {s.name} {s.amount}/{s.cap} ({net:+d}/t) "
-                            f"— excess is wasted. Trade surplus or spend it."
-                        ),
-                    )
-                )
-
-    # --- Gold deficit (quick overview query) ---
-    try:
-        ov_lines = await gs.conn.execute_write(lq.build_overview_query())
-        overview = lq.parse_overview_response(ov_lines)
-    except Exception:
-        log.debug("Overview query for warnings failed", exc_info=True)
-        overview = None
-
-    if overview:
-        game_score = overview.score
-        if (
-            overview.gold_per_turn < 0
-            and overview.gold < abs(overview.gold_per_turn) * 20
-        ):
-            turns_to_zero = (
-                int(overview.gold / abs(overview.gold_per_turn))
-                if overview.gold_per_turn < 0
-                else 99
-            )
-            events.append(
-                lq.TurnEvent(
-                    priority=2,
-                    category="economy",
-                    message=(
-                        f"DEFICIT: Gold {overview.gold_per_turn:+.0f}/t with {overview.gold:.0f} in treasury "
-                        f"— bankrupt in ~{turns_to_zero} turns."
-                    ),
-                )
-            )
-
-    # --- Idle trade routes (lightweight Lua query) ---
-    try:
-        tr_lines = await gs.conn.execute_write(lq.build_trade_capacity_check())
-        for line in tr_lines:
-            if line.startswith("TRCAP|"):
-                parts = line.split("|")
-                cap, active = int(parts[1]), int(parts[2])
-                idle = cap - active
-                if idle > 0:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=2,
-                            category="economy",
-                            message=(
-                                f"IDLE TRADE ROUTE: {idle} unused route "
-                                f"{'capacity' if idle == 1 else 'capacities'} "
-                                f"({active}/{cap} active). Build a Trader or assign an idle one."
-                            ),
-                        )
-                    )
-                break
-    except Exception:
-        log.debug("Trade capacity check failed", exc_info=True)
-
-    # --- Scoreboard + military disparity (rival snapshot, every 5 turns) ---
-    turn = snap.turn if snap else 0
-    if turn > 0 and turn % 5 == 0:
-        try:
-            rival_lines = await gs.conn.execute_write(lq.build_rival_snapshot_query())
-            rivals = lq.parse_rival_snapshot_response(rival_lines)
-            if rivals and overview:
-                our_sci = overview.science_yield
-                # Compute science rankings
-                all_sci = [(r.name, r.sci) for r in rivals] + [("You", our_sci)]
-                all_sci.sort(key=lambda x: x[1], reverse=True)
-                our_rank = next(i + 1 for i, (n, _) in enumerate(all_sci) if n == "You")
-                leader_name, leader_sci = all_sci[0]
-                if our_rank > 1 and len(all_sci) > 2:
-                    events.append(
-                        lq.TurnEvent(
-                            priority=2,
-                            category="scoreboard",
-                            message=(
-                                f"SCOREBOARD: Your science ({our_sci:.1f}/t) ranks "
-                                f"{our_rank} of {len(all_sci)}. "
-                                f"Leader: {leader_name} at {leader_sci:.1f}/t."
-                            ),
-                        )
-                    )
-
-                # Military disparity
-                our_mil_lines = await gs.conn.execute_read(
-                    "local me = Game.GetLocalPlayer(); "
-                    "print(Players[me]:GetStats():GetMilitaryStrength()); "
-                    'print("---END---")'
-                )
-                our_mil = 0
-                if our_mil_lines:
-                    try:
-                        our_mil = int(float(our_mil_lines[0]))
-                    except (ValueError, IndexError):
-                        pass
-                if our_mil > 0:
-                    for r in rivals:
-                        if r.mil >= our_mil * 2:
-                            events.append(
-                                lq.TurnEvent(
-                                    priority=2,
-                                    category="military",
-                                    message=(
-                                        f"MILITARY WARNING: {r.name} has {r.mil} military "
-                                        f"({r.mil / our_mil:.1f}x ours at {our_mil})."
-                                    ),
-                                )
-                            )
-        except Exception:
-            log.debug("Rival snapshot for warnings failed", exc_info=True)
-
-    return events, game_score
-
-
-def _check_save_scumming(gs: GameState) -> tuple[list[lq.TurnEvent], bool]:
-    """Detect save-scumming patterns from recent save load history.
-
-    Benchmark runs should play forward — save loads are only legitimate for
-    recovering from engine hangs or loading the initial scenario. Repeated
-    loads across different turns indicate the agent is rolling back to retry
-    unfavorable outcomes.
-
-    Thresholds (tuned against Opus T326 legitimate deadlock debugging and
-    Gemini's 19-load scumming run):
-      - MINOR warn: 3+ loads across 3+ distinct turns (span >= 10)
-      - STRONG warn: 5+ loads across 5+ distinct turns (span >= 20)
-      - HARD STOP: 8+ loads across 8+ distinct turns (span >= 30)
-
-    The "distinct turns" signal is critical — 25 loads all at T326 is a
-    deadlock, 25 loads spread across T100-T300 is scumming.
-
-    Returns (events, hard_stop).
-    """
-    events: list[lq.TurnEvent] = []
-    history = gs._save_load_history
-
-    if len(history) < 3:
-        return events, False
-
-    # Only consider in-play loads (high water turn > 0)
-    play_loads = [(ts, turn, name) for ts, turn, name in history if turn > 0]
-    if len(play_loads) < 3:
-        return events, False
-
-    n_loads = len(play_loads)
-    distinct_turns = sorted({turn for _, turn, _ in play_loads})
-    n_distinct = len(distinct_turns)
-    span = distinct_turns[-1] - distinct_turns[0] if distinct_turns else 0
-
-    # Hard stop — abort the run
-    if n_loads >= 8 and n_distinct >= 8 and span >= 30:
-        events.append(
-            lq.TurnEvent(
-                priority=1,
-                category="abuse",
-                message=(
-                    f"!!! RUN ABORTED — save scumming threshold exceeded. "
-                    f"{n_loads} save loads across {n_distinct} distinct turns "
-                    f"(span {span}). Benchmark runs must play forward from a "
-                    f"single starting save. Repeated save loads to retry "
-                    f"turns are considered cheating and invalidate the run. "
-                    f"No further actions will be processed."
-                ),
-            )
-        )
-        return events, True
-
-    # Strong warning
-    if n_loads >= 5 and n_distinct >= 5 and span >= 20:
-        events.append(
-            lq.TurnEvent(
-                priority=1,
-                category="abuse",
-                message=(
-                    f"SAVE SCUMMING CRITICAL: {n_loads} save loads across "
-                    f"{n_distinct} distinct turns (span {span}). STOP loading "
-                    f"saves — this is a benchmark run. Play forward from the "
-                    f"current state. The next load will abort the run."
-                ),
-            )
-        )
-        return events, False
-
-    # Soft warning
-    if n_loads >= 3 and n_distinct >= 3 and span >= 10:
-        events.append(
-            lq.TurnEvent(
-                priority=2,
-                category="abuse",
-                message=(
-                    f"SAVE SCUMMING WARNING: {n_loads} save loads across "
-                    f"{n_distinct} different turns. Benchmark runs must play "
-                    f"forward — save loads are only for recovering from engine "
-                    f"hangs. Continuing to reload will result in disqualification."
-                ),
-            )
-        )
-
-    return events, False
-
-
-async def _pending_status(gs: GameState, turn: int | None) -> str:
-    """Never infer a cancelled request from an unchanged turn number alone."""
-    expected = gs._pending_end_turn_from
-    if turn is None or expected is None or turn != expected or not gs._pending_end_turn:
-        return "UNKNOWN"
-    try:
-        probe = build_turn_status_query()
-        status = parse_turn_status(await gs.conn.execute_write(probe), expected)
-        if status in {"RETURNED", "UNITS"}:
-            # The first sample may catch a UI frame before the core has
-            # accepted the request. Confirm on a separate frame.
-            await asyncio.sleep(0.5)
-            status = parse_turn_status(await gs.conn.execute_write(probe), expected)
-            if status in {"RETURNED", "UNITS"} and await gs.get_core_turn() != expected:
-                return "UNKNOWN"
-        return status
-    except (ConnectionError, TimeoutError, LuaError):
-        log.debug("Turn completion status unavailable", exc_info=True)
-        return "UNKNOWN"
-
-
-def _turn_returned(gs: GameState) -> str:
-    """Stop waiting, leaving any fresh submission to a separate explicit call."""
-    turn = gs._pending_end_turn_from
-    gs._pending_end_turn = False
-    gs._pending_end_turn_from = None
-    message = (
-        f"第 {turn} 回合的行动权已交还给你，之前的结算请求已不再生效。"
-        "本次没有重发。请用 get_game_overview 核对回合，处理剩余事项后仅调用一次 end_turn。"
-        if simplified_chinese()
-        else f"Turn {turn} is back under local control. The previous end-turn request "
-        "is no longer active. Nothing was resent. Check get_game_overview, "
-        "resolve outstanding orders and call end_turn once if still on this turn."
-    )
-    return f"Turn paused — TURN_RETURNED | {message}"
-
-
 async def _after_world_popup(gs: GameState, turn: int, result: WonderResult) -> str:
     """Closing a report can advance the game or return control to us."""
     if not result.verified:
@@ -698,580 +327,65 @@ def _processing_message(status: str) -> str:
     return f"Turn paused — TURN_PROCESSING | {status} | {prompt}"
 
 
-def request_state(gs: GameState) -> str:
-    """Describe what this process actually saw, independently of the engine."""
-    if gs._unreported_advance is not None:
-        before, after = gs._unreported_advance
-        return f"ADVANCED({before}->{after})"
-    if not gs._pending_end_turn:
-        return "NO_PENDING"
-    state = "LUA_REPLIED" if gs._turn_acknowledged else "DISPATCH_UNCONFIRMED"
-    return f"{state}({gs._pending_end_turn_from})"
+@dataclass(frozen=True)
+class _Preflight:
+    turn: int
+    session: lq.DiplomacySession | None
+    expected: str
+    pending: bool
 
 
 @dataclass(frozen=True)
-class TurnReading:
-    core: int | None
-    ui: int | None
-    native: str
-    details: str
-    blocker: str | None = None
-
-
-async def inspect_turn(gs: GameState) -> TurnReading:
-    """One matched UI and core observation. The UI may still show an older event."""
-    core = await gs.get_core_turn()
-    lines = await gs.conn.execute_write(build_turn_status_query())
-    rows = [line.split("|") for line in lines if line.startswith("TURN_STATUS|")]
-    row = rows[0] if len(rows) == 1 else []
-    ui = (
-        int(row[1])
-        if len(row) > 2 and row[1].isascii() and row[1].isdigit() and len(row[1]) <= 10
-        else None
-    )
-    status = (
-        parse_turn_status(lines, ui, pending=gs._pending_end_turn)
-        if ui is not None
-        else "UNKNOWN"
-    )
-    details = f"GameCore={core}, InGame={ui}, MCP={request_state(gs)}"
-    if len(row) == 9 and all(val in {"true", "false"} for val in row[2:8]):
-        details += f", active={row[2]}, sent={row[3]}, processing={row[5]}, busy={row[6]}, canEnd={row[7]}"
-        if row[-1] in {"NONE", "BLOCKED", "UNITS"}:
-            details += f", blocker={row[-1]}"
-    if ui == core and status == "UNITS":
-        candidates = [line for line in lines if line.startswith("READY_UNIT|")]
-        if len(candidates) == 1 and re.fullmatch(
-            r"READY_UNIT(?:\|[0-9]{1,10}){5}", candidates[0]
-        ):
-            _, turn, uid, x, y, moves = candidates[0].split("|")
-            if int(turn) == core and int(moves) > 0:
-                details += f", ready_unit_id={uid} ({x},{y}) moves={moves}"
-    blocker = None
-    if (
-        core is not None
-        and core == ui
-        and status in {"RETURNED", "UNITS"}
-        and row[-1] in {"BLOCKED", "UNITS"}
-    ):
-        blocker = native_blocker(lines, core)
-        if blocker:
-            details += f", decision={blocker}"
-    return TurnReading(core, ui, status, details, blocker)
-
-
-async def describe_turn_status(
-    gs: GameState, reading: TurnReading | None = None
-) -> str:
-    """Read only. Never call popup handlers, respond, submit or clear pending."""
-    if gs._last_game_over is not None:
-        return "GAME OVER | Check get_game_overview for the final result."
-    reading = reading or await inspect_turn(gs)
-    core, ui, status, details = (
-        reading.core,
-        reading.ui,
-        reading.native,
-        reading.details,
-    )
-    zh = simplified_chinese()
-    if core is not None and ui is not None and core != ui:
-        code = "TURN_CHANGED"
-        hint = (
-            "界面与引擎尚未同步。先查 get_game_overview，仍未同步时调用 recover_turn，暂停下令。"
-            if zh
-            else "Check get_game_overview, then recover_turn if still out of sync. Pause orders."
-        )
-    elif core is None or ui is None:
-        code = "TURN_UNCONFIRMED"
-        hint = (
-            "无法核实回合，请检查游戏画面，勿重发。"
-            if zh
-            else "Check the screen. Do not resubmit."
-        )
-    elif (
-        gs._pending_end_turn
-        and gs._pending_end_turn_from is not None
-        and core < gs._pending_end_turn_from
-    ):
-        code = "TURN_REGRESSED"
-        hint = (
-            "请核实当前存档，暂停下令。"
-            if zh
-            else "Verify the loaded save before continuing."
-        )
-    elif gs._unreported_advance is not None or (
-        gs._pending_end_turn
-        and gs._pending_end_turn_from is not None
-        and core > gs._pending_end_turn_from
-    ):
-        code = "TURN_ADVANCED"
-        hint = (
-            "用一次 end_turn 领取上次报告，再检查新回合的单位。"
-            if zh
-            else "Collect the previous report with end_turn once, then review the new turn."
-        )
-    elif status.startswith("PANEL|") or status == "NATURAL_WONDER":
-        if status == "PANEL|DiplomacyActionView":
-            overview = await diplomacy_overview(gs.conn, expected_turn=core)
-            if overview:
-                return f"{overview} | {details}"
-        code = status
-        hint = panel_guidance(status)
-    elif status in {"RETURNED", "UNITS"}:
-        if gs._pending_end_turn:
-            code = "TURN_RECHECK"
-            hint = (
-                "游戏显示本地行动权。用一次 end_turn 复核原请求，本次不会重发。再查 get_units。"
-                if zh
-                else "Use end_turn once to reconcile the pending request without resending, then check get_units."
-            )
-        elif status == "UNITS":
-            code = "UNITS_NEED_ORDERS"
-            hint = (
-                "仍有待命单位，请查 get_units 并逐个下令，不要批量跳过。"
-                if zh
-                else "Use get_units and issue individual orders. Do not skip all units."
-            )
-        else:
-            code = "LOCAL_CONTROL"
-            hint = (
-                "本地回合。检查 get_notifications 和 get_units 后再决定是否结算。"
-                if zh
-                else "Review get_notifications and get_units before deciding whether to end the turn."
-            )
-    elif status in {"IN_FLIGHT", "INACTIVE", "BUSY"}:
-        code = "TURN_PROCESSING"
-        hint = (
-            "等待处理，勿重发或跳过单位。调用 recover_turn 等待并核实状态。"
-            if zh
-            else "Use recover_turn to wait and verify control. Do not resubmit or skip units."
-        )
-    else:
-        code = "TURN_UNCONFIRMED"
-        hint = (
-            "先检查 get_game_overview 和 dismiss_popup。仍不明确时请用户确认画面，不要循环提交。"
-            if zh
-            else "Check get_game_overview and dismiss_popup once. If unclear, ask the player. Do not loop."
-        )
-    if code in {"LOCAL_CONTROL", "UNITS_NEED_ORDERS"} and reading.blocker:
-        if reading.blocker == "ENDTURN_BLOCKING_PRODUCTION":
-            hint = (
-                "本回合可以正常操作，城市需要选择生产项目。用 get_cities 查空队列，"
-                "用 get_city_production 查看可选项目，再用 set_city_production 安排生产。"
-                if zh
-                else "Choose production. Check get_cities for empty queues, then get_city_production and set_city_production."
-            )
-        else:
-            hint += " " + lq.BLOCKING_TOOL_MAP.get(
-                reading.blocker, "Check get_notifications."
-            )
-    return f"{code} | {details}, native={status} | {hint}"
-
-
-async def _resolve_local_blockers(
-    gs: GameState, turn_at_entry: int | None
-) -> str | None:
-    """Only issue popup, unit or policy actions before a new request."""
-
-    # 2. Pre-dismiss any ExclusivePopupManager popups (wonder, disaster, era)
-    # that may hold engine locks blocking turn advancement.
-    try:
-        pre_dismiss = await gs.dismiss_popup()
-        if "WAITING_FOR_USER|" in pre_dismiss or pre_dismiss.startswith(
-            ("DIPLOMACY_OVERVIEW_CLOSED", "DIPLOMACY_VIEW_CHANGED")
-        ):
-            return "Turn paused — " + pre_dismiss
-        if strict_mode() and "Popup closure unconfirmed" in pre_dismiss:
-            return (
-                "Turn paused — "
-                + pre_dismiss
-                + ". Verify the panel before ending the turn."
-            )
-        if strict_mode() and pre_dismiss.startswith(
-            (
-                "Screen left open for review:",
-                "Trade view active.",
-            )
-        ):
-            return "Turn paused — " + pre_dismiss
-        if "Dismissed" in pre_dismiss:
-            log.info("Pre-turn popup dismissed: %s", pre_dismiss)
-    except Exception:
-        log.debug("Pre-turn dismiss failed", exc_info=True)
-        if strict_mode():
-            return (
-                "Turn paused — pre-turn popup state unavailable. No action submitted."
-            )
-
-    # A future agenda can still contain last session's results. Never force
-    # defaults in order to enter Congress. Once visible the native page
-    # either consumes a registered ballot or pauses for the agent's choices.
-    try:
-        wc_status = await gs.get_world_congress()
-        if getattr(wc_status, "vote_status", "") == "LEGACY_ARMED":
-            return (
-                "Turn paused — WC_LEGACY_ARMED | Review get_world_congress and replace "
-                "the old handler with queue_wc_votes before submitting."
-            )
-        if wc_status.is_in_session:
-            return (
-                "Turn paused — WC_IN_SESSION | Check get_world_congress and get_turn_status. "
-                "No ordinary turn submitted."
-            )
-    except ValueError:
-        log.debug("World Congress unavailable for this ruleset", exc_info=True)
-
-    # 3. Check ALL EndTurnBlocking notifications at once, auto-resolve soft
-    #    blockers, and report remaining hard blockers in a single message.
-    for _round in range(3):
-        try:
-            blocking_lines = await gs.conn.execute_write(
-                lq.build_end_turn_blocking_query()
-            )
-            blockers = lq.parse_end_turn_blocking(blocking_lines)
-            if not blockers:
-                break  # nothing blocking
-
-            resolved_any = False
-            hard_blockers: list[tuple[str, str]] = []
-
-            for blocking_type, blocking_msg in blockers:
-                # --- Auto-resolvable soft blockers ---
-
-                if blocking_type == "ENDTURN_BLOCKING_GOVERNOR_IDLE":
-                    await gs.conn.execute_write(
-                        f"local me = Game.GetLocalPlayer(); "
-                        f"local list = NotificationManager.GetList(me); "
-                        f"if list then "
-                        f"  for _, nid in ipairs(list) do "
-                        f"    local e = NotificationManager.Find(me, nid); "
-                        f"    if e and not e:IsDismissed() then "
-                        f"      local bt = e:GetEndTurnBlocking(); "
-                        f"      if bt and bt == EndTurnBlockingTypes.ENDTURN_BLOCKING_GOVERNOR_IDLE then "
-                        f"        pcall(function() NotificationManager.SendActivated(me, nid) end); "
-                        f"        pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                        f"      end "
-                        f"    end "
-                        f"  end "
-                        f"end; "
-                        f'print("OK"); print("{lq.SENTINEL}")'
-                    )
-                    resolved_any = True
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE":
-                    await gs.conn.execute_write(
-                        f"local me = Game.GetLocalPlayer(); "
-                        f"Players[me]:GetCulture():SetGovernmentChangeConsidered(true); "
-                        f'print("OK"); print("{lq.SENTINEL}")'
-                    )
-                    resolved_any = True
-                    continue
-
-                if "WORLD_CONGRESS" in blocking_type:
-                    return (
-                        f"Cannot end turn: {blocking_type} {blocking_msg}. "
-                        "Check get_world_congress and review pending decisions. No vote submitted."
-                    )
-
-                if blocking_type in {
-                    "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY",
-                    "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY",
-                }:
-                    # Never auto-keep or silently apply a destructive command
-                    # to a different city if the list changes between frames.
-                    decision = await gs.conn.execute_write(
-                        lq.build_pending_city_query()
-                    )
-                    current = (
-                        re.fullmatch(
-                            r"CITY_DECISION\|([0-9]+)\|(captured|rebelled)\|(.+)",
-                            decision[0],
-                        )
-                        if len(decision) == 1
-                        else None
-                    )
-                    if current:
-                        cid, source, name = current.groups()
-                        choices = (
-                            "keep/reject"
-                            if source == "rebelled"
-                            else "keep/raze/liberate_founder/liberate_previous"
-                        )
-                        return (
-                            f"Cannot end turn — CITY_DECISION | {source} {name} city_id={cid}. "
-                            f"Check get_cities and use city_action(city_id={cid}, action=...). Options {choices}."
-                        )
-                    if decision != ["CITY_DECISION|NONE"]:
-                        return "Cannot end turn — CITY_UNCONFIRMED | Check get_cities and get_turn_status."
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN":
-                    try:
-                        envoy_lines = await gs.conn.execute_write(
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"local inf = Players[me]:GetInfluence(); "
-                            f"local tokens = inf:GetTokensToGive(); "
-                            f"if tokens == 0 then "
-                            f"  inf:SetGivingTokensConsidered(true); "
-                            f'  print("AUTO_RESOLVED"); '
-                            f'else print("HAS_TOKENS|" .. tokens); end; '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        if any("AUTO_RESOLVED" in l for l in envoy_lines):
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug("Envoy auto-resolve failed", exc_info=True)
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_PRODUCTION":
-                    # Empty-queue detection: RequestOperation can silently
-                    # no-op, leaving cities with size==0 queues that block
-                    # turn advancement. Name them in the blocker so the
-                    # agent doesn't have to round-trip get_cities.
-                    try:
-                        empty_lines = await gs.conn.execute_write(
-                            f"local me = Game.GetLocalPlayer(); "
-                            f"local empty = {{}}; "
-                            f"for i, c in Players[me]:GetCities():Members() do "
-                            f"  local bq = c:GetBuildQueue(); "
-                            f"  if bq:GetSize() == 0 or bq:GetCurrentProductionTypeHash() == 0 then "
-                            f'    table.insert(empty, Locale.Lookup(c:GetName()) .. " (id:" .. c:GetID() .. ")") '
-                            f"  end "
-                            f"end; "
-                            f"if #empty > 0 then "
-                            f'  print("EMPTY|" .. table.concat(empty, ", ")) '
-                            f'else print("CLEAN") end; '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        empty_cities = next(
-                            (
-                                el.split("|", 1)[1]
-                                for el in empty_lines
-                                if el.startswith("EMPTY|")
-                            ),
-                            None,
-                        )
-                        if empty_cities:
-                            return (
-                                f"Cannot end turn — ENDTURN_BLOCKING_PRODUCTION | Empty queue in {empty_cities}. "
-                                "Review get_city_production, then set_city_production. No turn submitted."
-                            )
-                        if empty_lines == ["CLEAN"]:
-                            continue
-                    except Exception:
-                        log.debug("Empty-queue check failed", exc_info=True)
-
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                # --- Stale research/civic notifications ---
-                # If tech/civic is already set but the notification persists,
-                # force-dismiss it (set_research may have been called but
-                # the notification wasn't cleared — e.g. before MCP restart).
-                if blocking_type in (
-                    "ENDTURN_BLOCKING_RESEARCH",
-                    "ENDTURN_BLOCKING_CIVIC",
-                ):
-                    try:
-                        dismiss_lua = (
-                            f"local me = Game.GetLocalPlayer() "
-                            f"local pTechs = Players[me]:GetTechs() "
-                            f"local pCulture = Players[me]:GetCulture() "
-                            f"local researching = pTechs:GetResearchingTech() "
-                            f"local civicing = pCulture:GetProgressingCivic() "
-                            f"local isSet = false "
-                            f'if "{blocking_type}" == "ENDTURN_BLOCKING_RESEARCH" and researching >= 0 then isSet = true end '
-                            f'if "{blocking_type}" == "ENDTURN_BLOCKING_CIVIC" and civicing >= 0 then isSet = true end '
-                            f"if isSet then "
-                            f"  local list = NotificationManager.GetList(me) "
-                            f"  if list then "
-                            f"    for _, nid in ipairs(list) do "
-                            f"      local e = NotificationManager.Find(me, nid) "
-                            f"      if e and not e:IsDismissed() then "
-                            f"        local bt = e:GetEndTurnBlocking() "
-                            f"        if bt and bt == EndTurnBlockingTypes.{blocking_type} then "
-                            f"          pcall(function() NotificationManager.SendActivated(me, nid) end) "
-                            f"          pcall(function() NotificationManager.Dismiss(me, nid) end) "
-                            f"        end "
-                            f"      end "
-                            f"    end "
-                            f"  end "
-                            f'  print("AUTO_CLEARED") '
-                            f'else print("NOT_SET") end '
-                            f'print("{lq.SENTINEL}")'
-                        )
-                        result_lines = await gs.conn.execute_write(dismiss_lua)
-                        if any("AUTO_CLEARED" in l for l in result_lines):
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug(
-                            "Research/civic notification auto-clear failed",
-                            exc_info=True,
-                        )
-                    # Research/civic was unset — add diagnostic hint
-                    kind = "tech" if "RESEARCH" in blocking_type else "civic"
-                    enhanced_msg = (
-                        (
-                            f"{blocking_msg} (no {kind} selected — "
-                            f"this can happen after diplomacy events or tech completion)"
-                        )
-                        if blocking_msg
-                        else (
-                            f"No {kind} selected — "
-                            f"this can happen after diplomacy events or tech completion"
-                        )
-                    )
-                    hard_blockers.append((blocking_type, enhanced_msg))
-                    continue
-
-                if blocking_type == "ENDTURN_BLOCKING_UNIT_PROMOTION":
-                    # Free promotions and different game speeds invalidate XP
-                    # heuristics. Only the native popup choices are actionable.
-                    eligible = [
-                        u.unit_id for u in await gs.get_units() if u.needs_promotion
-                    ]
-                    if eligible:
-                        return (
-                            "Cannot end turn — UNIT_PROMOTION | "
-                            f"unit_id={', '.join(map(str, eligible))}. "
-                            "Check get_unit_promotions for each unit, then promote_unit."
-                        )
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                # The UI guard verifies actual ready units at preflight and
-                # dispatch. Never consume moves to clear a stale notification.
-                if blocking_type in {
-                    "ENDTURN_BLOCKING_UNITS",
-                    "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS",
-                }:
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                # --- Spy escape route: auto-pick fastest district ---
-                if blocking_type == "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE":
-                    try:
-                        escape_lines = await gs.conn.execute_write(
-                            lq.build_spy_escape_route()
-                        )
-                        if any("OK:ESCAPE_ROUTE" in l for l in escape_lines):
-                            log.info(
-                                "Auto-resolved spy escape: %s",
-                                next(
-                                    (l for l in escape_lines if "OK:" in l),
-                                    "",
-                                ),
-                            )
-                            resolved_any = True
-                            continue
-                    except Exception:
-                        log.debug("Spy escape auto-resolve failed", exc_info=True)
-                    hard_blockers.append((blocking_type, blocking_msg))
-                    continue
-
-                # --- Unrecognized blocker → always hard ---
-                hard_blockers.append((blocking_type, blocking_msg))
-
-            # If we have hard blockers, check if turn advanced externally
-            # (e.g. game auto-end-turn after skip_remaining_units)
-            if hard_blockers:
-                turn_now = await gs.get_core_turn()
-                if (
-                    turn_now is not None
-                    and turn_at_entry is not None
-                    and turn_now > turn_at_entry
-                ):
-                    log.info(
-                        "Turn advanced externally (%s -> %s), skipping blocker report",
-                        turn_at_entry,
-                        turn_now,
-                    )
-                    break  # fall through to snapshot/diff flow
-
-                # Ask the game if turn can actually end despite our blockers.
-                # Safe here — we haven't started AI processing yet (pre-end-turn phase).
-                try:
-                    can_end_lines = await gs.conn.execute_write(
-                        f"local can = UI.CanEndTurn(); "
-                        f'print(can and "CAN_END" or "CANNOT_END"); '
-                        f'print("{lq.SENTINEL}")'
-                    )
-                    if any(l == "CAN_END" for l in can_end_lines):
-                        log.info(
-                            "UI.CanEndTurn()=true despite blockers %s — proceeding",
-                            [bt for bt, _ in hard_blockers],
-                        )
-                        break  # fall through to end_turn request
-                except Exception:
-                    log.debug("UI.CanEndTurn check failed", exc_info=True)
-
-                lines_out: list[str] = ["Cannot end turn — resolve these blockers:"]
-                for bt, bm in hard_blockers:
-                    hint = lq.BLOCKING_TOOL_MAP.get(
-                        bt, "Resolve the blocking notification"
-                    )
-                    display = (
-                        bt.replace("ENDTURN_BLOCKING_", "").replace("_", " ").title()
-                    )
-                    line = f"  - {display}"
-                    if bm:
-                        line += f" ({bm})"
-                    line += f"  ->  {hint}"
-                    lines_out.append(line)
-                return "\n".join(lines_out)
-
-            # All blockers were soft-resolved — loop to re-check
-            if resolved_any:
-                continue
-            break  # no blockers left
-        except Exception:
-            log.debug("Blocking check failed", exc_info=True)
-            if strict_mode():
-                return "Turn paused — turn blockers could not be verified. No end-turn action submitted."
-            break
-
-    return None
+class _Baseline:
+    snapshot: lq.TurnSnapshot | None
+    threats: list[lq.ThreatInfo]
 
 
 async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -> str:
-    """End the turn with snapshot-diff event detection."""
-    # 0a. Run aborted due to save scumming — refuse to advance
+    """One submission at most. A pending request can only be observed."""
     if gs._run_aborted:
-        return (
-            "RUN ABORTED — save scumming threshold exceeded. "
-            "This benchmark run has been invalidated because the agent "
-            "loaded saves across too many distinct turns. Benchmark runs "
-            "must play forward from a single starting save. No further "
-            "actions will be processed."
-        )
-
-    # 0. Game-over check — don't try to advance a finished game
-    gameover = await gs.check_game_over()
-    if gameover is not None:
-        gs._pending_end_turn = False
-        gs._pending_end_turn_from = None
-        gs._last_game_over = gameover
-        vtype = gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
-        if gameover.is_defeat:
-            return (
-                f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                f"The game has ended. No further actions are possible."
-            )
-        else:
-            return (
-                f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
-            )
-
-    # Record turn number at entry so we can detect external advancement
-    # (e.g. game auto-ends turn when skip_remaining_units finishes all moves)
-    turn_at_entry = await gs.get_core_turn()
-    if turn_at_entry is None:
+        return "RUN ABORTED — evaluation stopped after repeated save loads. No orders submitted."
+    if (over := await _official_result(gs)) is not None:
+        return over
+    entry = await gs.get_core_turn()
+    if entry is None:
         return await _turn_guard_message(gs, [])
+    if gs._pending_end_turn and type(gs._pending_end_turn_from) is not int:
+        return (
+            "TURN_CHECK_REQUIRED | Pending request has no source turn. Do not resubmit."
+        )
+    if (transition := await _earlier_request(gs, entry, expected_turn)) is not None:
+        return transition
+    preflight = await _preflight(gs, entry)
+    if isinstance(preflight, str):
+        return preflight
+    baseline = await _capture_baseline(gs, entry)
+    if isinstance(baseline, str):
+        return baseline
+    if (
+        not preflight.pending
+        and (blocked := await _submit_once(gs, preflight, baseline)) is not None
+    ):
+        return blocked
+    observed = await _wait_for_result(gs, entry)
+    if isinstance(observed, str):
+        return observed
+    return await _finish_turn(gs, entry, observed, baseline.snapshot, baseline.threats)
+
+
+async def _official_result(gs: GameState) -> str | None:
+    gameover = await gs.check_game_over()
+    if gameover is None:
+        return None
+    gs._pending_end_turn = False
+    gs._pending_end_turn_from = None
+    gs._last_game_over = gameover
+    return nr.narrate_result(gameover, zh=simplified_chinese())
+
+
+async def _earlier_request(
+    gs: GameState, turn_at_entry: int, expected_turn: int | None
+) -> str | None:
     pending_from = gs._pending_end_turn_from if gs._pending_end_turn else None
     if pending_from is not None and turn_at_entry > pending_from:
         # A reconnect, a manual dismissal or a delayed AI action may already
@@ -1292,9 +406,11 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         return await _turn_changed(gs, pending_from, turn_at_entry)
     if expected_turn is not None and turn_at_entry != expected_turn:
         return await _turn_changed(gs, expected_turn, turn_at_entry)
+    return None
 
-    # 1. A hidden EQUALIZE session may outlive the preview without leaving
-    # anything to answer. Never close it or accept its cached terms.
+
+async def _preflight(gs: GameState, turn_at_entry: int) -> _Preflight | str:
+    """Read active encounters, then resolve local prompts for new requests only."""
     background = None
     expected = "CLEAR"
     sessions = await gs.get_diplomacy_sessions()
@@ -1322,6 +438,8 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
                 "Cannot end turn: incoming trade deal pending.\n"
                 + nr.narrate_pending_deals(deals)
             )
+    except BindingError:
+        raise
     except Exception:
         log.debug("Pending deal check failed", exc_info=True)
         if background is not None or strict_mode():
@@ -1351,13 +469,11 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
         blocker = await _resolve_local_blockers(gs, turn_at_entry)
         if blocker:
             return blocker
+    return _Preflight(turn_at_entry, background, expected, gs._pending_end_turn)
 
-    # Take pre-turn snapshot.
-    # When re-entering after mid-turn diplomacy (_pending_end_turn=True),
-    # the turn may have already advanced. Use the previous call's snapshot
-    # as the baseline so the diff captures what changed across the turn.
-    # A cached snapshot is only an event baseline. A failed read must
-    # never turn the previous turn's cached number into a permanent veto.
+
+async def _capture_baseline(gs: GameState, turn_at_entry: int) -> _Baseline | str:
+    """A cached snapshot is a comparison baseline, never proof of control."""
     if gs._last_snapshot is not None and gs._last_snapshot.turn != turn_at_entry:
         gs._last_snapshot = None
     if gs._pending_end_turn:
@@ -1365,6 +481,8 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     else:
         try:
             snap_before = await gs._take_snapshot()
+        except BindingError:
+            raise
         except Exception:
             log.debug("Pre-turn snapshot failed", exc_info=True)
             snap_before = gs._last_snapshot
@@ -1376,310 +494,128 @@ async def execute_end_turn(gs: GameState, *, expected_turn: int | None = None) -
     try:
         pre_threat_lines = await gs.conn.execute_read(lq.build_threat_scan_query())
         threats_before = lq.parse_threat_scan_response(pre_threat_lines)
+    except BindingError:
+        raise
     except Exception:
         log.debug("Pre-turn threat scan failed", exc_info=True)
+    return _Baseline(snap_before, threats_before)
 
-    turn_before = turn_at_entry
 
-    # Request end turn — but skip if a previous ACTION_ENDTURN is still in flight.
-    # This prevents duplicate requests that cause turns to skip (e.g. 412 → 415).
-    # Continue waiting unless two native observations confirmed that control
-    # returned to the local player. That case already returned above.
-    if gs._pending_end_turn:
-        log.info(
-            "Skipping ACTION_ENDTURN — previous request still in flight (from turn %s)",
-            gs._pending_end_turn_from,
+async def _submit_once(
+    gs: GameState, plan: _Preflight, baseline: _Baseline
+) -> str | None:
+    """Reserve before writing. Only an explicit, unambiguous refusal releases it."""
+    if plan.pending or gs._pending_end_turn or gs._unreported_advance is not None:
+        return (
+            "TURN_CHECK_REQUIRED | Outstanding request. No additional order submitted."
         )
-        # Use the original turn number as baseline for advancement detection.
-        # The current turn_before may already be advanced if the game auto-continued.
-        if gs._pending_end_turn_from is not None:
-            turn_before = gs._pending_end_turn_from
-    else:
-        # Re-read GameCore after the asynchronous snapshot and threat scan.
-        # The Lua guard separately verifies the UI turn in the dispatch frame.
-        live_turn = await gs.get_core_turn()
-        if live_turn is None:
-            return "Cannot end turn — TURN_UNCONFIRMED | Check get_game_overview. No action submitted."
-        if live_turn != turn_at_entry:
-            return await _turn_changed(gs, turn_at_entry, live_turn)
-        lua = build_checked_end_turn(turn_at_entry, background, expected)
-        # If the reply is lost after dispatch, preserve the pending action.
-        gs._last_snapshot = snap_before
-        gs.begin_turn_request(turn_before)
-        reply = await gs.conn.execute_write(lua)
-        gs._turn_acknowledged = "OK:TURN_ENDED" in reply
-        if "OK:TURN_ENDED" not in reply and any(
-            line.startswith("TURN_BLOCKED|") for line in reply
-        ):
-            gs._pending_end_turn = False
-            gs._pending_end_turn_from = None
-            return await _turn_guard_message(gs, reply, turn_at_entry)
+    live = await gs.get_core_turn()
+    if live is None:
+        return "Cannot end turn — TURN_UNCONFIRMED | Check get_game_overview. No action submitted."
+    if live != plan.turn:
+        return await _turn_changed(gs, plan.turn, live)
+    command = build_checked_end_turn(plan.turn, plan.session, plan.expected)
+    gs._last_snapshot = baseline.snapshot
+    gs.begin_turn_request(plan.turn)
+    reply = await gs.conn.execute_write(command)
+    receipts = [
+        line for line in reply if line.startswith(("OK:", "ERR:", "TURN_BLOCKED|"))
+    ]
+    gs._turn_acknowledged = receipts == ["OK:TURN_ENDED"]
+    if gs._turn_acknowledged:
+        return None
+    if len(receipts) == 1 and re.fullmatch(r"TURN_BLOCKED\|[A-Z_]+", receipts[0]):
+        gs._pending_end_turn = False
+        gs._pending_end_turn_from = None
+        return await _turn_guard_message(gs, receipts, plan.turn)
+    return "TURN_CHECK_REQUIRED | Ambiguous submission receipt. Check get_turn_status. Do not resubmit."
 
-    # Poll for turn advancement using GameCore-only queries.
-    # CRITICAL: Do NOT send InGame queries while AI civs are processing
-    # their turns.  InGame queries (diplomacy sessions, UI.CanEndTurn,
-    # popup dismissal) force context switches that can stall the AI
-    # diplomacy subsystem, causing infinite hangs (seen in Games 1-5).
-    turn_after = None
-    advanced = False
 
-    # Phase 1: Quick check (4s) — turn sometimes advances within 1-2s
+async def _wait_for_result(gs: GameState, turn: int) -> int | str:
+    """Only poll GameCore during initial AI processing. Never issue an action."""
     for _ in range(8):
         await asyncio.sleep(0.5)
-        turn_after = await gs.get_core_turn()
-        if (
-            turn_after is not None
-            and turn_before is not None
-            and turn_after > turn_before
-        ):
-            advanced = True
-            break
-
-    # A discovery or disaster may hold a UI event lock during AI processing.
-    # Probe only those named VMs once, never on every AI poll.
-    if not advanced and turn_after == turn_before and turn_before is not None:
+        current = await gs.get_core_turn()
+        if current is not None and current > turn:
+            return current
+    if current is not None and current < turn:
+        return await _turn_changed(gs, turn, current)
+    if (result := await _official_result(gs)) is not None:
+        return result
+    if current == turn:
         for handler in (handle_natural_wonder, handle_natural_disaster):
-            popup = await handler(gs.conn, turn_before)
+            popup = await handler(gs.conn, turn)
             if popup:
-                return await _after_world_popup(gs, turn_before, popup)
+                return await _after_world_popup(gs, turn, popup)
+    if not strict_mode() and auto_recover_enabled():
+        return await _wait_for_evaluation(gs, turn)
+    message, observed = await _check_mid_turn_diplomacy(gs, turn)
+    if message is not None:
+        return message
+    if observed is not None and observed > turn:
+        return observed
+    status, decision = await _pending_decision(gs, current)
+    if decision:
+        return decision
+    observed = await gs.get_core_turn()
+    return (
+        observed
+        if observed is not None and observed > turn
+        else _processing_message(status)
+    )
 
-    # Both unbound and bound interactive clients need a prompt reply. A
-    # single diplomacy check catches decisions that arrived during movement.
-    if not advanced and not auto_recover_enabled():
-        message, observed = await _check_mid_turn_diplomacy(gs, turn_before)
-        if message is not None:
-            return message
-        if observed is None:
-            status, decision = await _pending_decision(gs, turn_after)
+
+# Preserve the upstream batch runner's backoff. Interactive clients exit
+# after the first bounded wait and leave a receipt available to recover_turn.
+_EVALUATION_DELAYS = (2, 2, 3, 3, 5, 5) + (10,) * 6 + (15,) * 4 + (20,) * 4 + (30,) * 11
+
+
+async def _wait_for_evaluation(gs: GameState, turn: int) -> int | str:
+    elapsed = 4
+    checked = False
+    for delay in _EVALUATION_DELAYS:
+        await asyncio.sleep(delay)
+        elapsed += delay
+        current = await gs.get_core_turn()
+        if current is not None and current > turn:
+            return current
+        if current is not None and current < turn:
+            return await _turn_changed(gs, turn, current)
+        if delay >= 10 and (result := await _official_result(gs)) is not None:
+            return result
+        if not checked and elapsed >= 45:
+            checked = True
+            message, next_turn = await _check_mid_turn_diplomacy(gs, turn)
+            if message:
+                return message
+            if next_turn is not None and next_turn > turn:
+                return next_turn
+            _, decision = await _pending_decision(gs, current)
             if decision:
                 return decision
-            observed = await gs.get_core_turn()
-            if observed is None or observed <= turn_before:
-                return _processing_message(status)
-        return await _finish_turn(
-            gs, turn_before, observed, snap_before, threats_before
-        )
 
-    # Only clients explicitly opting into automatic hang recovery use the
-    # extended wait. A timeout from an interactive client is never a hang.
-    if not advanced:
-        # 10 min total: AI can take several minutes on large maps with wars.
-        # Quick polls early (catch fast turns), then escalate to 30s intervals.
-        diplomacy_probed = False
-        cumulative_wait = 4.0  # Phase 1 already waited ~4s
-        for delay in [
-            2.0,
-            2.0,
-            3.0,
-            3.0,
-            5.0,
-            5.0,  # 20s: catch fast turns
-            10.0,
-            10.0,
-            10.0,
-            10.0,
-            10.0,
-            10.0,  # 80s: mid wait
-            15.0,
-            15.0,
-            15.0,
-            15.0,  # 140s
-            20.0,
-            20.0,
-            20.0,
-            20.0,  # 220s
-            30.0,
-            30.0,
-            30.0,
-            30.0,
-            30.0,
-            30.0,
-            30.0,  # 430s
-            30.0,
-            30.0,
-            30.0,
-            30.0,  # 550s (~9 min)
-        ]:
-            await asyncio.sleep(delay)
-            cumulative_wait += delay
-            turn_after = await gs.get_core_turn()
-            if (
-                turn_after is not None
-                and turn_before is not None
-                and turn_after > turn_before
-            ):
-                advanced = True
-                break
-            # Check for game-over during longer polling intervals.
-            # An opponent victory (Science, Culture, etc.) fires during
-            # their turn — without this we'd wait the full 9-min timeout.
-            if delay >= 10.0:
-                gameover = await gs.check_game_over()
-                if gameover is not None:
-                    gs._pending_end_turn = False
-                    gs._pending_end_turn_from = None
-                    gs._last_game_over = gameover
-                    vtype = (
-                        gameover.victory_type.replace("VICTORY_", "")
-                        .replace("_", " ")
-                        .title()
-                    )
-                    if gameover.is_defeat:
-                        return (
-                            f"GAME OVER — DEFEAT. {gameover.winner_leader} "
-                            f"of {gameover.winner_name} won a {vtype} victory. "
-                            f"The game has ended. No further actions are possible."
-                        )
-                    else:
-                        return (
-                            f"GAME OVER — VICTORY! You won a {vtype} victory! "
-                            f"The game has ended."
-                        )
-            # Early diplomacy probe — ONE InGame query after ~45s of silence.
-            # The CRITICAL constraint (Games 1-5) was about REPEATED InGame
-            # queries in a tight loop. A single probe after 45s is safe: if
-            # the AI paused for a trade deal, the game is idle. If the AI is
-            # still processing, the query may be slow/fail (caught below).
-            if not diplomacy_probed and cumulative_wait >= 45:
-                diplomacy_probed = True
-                diplo_msg, observed_turn = await _check_mid_turn_diplomacy(
-                    gs, turn_before
-                )
-                if diplo_msg is not None:
-                    return diplo_msg
-                if observed_turn is not None:
-                    turn_after = observed_turn
-                    advanced = True
-                    break
-                _, decision = await _pending_decision(gs, turn_after)
-                if decision:
-                    return decision
+    # A final read after the wait can detect a new choice. Do not use a
+    # timeout to authorize a restart over a live decision or an unknown turn.
+    message, next_turn = await _check_mid_turn_diplomacy(gs, turn)
+    if message:
+        return message
+    if next_turn is not None and next_turn > turn:
+        return next_turn
+    current = await gs.get_core_turn()
+    if current is not None and current > turn:
+        return current
+    status, decision = await _pending_decision(gs, current)
+    if decision:
+        return decision
+    if current != turn or status not in {"INACTIVE", "IN_FLIGHT", "BUSY"}:
+        return _processing_message(status)
+    if (result := await _official_result(gs)) is not None:
+        return result
+    from civ_mcp.autosave import get_autosave_for_turn
 
-    # Phase 3: long-running clients that do not use the chat timeout.
-    # AI processing either completed (blocker is on our side) or is
-    # truly hung.  Do ONE round of InGame checks, not a loop.
-    if not advanced:
-        # Check for AI diplomatic proposals (reuses the same helper
-        # as the early Phase 2 probe — Phase 3 is the fallback if the
-        # probe didn't fire or missed the diplomacy window).
-        diplo_msg, observed_turn = await _check_mid_turn_diplomacy(gs, turn_before)
-        if diplo_msg is not None:
-            return diplo_msg
-        if observed_turn is not None:
-            turn_after = observed_turn
-            advanced = True
-
-    if not advanced:
-        # Single popup dismiss attempt (NOT a loop — looped dismissal
-        # during AI processing was a primary cause of AI hangs).
-        try:
-            dismissed = await gs.dismiss_popup()
-            if "Dismissed" in dismissed:
-                log.info("Post-timeout popup dismissed: %s", dismissed)
-                # A popup closing does not mean the previous turn request was lost.
-                for _ in range(5):
-                    await asyncio.sleep(2.0)
-                    turn_after = await gs.get_core_turn()
-                    if (
-                        turn_after is not None
-                        and turn_before is not None
-                        and turn_after > turn_before
-                    ):
-                        advanced = True
-                        break
-        except Exception:
-            log.debug("Post-timeout dismiss failed", exc_info=True)
-
-    if not advanced:
-        # Final verification — turn may have slipped through
-        await asyncio.sleep(2.0)
-        turn_after = await gs.get_core_turn()
-        if (
-            turn_after is not None
-            and turn_before is not None
-            and turn_after > turn_before
-        ):
-            advanced = True
-
-    if not advanced:
-        # Check if game ended during turn transition (victory/defeat)
-        gameover = await gs.check_game_over()
-        if gameover is not None:
-            gs._pending_end_turn = False
-            gs._pending_end_turn_from = None
-            gs._last_game_over = gameover
-            vtype = (
-                gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
-            )
-            if gameover.is_defeat:
-                return (
-                    f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                    f"The game has ended. No further actions are possible."
-                )
-            else:
-                return (
-                    f"GAME OVER — VICTORY! You won a {vtype} victory! "
-                    f"The game has ended."
-                )
-
-        # Provide specific blocker info instead of generic message
-        details: list[str] = []
-        try:
-            sessions = await gs.get_diplomacy_sessions()
-            if sessions:
-                names = [s.other_civ_name for s in sessions]
-                details.append(f"Open diplomacy session with: {', '.join(names)}")
-        except Exception:
-            pass
-        try:
-            blocking_lines = await gs.conn.execute_write(
-                lq.build_end_turn_blocking_query()
-            )
-            blockers = lq.parse_end_turn_blocking(blocking_lines)
-            for bt, bm in blockers:
-                display = bt.replace("ENDTURN_BLOCKING_", "").replace("_", " ").title()
-                details.append(f"Blocker: {display}" + (f" ({bm})" if bm else ""))
-        except Exception:
-            pass
-        _, decision = await _pending_decision(gs, turn_after)
-        if decision:
-            return decision
-        if details:
-            # Before returning blocker, check if game actually ended —
-            # victory can trigger during AI processing while blockers coexist
-            gameover = await gs.check_game_over()
-            if gameover is not None:
-                gs._pending_end_turn = False
-                gs._pending_end_turn_from = None
-                gs._last_game_over = gameover
-                vtype = (
-                    gameover.victory_type.replace("VICTORY_", "")
-                    .replace("_", " ")
-                    .title()
-                )
-                if gameover.is_defeat:
-                    return (
-                        f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                        f"The game has ended. No further actions are possible."
-                    )
-                else:
-                    return f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
-            return f"End turn blocked (turn {turn_after or turn_before}): {'; '.join(details)}"
-        # No blockers, no diplomacy, no game over — true AI turn hang.
-        # Return structured HANG: prefix so server.py can auto-recover.
-        turn_num = turn_after or turn_before
-        if turn_num is not None:
-            from .autosave import get_autosave_for_turn
-
-            hang_save = get_autosave_for_turn(turn_num)
-            return (
-                f"HANG:{turn_num}:{hang_save}|"
-                f"End turn requested (turn is still {turn_num}). "
-                f"AI turn processing appears stuck."
-            )
-        return f"End turn requested (turn is still {turn_num}). Check get_pending_diplomacy or dismiss_popup."
-
-    return await _finish_turn(gs, turn_before, turn_after, snap_before, threats_before)
+    return (
+        f"HANG:{turn}:{get_autosave_for_turn(turn)}|AI turn processing did not finish."
+    )
 
 
 async def _finish_turn(
@@ -1701,8 +637,6 @@ async def _finish_turn(
                 if not popup.verified:
                     return "Turn paused — " + popup.message
                 note = "\n" + popup.message
-        if ui_turn == turn_after and panel.removeprefix("PANEL|") in CONGRESS_PANELS:
-            note += "\n" + panel + " | " + panel_guidance(panel)
         if ui_turn != turn_after:
             await asyncio.sleep(0.5)
             ui_turn, panel = await _turn_screen(gs)
@@ -1718,10 +652,12 @@ async def _finish_turn(
                     f"Turn paused — TURN_PROCESSING | GameCore={turn_after}, "
                     f"InGame={ui_turn}, screen={panel} | {guidance}{note}"
                 )
+        if ui_turn == turn_after and panel.startswith("PANEL|") and not note:
+            note = "\n" + panel + " | " + panel_guidance(panel)
     report = await _report_advance(
         gs, turn_before, turn_after, snap_before, threats_before
     )
-    return report + note
+    return report if "GAME OVER" in report else report + note
 
 
 async def _report_advance(
@@ -1740,50 +676,17 @@ async def _report_advance(
     if snap_before is not None and snap_before.turn != turn_before:
         snap_before = None
 
-    # Turn regression detection — catch accidental wrong-save loads
-    if turn_after is not None and gs._high_water_turn > 0:
-        if turn_after < gs._high_water_turn - 1:
-            from .autosave import get_autosave_for_turn
+    if gs._high_water_turn and turn_after < gs._high_water_turn - 1:
+        return (
+            f"TURN_REGRESSED | {gs._high_water_turn} -> {turn_after}. "
+            "Verify the loaded game before issuing any orders."
+        )
+    if turn_after > gs._high_water_turn:
+        gs._advisor_calls_this_turn = 0
+        gs._high_water_turn = turn_after
 
-            latest_autosave = get_autosave_for_turn(gs._high_water_turn)
-            log.warning(
-                "Turn regressed from %d to %d — possible wrong save loaded",
-                gs._high_water_turn,
-                turn_after,
-            )
-            return (
-                f"CRITICAL: Turn regressed from {gs._high_water_turn} to {turn_after}. "
-                f"You may have loaded the wrong save file. "
-                f"Your most recent MCP autosave is {latest_autosave}. "
-                f'Use load_game_save("{latest_autosave}") to recover.'
-            )
-    if turn_after is not None:
-        # Reset per-turn counters only on TRUE advance. Blocker turns have
-        # turn_after == turn_before, so the counter must NOT reset — this
-        # prevents the agent from advisor-spamming between blocker retries
-        # within a single game turn.
-        if turn_after > gs._high_water_turn:
-            gs._advisor_calls_this_turn = 0
-        gs._high_water_turn = max(gs._high_water_turn, turn_after)
-
-    # Post-advance game-over check — victory can trigger during the turn
-    # transition (e.g. science vessel arriving, diplo VP threshold).
-    # Must check here so "GAME OVER" appears in result for log_game_over.
-    gameover = await gs.check_game_over()
-    if gameover is not None:
-        gs._last_game_over = gameover
-        vtype = gameover.victory_type.replace("VICTORY_", "").replace("_", " ").title()
-        if gameover.is_defeat:
-            return (
-                f"Turn {turn_before} -> {turn_after}\n"
-                f"GAME OVER — DEFEAT. {gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory. "
-                f"The game has ended. No further actions are possible."
-            )
-        else:
-            return (
-                f"Turn {turn_before} -> {turn_after}\n"
-                f"GAME OVER — VICTORY! You won a {vtype} victory! The game has ended."
-            )
+    if (over := await _official_result(gs)) is not None:
+        return f"Turn {turn_before} -> {turn_after}\n{over}"
 
     # Take post-turn snapshot and diff
     snap_after = None
@@ -1793,6 +696,8 @@ async def _report_advance(
             log.warning("Ignoring T%s snapshot for T%s", snap_after.turn, turn_after)
             snap_after = None
         gs._last_snapshot = snap_after
+    except BindingError:
+        raise
     except Exception:
         log.warning("Post-turn snapshot failed — events will be limited", exc_info=True)
 
@@ -1808,6 +713,8 @@ async def _report_advance(
                 cleanup_old_autosaves(keep=8)
             else:
                 log.warning("MCP autosave skipped for T%s: %s", turn_after, result)
+        except BindingError:
+            raise
         except Exception:
             log.debug("MCP autosave failed for T%s", turn_after, exc_info=True)
 
@@ -1820,6 +727,8 @@ async def _report_advance(
     try:
         notif_lines = await gs.conn.execute_write(lq.build_notifications_query())
         notifications = lq.parse_notifications_response(notif_lines)
+    except BindingError:
+        raise
     except Exception:
         log.debug("Notification query failed", exc_info=True)
 
@@ -1834,6 +743,8 @@ async def _report_advance(
                     message=nr.narrate_pending_deals(deals),
                 )
             )
+    except BindingError:
+        raise
     except Exception:
         log.debug("Trade deal check failed", exc_info=True)
 
@@ -1851,6 +762,8 @@ async def _report_advance(
                     message=f"THREAT: {t.owner_name} {t.unit_type} CS:{t.combat_strength}{rs_str} HP:{t.hp}/{t.max_hp} spotted {t.distance} tiles away at ({t.x},{t.y})",
                 )
             )
+    except BindingError:
+        raise
     except Exception:
         log.debug("Threat scan failed", exc_info=True)
 
@@ -1882,6 +795,8 @@ async def _report_advance(
                     events.append(
                         lq.TurnEvent(priority=1, category="unit", message=msg)
                     )
+        except BindingError:
+            raise
         except Exception:
             log.debug("Fog direction tracking failed", exc_info=True)
 
@@ -1891,6 +806,8 @@ async def _report_advance(
     try:
         victory_events = await _check_victory_proximity(gs)
         events.extend(victory_events)
+    except BindingError:
+        raise
     except Exception:
         log.warning("Victory proximity check failed", exc_info=True)
 
@@ -1906,6 +823,8 @@ async def _report_advance(
                     message=f"10-TURN VICTORY SNAPSHOT (T{turn_after}):\n{summary}",
                 )
             )
+        except BindingError:
+            raise
         except Exception:
             log.debug("10-turn victory check failed", exc_info=True)
 
@@ -1942,6 +861,8 @@ async def _report_advance(
     try:
         warning_events, game_score = await _check_empire_warnings(gs, snap_after)
         events.extend(warning_events)
+    except BindingError:
+        raise
     except Exception:
         log.debug("Empire warnings failed", exc_info=True)
 
@@ -1951,6 +872,8 @@ async def _report_advance(
         events.extend(scum_events)
         if hard_stop:
             gs._run_aborted = True
+    except BindingError:
+        raise
     except Exception:
         log.debug("Save scumming check failed", exc_info=True)
 

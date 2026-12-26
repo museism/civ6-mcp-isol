@@ -13,7 +13,9 @@ def build_end_turn_blocking_query() -> str:
     blocking type found.  This lets the caller see everything that needs
     resolving in a single round-trip instead of peeling one blocker at a time.
     """
-    return """
+    return (
+        NATIVE_BLOCKER
+        + """
 local me = Game.GetLocalPlayer()
 local list = NotificationManager.GetList(me)
 local seen = {}
@@ -23,11 +25,8 @@ if list then
         local entry = NotificationManager.Find(me, nid)
         if entry and not entry:IsDismissed() then
             local bt = entry:GetEndTurnBlocking()
-            if bt and bt ~= 0 then
-                local typeName = "UNKNOWN"
-                for k, v in pairs(EndTurnBlockingTypes) do
-                    if v == bt then typeName = k; break end
-                end
+            if bt and bt ~= (EndTurnBlockingTypes.NO_ENDTURN_BLOCKING or 0) then
+                local typeName = blockerName(bt)
                 if not seen[typeName] then
                     seen[typeName] = true
                     local msg = (entry:GetMessage() or ""):gsub("|", "/")
@@ -41,6 +40,7 @@ end
 if found == 0 then print("NONE") end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
+    )
 
 
 def build_end_turn() -> str:
@@ -165,7 +165,10 @@ NOTIFICATION_TOOL_MAP: dict[str, str] = {
     "NOTIFICATION_CLAIM_GREAT_PERSON": "get_great_people() then recruit_great_person(individual_id=...) or patronize_great_person(individual_id=...) or reject_great_person(individual_id=...)",
     "NOTIFICATION_GIVE_INFLUENCE_TOKEN": "get_city_states() then send_envoy(player_id=...)",
     "NOTIFICATION_GOVERNOR_APPOINTMENT_AVAILABLE": "get_governors() then appoint_governor()",
-    "NOTIFICATION_GOVERNOR_PROMOTION_AVAILABLE": "get_governors() then appoint_governor()",
+    "NOTIFICATION_GOVERNOR_PROMOTION_AVAILABLE": "get_governors() then promote_governor()",
+    "NOTIFICATION_GOVERNOR_OPPORTUNITY_AVAILABLE": "get_governors() then appoint_governor() or promote_governor()",
+    "NOTIFICATION_GOVERNOR_IDLE": "get_governors() then assign_governor()",
+    "NOTIFICATION_TURNBLOCKER_EMERGENCY": "Check get_world_congress() for the current emergency",
     "NOTIFICATION_COMMEMORATION_AVAILABLE": "get_dedications() then choose_dedication(dedication_index=...)",
     "NOTIFICATION_WORLD_CONGRESS_BLOCKING": "get_world_congress() then queue_wc_votes()",
     "NOTIFICATION_WORLD_CONGRESS_RESULTS": "get_world_congress() (review results)",
@@ -191,6 +194,15 @@ _ACTION_KEYWORDS = (
 
 BLOCKING_TOOL_MAP: dict[str, str] = {
     "ENDTURN_BLOCKING_GOVERNOR_APPOINTMENT": "Use get_governors() then appoint_governor()",
+    "ENDTURN_BLOCKING_GOVERNOR_OPPORTUNITY": "Review get_governors() then appoint_governor() or promote_governor()",
+    "ENDTURN_BLOCKING_GOVERNOR_PROMOTION": "Review get_governors() then promote_governor()",
+    "ENDTURN_BLOCKING_GOVERNOR_IDLE": "Check get_governors() for unassigned governors",
+    "ENDTURN_BLOCKING_CLAIM_GREAT_PERSON": "Check get_great_people() then recruit_great_person() or reject_great_person()",
+    "ENDTURN_BLOCKING_RELIGION": "Review get_religion_beliefs() before found_religion()",
+    "ENDTURN_BLOCKING_BELIEF": "Review get_religion_beliefs() for a required belief",
+    "ENDTURN_BLOCKING_EMERGENCY_NEEDS_ATTENTION": "Check get_world_congress() for the current emergency",
+    "ENDTURN_BLOCKING_ARTIFACT": "An artifact needs a choice. No selection submitted.",
+    "ENDTURN_BLOCKING_SPY_CHOOSE_DRAGNET_PRIORITY": "Check get_spies() for a dragnet decision. No priority selected.",
     "ENDTURN_BLOCKING_UNIT_PROMOTION": "Use get_unit_promotions(unit_id=...) then promote_unit()",
     "ENDTURN_BLOCKING_FILL_CIVIC_SLOT": "Use get_policies() then set_policies()",
     "ENDTURN_BLOCKING_PRODUCTION": "Use set_city_production()",
@@ -208,5 +220,78 @@ BLOCKING_TOOL_MAP: dict[str, str] = {
     "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY": "Use city_action(city_id=..., action='keep') or 'raze'/'liberate_founder'/'liberate_previous'",
     "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY": "Use city_action(city_id=..., action='keep') or 'reject'",
     "ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN": "Use get_city_states() then send_envoy(player_id=...)",
-    "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE": "Auto-resolved: spy chooses fastest escape route",
+    "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE": "Review get_spies() for a pending spy escape",
 }
+
+# The enum is an indexable proxy on some builds, so pairs() alone may find
+# nothing. Resolve the named fields first. No localized text is parsed.
+NATIVE_BLOCKER = """
+local function blockerName(value)
+    local kinds=EndTurnBlockingTypes
+    for _,name in ipairs({__NAMES__}) do
+        if kinds[name]==value then return name end
+    end
+    for name,kind in pairs(kinds) do
+        if kind==value and type(name)=="string" and name:match("^ENDTURN_BLOCKING_[A-Z_]+$") then
+            return name
+        end
+    end
+    return "UNKNOWN"
+end
+local function currentBlocker(me)
+    local kind=NotificationManager.GetFirstEndTurnBlocking(me)
+    if type(kind)~="number" or kind==EndTurnBlockingTypes.NO_ENDTURN_BLOCKING then return end
+    local note=NotificationManager.FindEndTurnBlocking(kind,me)
+    if not note or note:IsDismissed()~=false or note:GetEndTurnBlocking()~=kind then return end
+    return blockerName(kind),note
+end
+""".replace("__NAMES__", ", ".join(f'"{key}"' for key in BLOCKING_TOOL_MAP))
+
+# Only a first, live, identity-matched notification is authoritative here.
+# Unit orders have their own readiness test: standing orders can retain moves.
+# Consideration reminders are handled before the snapshot.
+UNIT_BLOCKERS = frozenset(
+    {
+        "ENDTURN_BLOCKING_UNITS",
+        "ENDTURN_BLOCKING_STACKED_UNITS",
+        "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS",
+    }
+)
+ADVISORIES = frozenset(
+    {
+        "ENDTURN_BLOCKING_GOVERNOR_IDLE",
+        "ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE",
+    }
+)
+DECISIONS = frozenset(BLOCKING_TOOL_MAP) - UNIT_BLOCKERS - ADVISORIES
+LAST_DECISION_CHECK = (
+    NATIVE_BLOCKER
+    + """
+local function pendingChoice()
+    local id=Game.GetLocalPlayer()
+    local name=currentBlocker(id)
+    if not name then return end
+    local decisions={__DECISIONS__}
+    if not decisions[name] then return end
+    -- Recently filled research may still have an old HUD notification.
+    if name=="ENDTURN_BLOCKING_RESEARCH" or name=="ENDTURN_BLOCKING_CIVIC" then
+        local ok,selected=pcall(function()
+            if name=="ENDTURN_BLOCKING_RESEARCH" then
+                return Players[id]:GetTechs():GetResearchingTech()
+            end
+            return Players[id]:GetCulture():GetProgressingCivic()
+        end)
+        if ok and type(selected)=="number" and selected>=0 then return end
+    end
+    return name
+end
+local valid,choice=pcall(pendingChoice)
+if valid and choice then
+    print("TURN_BLOCKED|"..choice)
+    print("{SENTINEL}")
+    return
+end
+""".replace(
+        "__DECISIONS__", ", ".join(key + "=true" for key in sorted(DECISIONS))
+    ).replace("{SENTINEL}", SENTINEL)
+)

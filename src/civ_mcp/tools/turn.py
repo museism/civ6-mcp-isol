@@ -30,7 +30,7 @@ async def get_turn_status(ctx: Context) -> str:
     control and current blocker. LUA_REPLIED confirms the Lua call returned,
     not that the turn ended. Follow the returned guidance before any retry.
     """
-    from civ_mcp.end_turn import describe_turn_status
+    from civ_mcp.turn_observation import describe_turn_status
 
     return await _logged(
         ctx, "get_turn_status", {}, lambda: describe_turn_status(_get_game(ctx))
@@ -129,14 +129,8 @@ async def get_game_overview(ctx: Context) -> str:
             )
             if zh:
                 text += "\n\n" + nr.narrate_game_over_zh(gameover)
-            elif gameover.is_defeat:
-                text += (
-                    f"\n\n*** GAME OVER — DEFEAT ***\n"
-                    f"{gameover.winner_leader} of {gameover.winner_name} won a {vtype} victory.\n"
-                    f"No further actions are possible."
-                )
             else:
-                text += f"\n\n*** GAME OVER — VICTORY ***\nYou won a {vtype} victory!"
+                text += "\n\n" + nr.narrate_result(gameover)
             try:
                 await logger.log_game_over(
                     is_defeat=gameover.is_defeat,

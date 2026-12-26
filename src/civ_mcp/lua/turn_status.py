@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from civ_mcp.lua._helpers import SENTINEL
-from civ_mcp.lua.notifications import BLOCKING_TOOL_MAP
+from civ_mcp.lua.notifications import BLOCKING_TOOL_MAP, NATIVE_BLOCKER, UNIT_BLOCKERS
 from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
 from civ_mcp.lua.turn_diplomacy import CHECK_UNIT_ORDERS
 
@@ -39,14 +39,6 @@ def parse_turn_screen(lines: list[str]) -> tuple[int | None, str]:
     return int(turn), panel
 
 
-_KNOWN_BLOCKERS = ", ".join(f'"{key}"' for key in BLOCKING_TOOL_MAP)
-_UNIT_BLOCKERS = {
-    "ENDTURN_BLOCKING_UNITS",
-    "ENDTURN_BLOCKING_UNIT_NEEDS_ORDERS",
-    "ENDTURN_BLOCKING_STACKED_UNITS",
-}
-
-
 def native_blocker(lines: list[str], turn: int) -> str | None:
     """Accept one same-turn decision reported by the verified notification."""
     keys = [line.split("|") for line in lines if line.startswith("NATIVE_BLOCKER|")]
@@ -65,6 +57,7 @@ def build_turn_status_query() -> str:
     return (
         TURN_POPUP_PROBE
         + CHECK_UNIT_ORDERS
+        + NATIVE_BLOCKER
         + """
 local function snapshot()
     local turn, me = Game.GetCurrentGameTurn(), Game.GetLocalPlayer()
@@ -94,19 +87,9 @@ local function snapshot()
             or note:GetEndTurnBlocking() ~= first then return end
         blocker = "BLOCKED"
         pcall(function()
-            -- Some contexts expose enum fields via an index metamethod.
-            -- Prefer the named field even if pairs() cannot enumerate it.
-            for _,key in ipairs({__KNOWN_BLOCKERS__}) do
-                if EndTurnBlockingTypes[key]==first then
-                    print("NATIVE_BLOCKER|" .. turn .. "|" .. key)
-                    return
-                end
-            end
-            for key, value in pairs(EndTurnBlockingTypes) do
-                if value == first and type(key) == "string" and key:match("^ENDTURN_BLOCKING_[A-Z_]+$") then
-                    print("NATIVE_BLOCKER|" .. turn .. "|" .. key)
-                    break
-                end
+            local name=blockerName(first)
+            if name~="UNKNOWN" then
+                print("NATIVE_BLOCKER|"..turn.."|"..name)
             end
         end)
         local ok, ready, unit = pcall(unitOrdersPending, me)
@@ -125,7 +108,7 @@ end
 local ok, row = pcall(snapshot)
 print("TURN_STATUS|" .. (ok and row or "UNKNOWN"))
 print("{SENTINEL}")
-""".replace("__KNOWN_BLOCKERS__", _KNOWN_BLOCKERS).replace("{SENTINEL}", SENTINEL)
+""".replace("{SENTINEL}", SENTINEL)
     )
 
 
@@ -173,7 +156,7 @@ def parse_turn_status(
     # Never release an outstanding request on an ambiguous unit alert.
     if can_end and blocker == "BLOCKED" and pending:
         key = native_blocker(lines, expected_turn)
-        if key not in BLOCKING_TOOL_MAP or key in _UNIT_BLOCKERS:
+        if key not in BLOCKING_TOOL_MAP or key in UNIT_BLOCKERS:
             return "UNKNOWN"
     if can_end or blocker == "BLOCKED":
         return "RETURNED"

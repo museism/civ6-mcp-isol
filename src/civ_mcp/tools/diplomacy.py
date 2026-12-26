@@ -1,5 +1,6 @@
 """Leader encounters, trade terms and city-state decisions."""
 
+import asyncio
 import re
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,7 @@ from civ_mcp import narrate as nr
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
+from civ_mcp.leader_speech import inspect_leader
 from civ_mcp.tools.runtime import _get_game, _logged, _narrate
 from civ_mcp.turn_panels import LEADER_PANELS
 
@@ -101,11 +103,39 @@ async def get_pending_diplomacy(ctx: Context) -> str:
 
     async def _run():
         sessions = await gs.get_diplomacy_sessions()
+        # The speech-to-conversation fade briefly removes all interactive
+        # controls. Only sample reads, never replay a diplomatic action.
+        detail = ""
+        for delay in (0.0, 0.3, 0.7):
+            if delay:
+                await asyncio.sleep(delay)
+                sessions = await gs.get_diplomacy_sessions()
+            detail = ""
+            if len(sessions) != 1:
+                break
+            current = sessions[0]
+            if (
+                current.panels_hidden
+                or current.buttons
+                or current.choices
+                or current.deal_summary
+                or current.phase not in {"WAIT", "OTHER"}
+            ):
+                break
+            stage, turn = await inspect_leader(gs.conn, current)
+            if not stage:
+                break
+            detail = f"\nLEADER_VIEW | stage={stage}, turn={turn}, session={current.session_id}, player={current.other_player_id}"
+            if stage == "SPEECH":
+                detail += "\nDIPLOMACY_SPEECH | Leader speech is still showing. Use recover_turn once to reveal choices. No response sent."
+                break
+            if stage not in {"FADING", "WAIT", "CHOICES_HIDDEN", "CHOICES_0_0"}:
+                break
         if not sessions:
             overview = await diplomacy_overview(gs.conn)
             if overview:
                 return overview
-        return nr.narrate_diplomacy_sessions(sessions)
+        return nr.narrate_diplomacy_sessions(sessions) + detail
 
     return await _logged(ctx, "get_pending_diplomacy", {}, _run)
 

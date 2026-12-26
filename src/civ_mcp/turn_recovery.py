@@ -10,17 +10,18 @@ from civ_mcp import world_congress as congress
 from civ_mcp.binding import BindingError
 from civ_mcp.connection import LuaError
 from civ_mcp.diplomacy_overview import diplomacy_overview
-from civ_mcp.end_turn import (
-    TurnReading,
-    _turn_returned,
-    _world_popup,
-    describe_turn_status,
-    inspect_turn,
-)
+from civ_mcp.end_turn import _world_popup
 from civ_mcp.game_lifecycle import dismiss_popup
+from civ_mcp.leader_speech import finish_speech, inspect_leader
 from civ_mcp.lua.congress_ui import CONGRESS_PANELS
 from civ_mcp.lua.popup import NOTICE_POPUPS
 from civ_mcp.settings import simplified_chinese
+from civ_mcp.turn_observation import (
+    TurnReading,
+    _turn_returned,
+    describe_turn_status,
+    inspect_turn,
+)
 from civ_mcp.turn_panels import LEADER_PANELS, panel_guidance
 
 if TYPE_CHECKING:
@@ -45,6 +46,24 @@ async def _leader(gs: GameState, turn: int, name: str) -> tuple[str, bool]:
     if len(sessions) != 1:
         return "", False
     session = sessions[0]
+    if (
+        name == "DiplomacyActionView"
+        and session.phase == "WAIT"
+        and not session.buttons
+        and not session.deal_summary
+        and not session.panels_hidden
+        and not session.choices
+    ):
+        stage, seen = await inspect_leader(gs.conn, session)
+        if stage == "SPEECH" and seen == turn and await gs.get_core_turn() == turn:
+            result = await finish_speech(gs.conn, session, turn)
+            if result == "SPEECH_END_REQUESTED":
+                await asyncio.sleep(0.65)
+            return (
+                result
+                + " | Check get_pending_diplomacy for the current view. No answer sent.",
+                False,
+            )
     if (
         session.phase != "GOODBYE"
         or session.buttons != "GOODBYE"

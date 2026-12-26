@@ -173,7 +173,7 @@ async def _logged(
         result = await fn()
     except asyncio.CancelledError:
         if tool_name in {"end_turn", "recover_turn"}:
-            from civ_mcp.end_turn import request_state
+            from civ_mcp.turn_observation import request_state
 
             elapsed = int((time.monotonic() - start) * 1000)
             state = request_state(_get_game(ctx))

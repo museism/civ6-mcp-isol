@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, lua_int, lua_str
 from civ_mcp.lua.models import DiplomacySession
-from civ_mcp.lua.notifications import build_end_turn
+from civ_mcp.lua.notifications import LAST_DECISION_CHECK, build_end_turn
 from civ_mcp.lua.popup import POPUP_VISIBILITY, PROTECTED_VISIBLE, popup_check
 
 
@@ -169,23 +169,7 @@ def build_checked_end_turn(
     return (
         _guard(turn, session)
         + f"if state ~= {lua_str(expected)} then {_bail('TURN_BLOCKED|CHANGED')} end\n"
-        + """
--- A production notification can arrive during the snapshot. Do not
--- send ACTION_ENDTURN over a verified pending city choice.
-local function productionPending()
-    local me=Game.GetLocalPlayer()
-    local kind=EndTurnBlockingTypes.ENDTURN_BLOCKING_PRODUCTION
-    if type(kind)~="number" or NotificationManager.GetFirstEndTurnBlocking(me)~=kind then return false end
-    local note=NotificationManager.FindEndTurnBlocking(kind,me)
-    return note and note:IsDismissed()==false and note:GetEndTurnBlocking()==kind
-end
-local ok,required=pcall(productionPending)
-if ok and required then
-    print("TURN_BLOCKED|ENDTURN_BLOCKING_PRODUCTION")
-    print("{SENTINEL}")
-    return
-end
-""".replace("{SENTINEL}", SENTINEL)
+        + LAST_DECISION_CHECK
         + f"if UI.CanEndTurn() ~= true then {_bail('TURN_BLOCKED|NOT_READY')} end\n"
         + build_end_turn()
     )

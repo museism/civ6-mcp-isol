@@ -442,7 +442,7 @@ _LUA_WINNER = """
 local me = Game.GetLocalPlayer()
 local winTeam, victoryType = -1, "Unknown"
 local winnerId, winnerName, winnerLeader = -1, "Unknown", "Unknown"
-local meAlive, isDefeat = true, true
+local meAlive, isDefeat = true, nil
 local okWinner, team, victory = pcall(function() return Game.GetWinningTeam() end)
 if okWinner and type(team) == "number" and team >= 0 then
     winTeam = team
@@ -451,12 +451,19 @@ if okWinner and type(team) == "number" and team >= 0 then
         if row and row.VictoryType then victoryType = row.VictoryType end
     end)
     pcall(function()
-        isDefeat = Players[me]:GetTeam() ~= winTeam
-        meAlive = Players[me]:IsAlive()
+        local localTeam=Players[me]:GetTeam()
+        if type(localTeam)=="number" and localTeam>=0 then
+            isDefeat=localTeam~=winTeam
+        end
+        local alive=Players[me]:IsAlive()
+        if type(alive)=="boolean" then meAlive=alive end
     end)
     for i = 0, 62 do
         local p = Players[i]
-        if p and p:IsMajor() and p:IsAlive() and p:GetTeam() == winTeam then
+        local ok,member=pcall(function()
+            return p and p:IsMajor() and p:IsAlive() and p:GetTeam()==winTeam
+        end)
+        if ok and member then
             if winnerId < 0 or i == me then winnerId = i end
             if i == me then break end
         end
@@ -468,6 +475,7 @@ if okWinner and type(team) == "number" and team >= 0 then
     end)
 end
 local function emitWinner()
+    if isDefeat==nil then print("RESULT_UNCONFIRMED");return end
     print("GAME_OVER|" .. (isDefeat and "DEFEAT" or "VICTORY") .. "|" .. winnerName ..
           "|" .. victoryType .. "|" .. (meAlive and "alive" or "dead") ..
           "|" .. winnerLeader .. "|" .. winnerId)

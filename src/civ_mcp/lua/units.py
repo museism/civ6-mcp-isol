@@ -227,6 +227,9 @@ for i, u in Players[id]:GetUnits():Members() do
         print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready)
     end
 end
+if Game.GetCurrentGameTurn then
+    print("UI_ROSTER|"..Game.GetCurrentGameTurn().."|"..id)
+end
 print("{SENTINEL}")
 """.replace("{SENTINEL}", SENTINEL)
 

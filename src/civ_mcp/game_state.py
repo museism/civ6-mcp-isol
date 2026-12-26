@@ -39,6 +39,7 @@ from civ_mcp.readback import (
 )
 from civ_mcp.run_id import safe_filename_part
 from civ_mcp.settings import simplified_chinese
+from civ_mcp.unit_roster import read_units
 
 if TYPE_CHECKING:
     from civ_mcp.binding import BindingStore, SaveScope, TurnReceipt
@@ -221,8 +222,7 @@ class GameState:
             return None
 
     async def get_units(self) -> list[lq.UnitInfo]:
-        lines = await self.conn.execute_write(lq.build_units_query())
-        return lq.parse_units_response(lines)
+        return await read_units(self.conn)
 
     async def get_builder_tasks(
         self,

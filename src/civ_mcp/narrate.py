@@ -282,6 +282,12 @@ def narrate_units(
             status += " [READY]"
         elif u.ready_to_move is False:
             status += " [not ready]"
+        if u.from_simulation:
+            status += (
+                " [已按模拟层更新，界面仍在同步]"
+                if zh
+                else " [GameCore position, HP and moves, UI catching up]"
+            )
         # Annotate traders on active routes
         route_flag = ""
         if u.unit_id in trader_routes:

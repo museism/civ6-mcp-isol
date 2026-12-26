@@ -227,6 +227,7 @@ class UnitInfo:
     # Currently visible tribal villages (x, y, hex distance) within four tiles.
     nearby_goody_huts: list[tuple[int, int, int]] = field(default_factory=list)
     ready_to_move: bool | None = None
+    from_simulation: bool = False
 
 
 @dataclass

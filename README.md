@@ -194,7 +194,13 @@ Use `propose_trade(..., mode="test")` to request a quote. The server waits for t
 
 Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The reply is scoped to that turn, session and offer. A new quote or response requires a fresh review. For peace, alliances and delegations, `PENDING` means the result remains unconfirmed.
 
-**Orders and receipts.** `now_at` is the observed location after a movement request. Check `PARTIAL_MOVE` and `NO_DISPLACEMENT` before choosing the next destination. `get_units` can show units with remaining moves that are currently unavailable. `get_turn_status` identifies the native blocker. Promotion choices come from the game's available commands. A confirmed purchase requires the item or tile and the corresponding debit.
+**Orders and receipts.** A route preview identifies its unit and destination. Count the steps after the starting tile. `NO_STEP_THIS_TURN` means the first step belongs to a later turn. `ROUTE_QUEUED` means the game already holds that destination. Leave it alone. After a move, read `now_at` and `moves_left`. For `NO_DISPLACEMENT` or an unconfirmed action, never repeat the order to test the connection.
+
+**Combat.** During an animation, `get_units` checks positions, HP and moves against GameCore. Stale attack hints are suppressed. A preview estimates damage. Only the observed health of the same defender establishes the HP change. The owner and full ID distinguish units on a shared tile. In `get_cities`, use `city_action` with `attack` for city fire and `district_attack` for a listed district shot. An unavailable source never triggers the other one.
+
+**Leader screens.** `DIPLOMACY_REVIEW` means the interrupted command was never submitted. Review the current leader or offer before choosing an action. When `get_pending_diplomacy` identifies `DIPLOMACY_SPEECH`, one `recover_turn` can advance a verified voiceover to the choices. Read the new choices before replying. A silent or hidden session alone gives no permission to close it.
+
+`get_turn_status` identifies the active blocker. Promotion choices come from the game's available commands. Confirm purchases against the new item or tile and the debit.
 
 **World Crisis**
 
@@ -245,6 +251,8 @@ The server normally rotates only autosaves it wrote in the current process, keep
 The client sends JSON-RPC requests over stdio to the Python server. The server connects to the game's FireTuner port, runs Lua in the appropriate context, and returns a text summary. `GameCore_Tuner` handles state queries. `InGame` handles orders and UI queries. Menu OCR is separate from gameplay.
 
 The [agent playbook](AGENTS.md) covers turn order, combat, diplomacy, and recovery. `CLAUDE.md` and `GEMINI.md` point to the same playbook. The [architecture diagrams](docs/architecture-diagrams.md) show how tool calls reach the game engine.
+
+The [upstream compatibility test](tests/test_upstream_surface.py) checks the 76 tool signatures from [lmwilki/civ6-mcp at b7b07ea](https://github.com/lmwilki/civ6-mcp/tree/b7b07eab5447fea59364835fa2325003c955cf0c). [server.py](src/civ_mcp/server.py) owns registration, session binding and request serialization. The [tool modules](src/civ_mcp/tools/) handle individual domains. [end_turn.py](src/civ_mcp/end_turn.py) submits the turn once, using separate modules for [observations](src/civ_mcp/turn_observation.py), [decisions](src/civ_mcp/turn_blockers.py) and [recovery](src/civ_mcp/turn_recovery.py).
 
 ## Benchmarks and development
 

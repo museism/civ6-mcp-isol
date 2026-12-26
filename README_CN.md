@@ -194,7 +194,13 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 
 回复交易前，先用 `get_pending_trades` 核对完整条件。`respond_to_trade` 会再次核对回合、会话和报价。报价变化或已经尝试过回复后，要重新查看。求和、结盟和派遣代表团返回 `PENDING` 时，结果仍待确认。
 
-**指令回执。** 移动后的实际位置看 `now_at`。收到 `PARTIAL_MOVE` 或 `NO_DISPLACEMENT` 时，先确认单位位置和剩余移动力。`get_units` 会标记能否行动，实际挡住回合的单位以 `get_turn_status` 为准。晋升选项来自游戏当前允许的命令。购买成功需要同时核对物品或地块和对应的扣款。
+**指令回执。** 寻路结果会列出单位 ID 和目标坐标，步数从离开起点算起。`NO_STEP_THIS_TURN` 表示这条路线的第一步要等后续回合。`ROUTE_QUEUED` 表示游戏已有该目的地的移动指令，请保留队列。移动后查看 `now_at` 和 `moves_left`。遇到 `NO_DISPLACEMENT` 或结果未确认时，不要为测试连接而重发命令。
+
+**战斗核验。** 动画播放时，`get_units` 会向模拟层核对位置、血量和移动力，并隐藏过期的攻击提示。预览只估算伤害。实际血量变化按同一防守单位的前后读数计算，所属玩家和完整 ID 可区分同格单位。`get_cities` 会区分城市射击和区域射击，分别使用 `city_action` 的 `attack` 和 `district_attack`。指定来源无法开火时，不会替换成另一来源。
+
+**领袖画面。** `DIPLOMACY_REVIEW` 表示原命令尚未提交，请先查看当前领袖或交易内容。`get_pending_diplomacy` 明确显示 `DIPLOMACY_SPEECH` 时，可用一次 `recover_turn` 让已核实的领袖台词过渡到选择页，读到新选项后再回答。不能仅凭会话没有文字或面板隐藏就关掉会话。
+
+实际挡住回合的待办以 `get_turn_status` 为准。晋升选项来自游戏当前允许的命令。购买成功需要同时核对物品或地块和对应的扣款。
 
 **世界危机**
 
@@ -245,6 +251,8 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 客户端通过标准输入输出向 Python 服务器发送 JSON-RPC 请求。服务器连接游戏的 FireTuner 端口，在合适的 Lua 环境中执行请求，并返回文字摘要。`GameCore_Tuner` 负责读取状态，`InGame` 负责下达指令和查询界面。菜单 OCR 与局内操作相互独立。
 
 [代理操作指南](AGENTS.md) 介绍了每回合的操作顺序、战斗、外交和故障恢复。`CLAUDE.md` 和 `GEMINI.md` 指向同一份指南。[架构图](docs/architecture-diagrams.md) 展示了工具调用如何传递到游戏引擎。
+
+[兼容性测试](tests/test_upstream_surface.py) 核对[上游 b7b07ea](https://github.com/lmwilki/civ6-mcp/tree/b7b07eab5447fea59364835fa2325003c955cf0c) 的 76 个工具签名。[server.py](src/civ_mcp/server.py) 负责工具注册、会话绑定和请求串行化，各类操作位于[工具目录](src/civ_mcp/tools/)。[回合提交](src/civ_mcp/end_turn.py)只有一个入口，[状态读取](src/civ_mcp/turn_observation.py)、[待办核对](src/civ_mcp/turn_blockers.py)和[中断恢复](src/civ_mcp/turn_recovery.py)各自独立。
 
 ## 基准测试与开发
 

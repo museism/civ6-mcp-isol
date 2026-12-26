@@ -166,19 +166,22 @@ Some paths close. It's worth checking periodically via `get_victory_progress`:
 - Ranged attacks don't take damage; melee attacks do
 - Forests/mountains block ranged LOS — targets with blocked LOS are filtered from `get_units` attack lists
 - Fortified units: +4 defense, heal each turn
-- Combat estimates include promotion CS bonuses, flanking (+2 per adjacent friendly to defender), support (+2 per defender's adjacent friendly), and forest/jungle defense (+3)
+- Read the game's optional combat preview separately from the outcome. A spent attack or a missing defender does not establish a kill. Match the target by owner and full ID. Do not repeat an uncertain attack.
+- Use the listed source for ranged strikes. `city_action(action="attack")` fires the city. `city_action(action="district_attack")` requires a `CITY DISTRICT` target with a unique source. Both take the city's full ID and the target coordinates.
 
 ## Unit Actions Reference
+
+Read the current in-place options in `get_units`. Embarked units can have different choices. Fortify, alert, sleep, heal and single-turn skip are separate orders. An unavailable action does not authorize a substitute. A GameCore correction means UI-dependent hints have been withheld until they match.
 
 | Action | Effect | Notes |
 |--------|--------|-------|
 | `move` | Move to tile | target_x, target_y required |
-| `attack` | Attack enemy | Shows damage estimate; melee/ranged auto-detected |
+| `attack` | Attack enemy | Native target checks and optional combat preview |
 | `fortify` | +4 defense, heals | Military only |
 | `heal` | Fortify until full HP | Auto-wakes at full HP |
 | `alert` | Sleep, wake on enemy | Sentry use |
 | `sleep` | Sleep indefinitely | Manual wake required |
-| `skip` | End unit's turn | Always works |
+| `skip` | Wait this turn only | Check the unit and turn first |
 | `automate` | Auto-explore | Scouts only |
 | `delete` | Disband unit | Removes maintenance |
 | `found_city` | Settle | Settlers only |
@@ -207,6 +210,8 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
+If the player explicitly requests report-only handling of unexpected failures, stop on the first one. Report the last known turn, tool, arguments, exact return and any already available screen information. Wait for clearance. Do not attempt another action, repeat the call, load a save, restart or switch to desktop controls to investigate. The normal recovery advice below applies only where the player permits it.
+
 Continue playing in the same chat after a recoverable interruption. Issue one game-changing action at a time. Use full unit and city IDs. An `ORDER_IN_PROGRESS` response means the new order was refused immediately. After an action ending in `_UNCONFIRMED`, follow the indicated readback. Recheck the board before choosing a new order. Never resend a purchase, diplomatic response, attack or unit activation as a connectivity test.
 
 **Recovery sequence.** If the game is still processing or a popup or UI mismatch persists, call `recover_turn()` once after checking status. It can verify and close informational reports, a final farewell or an idle leader overview. It never issues a new end-turn request, skips units, answers a choice or reloads a save. Resolve a returned decision with its named tools. On `TURN_ADVANCED`, call `end_turn()` **without arguments** to collect the previous report. A pending request survives a bound MCP process restart. Resume in this game's original chat. On `WAITING_FOR_USER`, stop immediately and follow the specific manual prompt.
@@ -234,10 +239,12 @@ If `TURN_PROCESSING` reports `UNKNOWN`, check the overview and `recover_turn()` 
 - **Envoys**: tokens available — `get_city_states` → `send_envoy`
 - **Dedication**: new era — `get_dedications` → `choose_dedication`
 - **City Capture**: conquered or disloyal city — `city_action(city_id, "keep"/"raze"/"liberate_founder"/"liberate_previous")`
-- Read `now_at` and `moves_left` after moving. `ARRIVED` confirms the destination. On `PARTIAL_MOVE`, `NO_DISPLACEMENT` or `MOVE_UNCONFIRMED`, refresh `get_units` before choosing another move.
+- Match each route preview to the unit and target. `NO_STEP_THIS_TURN` means this route has no current step. `ROUTE_QUEUED` confirms the game's destination, so preserve the order. Read `now_at` and `moves_left` after moving. `ARRIVED` confirms arrival. Never resend or redirect an unconfirmed move.
 - Act on `CITY_DECISION` using the exact `city_id` in the report. Verify the city again if it changes. For `UNIT_PROMOTION`, review the native choices in `get_unit_promotions`, including free promotions.
 
 ## Diplomacy
+
+`DIPLOMACY_REVIEW` includes the current decision and confirms the interrupted order was withheld. `DIPLOMACY_WAIT` alone offers no reply. If `get_pending_diplomacy` explicitly identifies `DIPLOMACY_SPEECH`, one `recover_turn` may transition the voiceover. `SPEECH_END_REQUESTED` requires a fresh view of the choices. Never infer a farewell from a war, silence or a delay.
 
 Before replying to a trade, review `get_pending_trades`. An offer is bound to its turn, leader, session and terms. On `OFFER_CHANGED` or `CHOICES_CHANGED`, review the new terms or dialogue before replying. `PENDING` after a delegation, friendship, war declaration, alliance or peace offer calls for checking `get_diplomacy`, `get_pending_diplomacy` and `get_pending_trades`. Never resend a pending proposal.
 

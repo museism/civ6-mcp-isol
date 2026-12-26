@@ -6,12 +6,16 @@ import re
 from dataclasses import dataclass
 
 from civ_mcp import lua as lq
+from civ_mcp.binding import BindingError
 from civ_mcp.connection import GameConnection, LuaError
+from civ_mcp.lua.movement import QUEUED_DESTINATION
 
 # Combat can finish in GameCore while the animation still exposes the previous
 # position, health, moves and attack targets through InGame. Never carry an
 # observation between requests, games, players or turns.
-_ROSTER = """
+_ROSTER = (
+    QUEUED_DESTINATION
+    + """
 local turn,me=Game.GetCurrentGameTurn(),Game.GetLocalPlayer()
 local count=0
 if turn=={turn} and me=={player} then
@@ -22,6 +26,8 @@ if turn=={turn} and me=={player} then
             pcall(function() attacks=unit:GetAttacksRemaining() or -1 end)
             print(table.concat({"CORE_UNIT",unit:GetID(),x,y,unit:GetMaxDamage()-unit:GetDamage(),
                 unit:GetMovesRemaining(),attacks},"|"))
+            local ok,goal=pcall(queuedGoal,unit)
+            if ok and goal then print("CORE_QUEUE|"..unit:GetID().."|"..goal) end
             count=count+1
         end
     end
@@ -31,6 +37,7 @@ if turn==Game.GetCurrentGameTurn() and me==Game.GetLocalPlayer() then
 end
 print("{end}")
 """.replace("{end}", lq.SENTINEL)
+)
 
 
 @dataclass(frozen=True)
@@ -76,6 +83,102 @@ def _parse_roster(rows: list[str], turn: int, player: int) -> dict[int, _Physica
     return result
 
 
+# The movement queue belongs to the unit, not to the list of attackable
+# tiles. Query it independently. Never interpret a missing API as an empty queue.
+_ROUTE_CHECK = (
+    QUEUED_DESTINATION
+    + """
+local me,turn=Game.GetLocalPlayer(),Game.GetCurrentGameTurn()
+if turn=={turn} and me=={player} then
+    local wanted={wanted}
+    for _,u in Players[me]:GetUnits():Members() do
+        local uid=u:GetID()
+        if wanted[uid] then
+            local ok,goal=pcall(queuedGoal,u)
+            if ok and goal then
+                print(table.concat({"UI_QUEUE",uid,u:GetX(),u:GetY(),
+                    u:GetMaxDamage()-u:GetDamage(),u:GetMovesRemaining(),goal},"|"))
+            end
+        end
+    end
+end
+if Game.GetCurrentGameTurn()==turn and Game.GetLocalPlayer()==me then
+    print("QUEUE_FRAME|"..turn.."|"..me)
+end
+print("{end}")
+""".replace("{end}", lq.SENTINEL)
+)
+
+
+def _queue_rows(
+    rows: list[str], current: dict[int, _Physical], *, ui: bool
+) -> dict[int, str]:
+    result = {}
+    seen = set()
+    prefix = "UI_QUEUE|" if ui else "CORE_QUEUE|"
+    for row in rows:
+        if not row.startswith(prefix):
+            continue
+        fields = row.split("|")
+        if len(fields) < 2 or not fields[1].isdigit():
+            continue
+        uid = int(fields[1])
+        if uid in seen:
+            result.pop(uid, None)
+            continue
+        seen.add(uid)
+        if uid not in current or len(fields) != (7 if ui else 3):
+            continue
+        if ui:
+            state = current[uid]
+            try:
+                if (
+                    int(fields[2]),
+                    int(fields[3]),
+                    int(fields[4]),
+                    float(fields[5]),
+                ) != (state.x, state.y, state.hp, state.moves):
+                    continue
+            except ValueError:
+                continue
+        if re.fullmatch(r"NONE|\d+,\d+", fields[-1]):
+            result[uid] = fields[-1]
+    return result
+
+
+async def _verify_queues(
+    conn: GameConnection,
+    turn: int,
+    player: int,
+    current: dict[int, _Physical],
+    wanted: list[lq.UnitInfo],
+) -> None:
+    # One compact, read-only observation for the entire mismatched subset.
+    ids = ",".join(f"[{unit.unit_id}]=true" for unit in wanted)
+    query = (
+        _ROUTE_CHECK.replace("{turn}", str(turn))
+        .replace("{player}", str(player))
+        .replace("{wanted}", "{" + ids + "}")
+    )
+    try:
+        rows = await conn.execute_write(query)
+    except BindingError:
+        raise
+    except (LuaError, OSError, EOFError):
+        return
+    stamps = [row for row in rows if row.startswith("QUEUE_FRAME|")]
+    if not stamps or any(row.startswith("ERR:") for row in rows):
+        return
+    if stamps != [f"QUEUE_FRAME|{turn}|{player}"]:
+        raise LuaError("TURN_CHANGED | Queue frame changed. Check get_game_overview.")
+    routes = _queue_rows(rows, current, ui=True)
+    for unit in wanted:
+        if unit.unit_id in routes:
+            unit.route_verified = True
+            goal = routes[unit.unit_id]
+            unit.queued_destination = goal if goal != "NONE" else None
+
+
 async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
     rows = await conn.execute_write(lq.build_units_query())
     units = lq.parse_units_response(rows)
@@ -91,15 +194,23 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         raise LuaError("UNIT_FRAME_UNCONFIRMED | Invalid InGame frame.")
     turn, player = map(int, stamp.groups())
     query = _ROSTER.replace("{turn}", str(turn)).replace("{player}", str(player))
-    current = _parse_roster(await conn.execute_read(query), turn, player)
+    core = await conn.execute_read(query)
+    current = _parse_roster(core, turn, player)
+    core_routes = _queue_rows(core, current, ui=False)
+    waiting = []
     # A unit missing from a complete simulation roster may have been consumed.
     # Never match by display index, name or tile.
     visible = [u for u in units if u.unit_id in current]
     changed = len(visible) != len(units) or len(visible) != len(current)
     for unit in visible:
         state = current[unit.unit_id]
-        if state.attacks == 0:
+        goal = core_routes.get(unit.unit_id)
+        if goal is not None:
+            unit.queued_destination = goal if goal != "NONE" else None
+            unit.route_verified = True
+        if state.attacks == 0 or unit.queued_destination:
             unit.targets.clear()
+            unit.attack_mode = ""
         if (unit.x, unit.y, unit.health, unit.moves_remaining) == (
             state.x,
             state.y,
@@ -113,7 +224,11 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         unit.from_simulation = True
         # These UI-only hints were computed at a different position or time.
         unit.ready_to_move = None
-        unit.queued_destination = None
+        if goal is None:
+            if unit.route_verified:
+                waiting.append(unit)
+            unit.route_verified = False
+            unit.queued_destination = None
         unit.stationary_actions = None
         unit.embarked = False
         unit.can_excavate = False
@@ -122,8 +237,11 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         unit.can_upgrade = unit.needs_promotion = False
         unit.valid_improvements.clear()
         unit.nearby_goody_huts.clear()
+    if waiting:
+        await _verify_queues(conn, turn, player, current, waiting)
     if changed:
         # Other units could still see the very same stale defender.
         for unit in visible:
             unit.targets.clear()
+            unit.attack_mode = ""
     return visible

@@ -500,3 +500,35 @@ def test_t201_ui_precombat_frame_and_independent_core(game, change, expected):
     assert expected in report and "killed" not in report.lower()
     for method in [game.conn.execute_read, game.conn.execute_write]:
         assert all("RequestOperation" not in c.args[0] for c in method.await_args_list)
+
+
+@pytest.mark.parametrize(
+    "pos,stamp,marker",
+    [
+        ("76|42|100|2|0", "227|0", "SHOOTER_STATIONARY"),
+        ("75|42|100|2|1", "227|0", "UNEXPECTED_DISPLACEMENT"),
+        ("74|43|89|0|0", "227|0", "UNEXPECTED_DISPLACEMENT"),
+        ("75|42|100|2|1", "228|0", "SHOOTER_POSITION_UNCONFIRMED"),
+        ("75|42|100|2|1", "227|1", "SHOOTER_POSITION_UNCONFIRMED"),
+    ],
+)
+def test_ranged_attack_checks_position_even_when_hp_changed(game, pos, stamp, marker):
+    order = "RANGE_ATTACK|target:UNIT_KNIGHT at (74,43)|pre_hp:79/100|your pre_hp:100|source:76,42,100,3|attacker:227,0,4980748,1|defender:7,3801089"
+    game.conn.execute_write.return_value = [
+        "UNIT|UNIT_KNIGHT|47/100|owner:7|id:3801089",
+        "ATTACKS_LEFT|227|0|4980748|0",
+    ]
+    game.conn.execute_read.return_value = [
+        f"CORE_ATTACKER|227|0|4980748|{pos}",
+        f"COMBAT_FRAME|{stamp}",
+    ]
+    result = asyncio.run(check_attack(game.conn, order, 74, 43))
+    assert marker in result and "damage dealt:32" in result
+    if marker == "UNEXPECTED_DISPLACEMENT":
+        assert result.startswith(marker) and "Do not retry" in result
+    else:
+        assert "UNEXPECTED_DISPLACEMENT" not in result
+    game.conn.execute_read.assert_awaited_once()
+    game.conn.execute_write.assert_awaited_once()
+    for conn in (game.conn.execute_read, game.conn.execute_write):
+        assert "RequestOperation" not in conn.await_args.args[0]

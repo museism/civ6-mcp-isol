@@ -115,7 +115,8 @@ for i, u in Players[id]:GetUnits():Members() do
         -- Preview the same operation and primary defender the order will use.
         local targets = ""
         local attackModeName = ""
-        if vis and u:GetMovesRemaining()>0 and entry and (cs>0 or rs>0 or
+        local goal=queuedGoal(u)
+        if (not goal or goal=="NONE") and vis and u:GetMovesRemaining()>0 and entry and (cs>0 or rs>0 or
             (entry.Bombard or 0)>0 or (entry.BombardCombat or 0)>0) then
             local rng=math.max(1,entry.Range or 1)
             local seen,tgtList={},{}
@@ -234,7 +235,7 @@ for i, u in Players[id]:GetUnits():Members() do
                 if op and UnitManager.CanStartOperation(u,op.Hash,nil,false,false)==true then excavate="EXCAVATE" end
             end)
         end
-        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (queuedGoal(u) or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate .. "|" .. stance(u) .. "|" .. fortificationTurns(u) .. "|" .. attackModeName)
+        print(uid .. "|" .. (uid % 65536) .. "|" .. nm .. "|" .. ut .. "|" .. x .. "," .. y .. "|" .. u:GetMovesRemaining() .. "/" .. u:GetMaxMoves() .. "|" .. (u:GetMaxDamage() - u:GetDamage()) .. "/" .. u:GetMaxDamage() .. "|" .. cs .. "|" .. rs .. "|" .. charges .. "|" .. targets .. "|" .. promo .. "|" .. canUp .. "|" .. upName .. "|" .. upCost .. "|" .. validImps .. "|" .. relName .. "|" .. nearbyVillages(x, y) .. "|" .. ready .. "|" .. (goal or "") .. "|" .. inPlace(u) .. "|" .. embarkState(u) .. "|" .. excavate .. "|" .. stance(u) .. "|" .. fortificationTurns(u) .. "|" .. attackModeName)
     end
 end
 if Game.GetCurrentGameTurn then
@@ -978,6 +979,8 @@ def parse_units_response(lines: list[str]) -> list[UnitInfo]:
                 and parts[23]
                 in {"AWAKE", "SLEEP", "HOLD", "HEAL", "ALERT", "SENTRY", "FORTIFIED"}
                 else "",
+                route_verified=len(parts) > 19
+                and bool(re.fullmatch(r"NONE|\d+,\d+", parts[19])),
                 queued_destination=parts[19]
                 if len(parts) > 19 and re.fullmatch(r"\d+,\d+", parts[19])
                 else None,

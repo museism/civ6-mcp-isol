@@ -334,6 +334,14 @@ def narrate_units(
             status += f" [可原地执行 {options}]" if zh else f" [in place: {options}]"
         if u.queued_destination:
             status += f" [ROUTE_QUEUED → ({u.queued_destination})]"
+        elif u.from_simulation and u.route_verified:
+            status += " [队列已核实为空]" if zh else " [queue verified empty]"
+        elif u.from_simulation:
+            status += (
+                " [QUEUE_UNKNOWN 队列未确认，勿覆盖]"
+                if zh
+                else " [QUEUE_UNKNOWN, preserve existing orders]"
+            )
         if u.from_simulation:
             status += (
                 " [已按模拟层更新，界面仍在同步]"

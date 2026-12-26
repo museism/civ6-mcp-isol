@@ -105,3 +105,81 @@ def test_roster_does_not_swallow_binding_failure():
     conn.execute_read.side_effect = BindingError("bound elsewhere")
     with pytest.raises(BindingError):
         asyncio.run(GameState(conn).get_units())
+
+
+@pytest.mark.parametrize(
+    "goal,expected",
+    [
+        ("74,43", "ROUTE_QUEUED → (74,43)"),
+        ("NONE", "队列已核实为空"),
+        ("", "QUEUE_UNKNOWN"),
+        ("?", "QUEUE_UNKNOWN"),
+    ],
+)
+def test_turn_227_queue_does_not_depend_on_the_old_ui_position(goal, expected):
+    conn = AsyncMock()
+    stale = "4980748|12|弩手|UNIT_CROSSBOWMAN|76,42|3/3|100/100|30|40|0|UNIT_KNIGHT@74,43(79hp)|0|0||0||||false|11,12"
+    conn.execute_write.return_value = [stale, "UI_ROSTER|227|0"]
+    conn.execute_read.return_value = [
+        "CORE_UNIT|4980748|75|42|100|2|1",
+        f"CORE_QUEUE|4980748|{goal}",
+        "CORE_ROSTER|227|0|1",
+    ]
+    units = asyncio.run(GameState(conn).get_units())
+    msg = narrate_units(units, zh=True)
+    assert "(75,42)" in msg and "moves 2/3" in msg and expected in msg
+    assert "11,12" not in msg and "74,43(79hp)" not in msg
+    assert "CAN ATTACK" not in msg
+    assert not any(
+        "RequestOperation" in c.args[0] for c in conn.execute_write.await_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "update,expected",
+    [
+        ("", "ROUTE_QUEUED"),
+        ("goal=nil", "队列已核实为空"),
+        ("x=76", "QUEUE_UNKNOWN"),
+        ("uid=12", "QUEUE_UNKNOWN"),
+        ("UnitManager.GetQueuedDestination=nil", "QUEUE_UNKNOWN"),
+        ("hp=59", "QUEUE_UNKNOWN"),
+    ],
+)
+def test_ui_queue_requires_a_matching_second_frame(update, expected):
+    vm = lua51.LuaRuntime()
+    vm.execute("""
+        goal,x,uid,hp=9,75,4980748,100
+        Game={GetCurrentGameTurn=function()return 227 end,GetLocalPlayer=function()return 0 end}
+        local u={GetID=function()return uid end,GetX=function()return x end,
+            GetY=function()return 42 end,GetMaxDamage=function()return 100 end,
+            GetDamage=function()return 100-hp end,GetMovesRemaining=function()return 2 end}
+        Players={[0]={GetUnits=function()return {Members=function()return ipairs({u})end}end}}
+        UnitManager={GetQueuedDestination=function()return goal end}
+        Map={GetPlotByIndex=function(i)return {GetX=function()return 74 end,GetY=function()return 43 end}end}
+    """)
+    vm.execute(update)
+    stale = "4980748|12|弩手|UNIT_CROSSBOWMAN|76,42|3/3|100/100|30|40|0||0|0||0||||false|NONE"
+
+    def ui(script):
+        if "UI_ROSTER" in script:
+            return [stale, "UI_ROSTER|227|0"]
+        rows = []
+        vm.globals().print = rows.append
+        vm.execute(script)
+        assert rows.pop() == lq.SENTINEL
+        return rows
+
+    conn = AsyncMock()
+    conn.execute_write.side_effect = ui
+    conn.execute_read.return_value = [
+        "CORE_UNIT|4980748|75|42|100|2|1",
+        "CORE_ROSTER|227|0|1",
+    ]
+    units = asyncio.run(GameState(conn).get_units())
+    msg = narrate_units(units, zh=True)
+    assert expected in msg
+    assert conn.execute_write.await_count == 2
+    assert not any(
+        "RequestOperation" in c.args[0] for c in conn.execute_write.await_args_list
+    )

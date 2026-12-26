@@ -356,3 +356,18 @@ def test_melee_target_list_cannot_authorize_a_distant_move(battlefield):
     vm.execute("Map.GetPlotDistance=function()return 2 end")
     assert run(lq.build_attack_unit(2490384, 118, 53))[0].startswith("ERR:OUT_OF_RANGE")
     assert vm.globals().orders == 0
+
+
+def test_existing_move_queue_cannot_be_overwritten_by_attack(battlefield):
+    vm, run = battlefield
+    vm.execute("""
+        ranged=true
+        GameInfo.Units[1].RangedCombat=35
+        UnitManager.GetQueuedDestination=function()return 22 end
+        Map.GetPlotByIndex=function(i)return {GetX=function()return 101 end,GetY=function()return 17 end}end
+    """)
+    units = lq.parse_units_response(run(lq.build_units_query()))
+    assert units[0].queued_destination == "101,17" and not units[0].targets
+    result = run(lq.build_attack_unit(2490384, 118, 53))
+    assert result[0].startswith("ERR:ROUTE_QUEUED|")
+    assert "101,17" in result[0] and vm.globals().orders == 0

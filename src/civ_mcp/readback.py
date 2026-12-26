@@ -212,10 +212,15 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
     # Consult the simulation in that case, without issuing another action.
     effect = None
     cleared = False
+    stationary = origin is not None and order.startswith("RANGE_ATTACK|")
+    observed = None
+    # Damage and position are independent. Never allow a matching damage
+    # observation to obscure an unintended change in the shooter's tile.
     if (
         frame
-        and (post_hp is None or post_hp == pre_hp)
-        and not spent(lines)
+        and (
+            stationary or ((post_hp is None or post_hp == pre_hp) and not spent(lines))
+        )
         and "COMBAT_CHANGED" not in lines
         and not any(row.startswith("ERR:") for row in lines)
     ):
@@ -224,6 +229,8 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         def waiting(rows: list[str]) -> bool:
             return (
                 frame.valid(rows)
+                and post_hp in (None, pre_hp)
+                and not spent(lines)
                 and not (origin and origin.effect(rows, x, y))
                 and _defender_hp(rows, owner, unit_id, max_hp) in (None, pre_hp)
             )
@@ -232,8 +239,11 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
             lambda: conn.execute_read(probe), waiting, delays=(0.35, 0.75)
         )
         if frame.valid(core):
-            effect = origin.effect(core, x, y) if origin else None
-            post_hp = _defender_hp(core, owner, unit_id, max_hp)
+            if origin:
+                effect = origin.effect(core, x, y)
+                observed = origin.observation(core)
+            if post_hp in (None, pre_hp):
+                post_hp = _defender_hp(core, owner, unit_id, max_hp)
             cleared = (
                 "EMPTY" in lines
                 and "UNSEEN" not in lines
@@ -284,6 +294,20 @@ async def check_attack(conn: GameConnection, order: str, x: int, y: int) -> str:
         if city:
             summary += f"|city walls:{city[1]}, garrison:{city[2]}"
             break
+    if stationary and origin:
+        if observed is None:
+            summary += "|SHOOTER_POSITION_UNCONFIRMED"
+        elif observed[:2] != (origin.x, origin.y):
+            return (
+                f"UNEXPECTED_DISPLACEMENT | turn={origin.turn} unit_id={origin.uid} "
+                f"requested=RANGE_ATTACK from=({origin.x},{origin.y}) "
+                f"now_at=({observed[0]},{observed[1]}) moves_left={observed[3]}. "
+                "Stop and report this order. Do not retry, redirect, or move another unit to compensate.\n"
+                + order
+                + summary
+            )
+        else:
+            summary += f"|SHOOTER_STATIONARY|now_at:{observed[0]},{observed[1]}"
     return order + summary
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from civ_mcp.lua._helpers import SENTINEL, _bail, _bail_lua, _lua_get_unit, lua_int
 from civ_mcp.lua.combat_events import WATCH_COMBAT
+from civ_mcp.lua.movement import QUEUED_DESTINATION
 
 # SelectedUnit uses GetReachableTargets for melee indicators. UnitPanel
 # simulates combat against a specific target to preview actual modifiers.
@@ -128,9 +129,14 @@ def _prepare(unit_index: int, target_x: int, target_y: int) -> str:
     x, y = lua_int(target_x), lua_int(target_y)
     return (
         ATTACK_TARGETS
+        + QUEUED_DESTINATION
         + _PREVIEW
         + f"""
 {_lua_get_unit(unit_index)}
+local goal=queuedGoal(unit)
+if goal and goal~="NONE" then
+    {_bail_lua('"ERR:ROUTE_QUEUED|Preserved route to "..goal..". No attack or move sent."')}
+end
 local tile=Map.GetPlot({x},{y})
 local vis=PlayersVisibility and PlayersVisibility[me]
 if not tile or not vis or vis:IsVisible(tile:GetIndex())~=true then

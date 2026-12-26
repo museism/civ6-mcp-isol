@@ -289,6 +289,7 @@ async def unit_action(
                 "Error:",
                 "_UNCONFIRMED",
                 "NO_DISPLACEMENT",
+                "UNEXPECTED_DISPLACEMENT",
                 "ROUTE_QUEUED",
                 "NO_STEP_THIS_TURN",
                 "ORDER_PAUSED",

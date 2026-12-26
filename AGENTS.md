@@ -212,6 +212,8 @@ Military Engineers (requires Encampment + Armory): `build_route` builds a railro
 
 ## End Turn Blockers
 
+Keep each order tied to its original intention. A blocked shot must never become a move or a melee attack. A confirmed movement queue is preserved. Treat `QUEUE_UNKNOWN` as unresolved. For a ranged shot, `SHOOTER_STATIONARY` confirms the firing tile. `SHOOTER_POSITION_UNCONFIRMED` leaves it unknown. `UNEXPECTED_DISPLACEMENT` reports a conflicting tile even when the defender lost health. Never redirect another unit or spend resources to compensate for an unexpected tool effect without the player's authorization.
+
 If the player explicitly requests report-only handling of unexpected failures, stop on the first one. Report the last known turn, tool, arguments, exact return and any already available screen information. Wait for clearance. Do not attempt another action, repeat the call, load a save, restart or switch to desktop controls to investigate. The normal recovery advice below applies only where the player permits it.
 
 Continue playing in the same chat after a recoverable interruption. Issue one game-changing action at a time. Use full unit and city IDs. An `ORDER_IN_PROGRESS` response means the new order was refused immediately. After an action ending in `_UNCONFIRMED`, follow the indicated readback. Recheck the board before choosing a new order. Never resend a purchase, diplomatic response, attack or unit activation as a connectivity test.

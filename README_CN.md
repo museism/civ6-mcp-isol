@@ -200,6 +200,8 @@ Windows 绑定模式下，地图暂时不可读时，MCP 可以通过 `Lua.log` 
 
 **指令回执。** 寻路结果会列出单位 ID 和目标坐标，步数从离开起点算起。`NO_STEP_THIS_TURN` 表示这条路线的第一步要等后续回合。`ROUTE_QUEUED` 表示游戏已有该目的地的移动指令，请保留队列。移动后查看 `now_at` 和 `moves_left`。遇到 `NO_DISPLACEMENT` 或结果未确认时，不要为测试连接而重发命令。
 
+**保留战术意图。** 远程武器只能发出远程攻击，射击不可用时不会改成移动。MCP 会分别检查射手的位置和目标的血量。`UNEXPECTED_DISPLACEMENT` 表示需要停手，上报原计划与实际位置。`QUEUE_UNKNOWN` 表示还无法核实已有路线，应保留原计划。
+
 **战斗核验。** 动画播放时，`get_units` 会向模拟层核对位置、血量和移动力，并隐藏过期的攻击提示。预览只估算伤害。实际血量变化按同一防守单位的前后读数计算，所属玩家和完整 ID 可区分同格单位。`get_cities` 会区分城市射击和区域射击，分别使用 `city_action` 的 `attack` 和 `district_attack`。指定来源无法开火时，不会替换成另一来源。
 
 **领袖画面。** `DIPLOMACY_REVIEW` 表示原命令尚未提交，请先查看当前领袖或交易内容。`get_pending_diplomacy` 明确显示 `DIPLOMACY_SPEECH` 时，可用一次 `recover_turn` 让已核实的领袖台词过渡到选择页，读到新选项后再回答。不能仅凭会话没有文字或面板隐藏就关掉会话。

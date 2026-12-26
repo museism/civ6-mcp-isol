@@ -200,6 +200,8 @@ Before `respond_to_trade`, review the exact terms in `get_pending_trades`. The r
 
 **Orders and receipts.** A route preview identifies its unit and destination. Count the steps after the starting tile. `NO_STEP_THIS_TURN` means the first step belongs to a later turn. `ROUTE_QUEUED` means the game already holds that destination. Leave it alone. After a move, read `now_at` and `moves_left`. For `NO_DISPLACEMENT` or an unconfirmed action, never repeat the order to test the connection.
 
+**Preserving orders.** Ranged weapons can only issue a ranged attack. A blocked shot cannot turn into a movement command. The server checks the shooter's position separately from the target's health. `UNEXPECTED_DISPLACEMENT` means stop and report what changed. If the queue cannot be verified, `QUEUE_UNKNOWN` asks the agent to preserve the route.
+
 **Combat.** During an animation, `get_units` checks positions, HP and moves against GameCore. Stale attack hints are suppressed. A preview estimates damage. Only the observed health of the same defender establishes the HP change. The owner and full ID distinguish units on a shared tile. In `get_cities`, use `city_action` with `attack` for city fire and `district_attack` for a listed district shot. An unavailable source never triggers the other one.
 
 **Leader screens.** `DIPLOMACY_REVIEW` means the interrupted command was never submitted. Review the current leader or offer before choosing an action. When `get_pending_diplomacy` identifies `DIPLOMACY_SPEECH`, one `recover_turn` can advance a verified voiceover to the choices. Read the new choices before replying. A silent or hidden session alone gives no permission to close it.

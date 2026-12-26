@@ -107,7 +107,7 @@ class CombatOrigin(CombatFrame):
     end)
 """
 
-    def effect(self, lines: list[str], target_x: int, target_y: int) -> str | None:
+    def observation(self, lines: list[str]) -> tuple[int, int, int, int, int] | None:
         if not self.valid(lines):
             return None
         rows = [s for s in lines if s.startswith("CORE_ATTACKER|")]
@@ -122,6 +122,13 @@ class CombatOrigin(CombatFrame):
         turn, owner, uid, x, y, hp, moves, left = map(int, match.groups())
         if (turn, owner, uid) != (self.turn, self.player, self.uid):
             return None
+        return x, y, hp, moves, left
+
+    def effect(self, lines: list[str], target_x: int, target_y: int) -> str | None:
+        state = self.observation(lines)
+        if state is None:
+            return None
+        x, y, hp, moves, left = state
         pos = f"now_at:{x},{y}|HP:{hp}|moves_left:{moves}"
         if 0 <= left < self.attacks:
             return f"ATTACK_USED|{pos}|attacks:{self.attacks}->{left}"

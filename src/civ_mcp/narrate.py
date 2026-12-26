@@ -342,7 +342,7 @@ def narrate_units(
                 if zh
                 else " [QUEUE_UNKNOWN, preserve existing orders]"
             )
-        if u.from_simulation:
+        if u.from_simulation and not (u.route_verified and u.ready_to_move is not None):
             status += (
                 " [已按模拟层更新，界面仍在同步]"
                 if zh
@@ -368,7 +368,7 @@ def narrate_units(
         moves_disp = (
             f"{int(u.moves_remaining)}/{int(u.max_moves)}"
             if u.moves_remaining == int(u.moves_remaining)
-            else f"{u.moves_remaining:.1f}/{int(u.max_moves)}"
+            else f"{u.moves_remaining:g}/{u.max_moves:g}"
         )
         lines.append(
             f"  {u.name} ({u.unit_type}) at ({u.x},{u.y}) —{strength} "

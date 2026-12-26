@@ -183,3 +183,63 @@ def test_ui_queue_requires_a_matching_second_frame(update, expected):
     assert not any(
         "RequestOperation" in c.args[0] for c in conn.execute_write.await_args_list
     )
+
+
+@pytest.mark.parametrize(
+    "ui,core,confirm,ready,goal,expected",
+    [
+        (3.5, 3, 3.5, "true", None, "[READY]"),
+        (2.75, 3, 2.75, "true", None, "[READY]"),
+        (0.5, 0, 0.5, "true", None, "[READY]"),
+        (3.5, 3, 3.5, "false", None, "[not ready]"),
+        (3.5, 3, 3.5, "true", 11, "ROUTE_QUEUED"),
+        (3.5, 3, 3.25, "true", None, "QUEUE_UNKNOWN"),
+        (3.5, 1, 3.5, "true", None, "QUEUE_UNKNOWN"),
+        (4, 3, 4, "true", None, "QUEUE_UNKNOWN"),
+        (4, 3, 3, "true", None, "[READY]"),
+    ],
+)
+def test_t238_road_moves_keep_native_ready_state(
+    ui, core, confirm, ready, goal, expected
+):
+    vm = lua51.LuaRuntime()
+    vm.globals().remaining = confirm
+    vm.globals().goal = goal
+    vm.execute("""
+        Game={GetCurrentGameTurn=function()return 238 end,GetLocalPlayer=function()return 0 end}
+        local u={GetID=function()return 6553603 end,GetX=function()return 102 end,
+            GetY=function()return 44 end,GetMaxDamage=function()return 100 end,
+            IsReadyToMove=function()return ready end,
+            GetDamage=function()return 0 end,GetMovesRemaining=function()return remaining end}
+        Players={[0]={GetUnits=function()return {Members=function()return ipairs({u})end}end}}
+        UnitManager={GetQueuedDestination=function()return goal end}
+        Map={GetPlotByIndex=function()return {GetX=function()return 104 end,GetY=function()return 44 end}end}
+    """)
+    vm.execute("ready=" + ready)
+
+    def execute(script):
+        if "UI_ROSTER" in script:
+            return [
+                f"6553603|3|使徒|UNIT_APOSTLE|102,44|{ui}/4|100/100|0|0|7||0|0||0||RELIGION_ZOROASTRIANISM||{ready}|NONE",
+                "UI_ROSTER|238|0",
+            ]
+        rows = []
+        vm.globals().print = rows.append
+        vm.execute(script)
+        assert rows.pop() == lq.SENTINEL
+        return rows
+
+    conn = AsyncMock()
+    conn.execute_write.side_effect = execute
+    conn.execute_read.return_value = [
+        f"CORE_UNIT|6553603|102|44|100|{core}|1",
+        "CORE_ROSTER|238|0|1",
+    ]
+    units = asyncio.run(GameState(conn).get_units())
+    msg = narrate_units(units, zh=True)
+    assert expected in msg, msg
+    if expected == "[READY]":
+        assert "队列已核实为空" in msg and "同步" not in msg
+        assert f"moves {confirm}/4" in msg
+    else:
+        assert "[READY]" not in msg

@@ -89,11 +89,19 @@ async def inspect_turn(gs: GameState) -> TurnReading:
     if ui == core and status == "UNITS":
         candidates = [line for line in lines if line.startswith("READY_UNIT|")]
         if len(candidates) == 1 and re.fullmatch(
-            r"READY_UNIT(?:\|[0-9]{1,10}){5}", candidates[0]
+            r"READY_UNIT(?:\|[0-9]{1,10}){5}(?:\.[0-9]{1,16})?", candidates[0]
         ):
             _, turn, uid, x, y, moves = candidates[0].split("|")
-            if int(turn) == core and int(moves) > 0:
+            if int(turn) == core and float(moves) > 0:
                 details += f", ready_unit_id={uid} ({x},{y}) moves={moves}"
+                queues = [line for line in lines if line.startswith("READY_QUEUE|")]
+                if len(queues) == 1:
+                    prefix = f"READY_QUEUE|{turn}|{uid}|"
+                    goal = queues[0].removeprefix(prefix)
+                    if goal == "NONE":
+                        details += ", ready_unit_queue=NONE"
+                    elif re.fullmatch(r"[0-9]{1,6},[0-9]{1,6}", goal):
+                        details += f", ready_unit_queue=ROUTE_QUEUED({goal})"
     blocker = None
     if (
         core is not None

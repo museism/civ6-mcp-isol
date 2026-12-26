@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from civ_mcp.lua._helpers import SENTINEL
+from civ_mcp.lua.movement import QUEUED_DESTINATION
 from civ_mcp.lua.notifications import BLOCKING_TOOL_MAP, NATIVE_BLOCKER, UNIT_BLOCKERS
 from civ_mcp.lua.popup import NOTICE_POPUPS, PROTECTED_POPUPS, TURN_POPUP_PROBE
 from civ_mcp.lua.turn_diplomacy import CHECK_UNIT_ORDERS
@@ -56,6 +57,7 @@ def build_turn_status_query() -> str:
     """Inspect the native ActionPanel state without making a request or subscribing."""
     return (
         TURN_POPUP_PROBE
+        + QUEUED_DESTINATION
         + CHECK_UNIT_ORDERS
         + NATIVE_BLOCKER
         + """
@@ -107,8 +109,10 @@ local function snapshot()
         if ok and ready == true then
             blocker = "UNITS"
             pcall(function()
-                print(table.concat({"READY_UNIT", turn, unit:GetID(), unit:GetX(),
-                    unit:GetY(), unit:GetMovesRemaining()}, "|"))
+                local uid,x,y,moves=unit:GetID(),unit:GetX(),unit:GetY(),unit:GetMovesRemaining()
+                print(table.concat({"READY_UNIT",turn,uid,x,y,moves},"|"))
+                local goal=queuedGoal(unit)
+                if goal then print(table.concat({"READY_QUEUE",turn,uid,goal},"|")) end
             end)
         end
     end

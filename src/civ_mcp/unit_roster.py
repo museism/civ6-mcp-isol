@@ -91,13 +91,21 @@ _ROUTE_CHECK = (
 local me,turn=Game.GetLocalPlayer(),Game.GetCurrentGameTurn()
 if turn=={turn} and me=={player} then
     local wanted={wanted}
-    for _,u in Players[me]:GetUnits():Members() do
+    local units=Players[me]:GetUnits()
+    local first=nil
+    pcall(function() first=units:GetFirstReadyUnit():GetID() end)
+    for _,u in units:Members() do
         local uid=u:GetID()
         if wanted[uid] then
             local ok,goal=pcall(queuedGoal,u)
             if ok and goal then
+                local ready=first==uid and "true" or "?"
+                pcall(function()
+                    local value=u:IsReadyToMove()
+                    if type(value)=="boolean" then ready=tostring(value) end
+                end)
                 print(table.concat({"UI_QUEUE",uid,u:GetX(),u:GetY(),
-                    u:GetMaxDamage()-u:GetDamage(),u:GetMovesRemaining(),goal},"|"))
+                    u:GetMaxDamage()-u:GetDamage(),u:GetMovesRemaining(),goal,ready},"|"))
             end
         end
     end
@@ -110,40 +118,64 @@ print("{end}")
 )
 
 
-def _queue_rows(
-    rows: list[str], current: dict[int, _Physical], *, ui: bool
-) -> dict[int, str]:
+def _core_queues(rows: list[str], current: dict[int, _Physical]) -> dict[int, str]:
     result = {}
     seen = set()
-    prefix = "UI_QUEUE|" if ui else "CORE_QUEUE|"
     for row in rows:
-        if not row.startswith(prefix):
+        if not row.startswith("CORE_QUEUE|"):
             continue
         fields = row.split("|")
-        if len(fields) < 2 or not fields[1].isdigit():
+        if not fields[1].isdigit():
             continue
         uid = int(fields[1])
         if uid in seen:
             result.pop(uid, None)
             continue
         seen.add(uid)
-        if uid not in current or len(fields) != (7 if ui else 3):
-            continue
-        if ui:
-            state = current[uid]
-            try:
-                if (
-                    int(fields[2]),
-                    int(fields[3]),
-                    int(fields[4]),
-                    float(fields[5]),
-                ) != (state.x, state.y, state.hp, state.moves):
-                    continue
-            except ValueError:
-                continue
-        if re.fullmatch(r"NONE|\d+,\d+", fields[-1]):
+        if (
+            uid in current
+            and len(fields) == 3
+            and re.fullmatch(r"NONE|\d+,\d+", fields[-1])
+        ):
             result[uid] = fields[-1]
     return result
+
+
+def _reconcile_unit(
+    unit: lq.UnitInfo, state: _Physical, fields: list[str], prior: float | None
+) -> None:
+    if len(fields) != 8 or fields[7] not in ("true", "false", "?"):
+        return
+    try:
+        tile = (int(fields[2]), int(fields[3]), int(fields[4]))
+        moves = float(fields[5])
+    except ValueError:
+        return
+    if tile != (state.x, state.y, state.hp):
+        return
+    # Road movement can be fractional in InGame while the simulation
+    # reports whole points. Require two stable UI observations at this
+    # same tile and HP. Never turn a disagreement into a new order.
+    if moves != state.moves and not (
+        prior == moves
+        and moves > 0
+        and not moves.is_integer()
+        and state.moves.is_integer()
+        and abs(moves - state.moves) < 1
+        and fields[7] != "?"
+    ):
+        return
+    goal = fields[6]
+    if not re.fullmatch(r"NONE|\d+,\d+", goal):
+        return
+    dest = None if goal == "NONE" else goal
+    if unit.route_verified and dest != unit.queued_destination:
+        return
+    unit.route_verified = True
+    unit.queued_destination = dest
+    if fields[7] != "?":
+        unit.ready_to_move = fields[7] == "true" and dest is None and moves > 0
+        unit.moves_remaining = moves
 
 
 async def _verify_queues(
@@ -152,8 +184,10 @@ async def _verify_queues(
     player: int,
     current: dict[int, _Physical],
     wanted: list[lq.UnitInfo],
+    prior: dict[int, float],
 ) -> None:
-    # One compact, read-only observation for the entire mismatched subset.
+    # Recheck only the affected units. The full ID, turn and local player
+    # must match before using a queue or a ready flag.
     ids = ",".join(f"[{unit.unit_id}]=true" for unit in wanted)
     query = (
         _ROUTE_CHECK.replace("{turn}", str(turn))
@@ -171,12 +205,13 @@ async def _verify_queues(
         return
     if stamps != [f"QUEUE_FRAME|{turn}|{player}"]:
         raise LuaError("TURN_CHANGED | Queue frame changed. Check get_game_overview.")
-    routes = _queue_rows(rows, current, ui=True)
     for unit in wanted:
-        if unit.unit_id in routes:
-            unit.route_verified = True
-            goal = routes[unit.unit_id]
-            unit.queued_destination = goal if goal != "NONE" else None
+        uid = unit.unit_id
+        candidates = [row for row in rows if row.startswith(f"UI_QUEUE|{uid}|")]
+        if len(candidates) == 1:
+            _reconcile_unit(
+                unit, current[uid], candidates[0].split("|"), prior.get(uid)
+            )
 
 
 async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
@@ -196,8 +231,9 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
     query = _ROSTER.replace("{turn}", str(turn)).replace("{player}", str(player))
     core = await conn.execute_read(query)
     current = _parse_roster(core, turn, player)
-    core_routes = _queue_rows(core, current, ui=False)
+    core_routes = _core_queues(core, current)
     waiting = []
+    prior: dict[int, float] = {}
     # A unit missing from a complete simulation roster may have been consumed.
     # Never match by display index, name or tile.
     visible = [u for u in units if u.unit_id in current]
@@ -219,14 +255,18 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         ):
             continue
         changed = True
+        if (unit.x, unit.y, unit.health) == (state.x, state.y, state.hp):
+            prior[unit.unit_id] = unit.moves_remaining
+        if (goal is None and unit.route_verified) or (
+            state.moves > 0 and unit.ready_to_move is not None
+        ):
+            waiting.append(unit)
         unit.x, unit.y = state.x, state.y
         unit.health, unit.moves_remaining = state.hp, state.moves
         unit.from_simulation = True
         # These UI-only hints were computed at a different position or time.
         unit.ready_to_move = None
         if goal is None:
-            if unit.route_verified:
-                waiting.append(unit)
             unit.route_verified = False
             unit.queued_destination = None
         unit.stationary_actions = None
@@ -238,7 +278,7 @@ async def read_units(conn: GameConnection) -> list[lq.UnitInfo]:
         unit.valid_improvements.clear()
         unit.nearby_goody_huts.clear()
     if waiting:
-        await _verify_queues(conn, turn, player, current, waiting)
+        await _verify_queues(conn, turn, player, current, waiting, prior)
     if changed:
         # Other units could still see the very same stale defender.
         for unit in visible:

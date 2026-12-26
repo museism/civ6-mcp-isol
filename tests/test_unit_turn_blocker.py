@@ -559,3 +559,30 @@ def test_late_advance_does_not_need_a_second_ui_probe(unit_turn):
     assert asyncio.run(end_turn._follow_pending(game, 233, "UNKNOWN")) == 234
     assert game._pending_end_turn and vm.eval("submissions==0 and commands==0")
     game.conn.execute_write.assert_not_awaited()
+
+
+@pytest.mark.parametrize("moves", ["3.5", "2.75", "3.25", "0.5", "0.33333333333333"])
+@pytest.mark.parametrize("goal", ["NONE", "104,44"])
+def test_t238_ready_apostle_reports_its_own_queue(unit_turn, moves, goal):
+    vm, run = unit_turn
+    vm.execute("""
+        turn=238
+        units[1].x=102
+        units[1].GetY=function() return 44 end
+        units[1].GetID=function() return 6553603 end
+        UnitManager.GetQueuedDestination=function() return target end
+        Map={GetPlotByIndex=function()return {GetX=function()return 104 end,GetY=function()return 44 end}end}
+    """)
+    vm.execute("units[1].moves=" + moves)
+    if goal != "NONE":
+        vm.execute("target=90")
+    game = GameState(AsyncMock())
+    game.conn.execute_write.side_effect = run
+    game.get_core_turn = AsyncMock(return_value=238)
+    msg = asyncio.run(end_turn.describe_turn_status(game))
+    assert f"ready_unit_id=6553603 (102,44) moves={moves}" in msg
+    assert (
+        "ready_unit_queue=" + ("NONE" if goal == "NONE" else "ROUTE_QUEUED(104,44)")
+        in msg
+    )
+    assert vm.eval("commands==0 and submissions==0")
